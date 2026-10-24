@@ -7,6 +7,21 @@ on an NVIDIA Jetson AGX Orin (JetPack 6.2.3, L4T 36.5.2, CUDA 12.6), using LeRob
 640x480 MJPG, 60 s, no USB drops). Calibration, motion, teleoperation and training have **not** been started.
 Full details: [`docs/SO101_HANDOVER.txt`](docs/SO101_HANDOVER.txt).
 
+## Daily check (run after every restart)
+
+```bash
+bash ~/so101_daily_check.sh             # full check: 4 arms + 3 cameras + GPU (~30 s)
+bash ~/so101_daily_check.sh --no-cameras  # arms only
+bash ~/so101_daily_check.sh --seconds 30  # longer live test
+```
+
+The check is read-only: it needs no sudo and doesn't write to the motors or change torque. It checks the ch341 driver, that the installed
+udev rules match, that the hubs are present, that every arm alias is on its expected USB socket, that the camera by-path
+links exist, USB power management and kernel USB errors. It then runs a short concurrent test: 60 Hz reads on each arm,
+3 cameras at 640x480@30 MJPG, port reopen and GPU, and finally prints PASS/FAIL per device.
+Reports go to `~/so101_daily/` and camera snapshots to `~/so101_daily/latest_frames/`.
+Exit code 0 means everything passed.
+
 ## Layout
 
 | Directory | Contents |
