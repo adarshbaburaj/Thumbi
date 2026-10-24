@@ -1,0 +1,121 @@
+{
+  "status": "complete",
+  "method": "Unplug/replug one user-numbered USB cable at a time; observe host sysfs and udev identity. No motor commands.",
+  "baseline": [
+    {
+      "tty": "ttyCH341USB0",
+      "path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.4/1-4.4:1.0/tty/ttyCH341USB0",
+      "name": "/dev/ttyFollowerLeft"
+    },
+    {
+      "tty": "ttyCH341USB1",
+      "path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.3/1-4.3:1.0/tty/ttyCH341USB1",
+      "name": "/dev/ttyFollowerRight"
+    },
+    {
+      "tty": "ttyCH341USB2",
+      "path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-1/1-1.2/1-1.2:1.0/tty/ttyCH341USB2",
+      "name": "/dev/ttyLeaderLeft"
+    },
+    {
+      "tty": "ttyCH341USB3",
+      "path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-1/1-1.3/1-1.3:1.0/tty/ttyCH341USB3",
+      "name": "/dev/ttyLeaderRight"
+    }
+  ],
+  "checks": [
+    {
+      "label": 1,
+      "expected_arm": "left follower",
+      "expected_name": "/dev/ttyFollowerLeft",
+      "observed_missing": [
+        "/dev/ttyFollowerLeft"
+      ],
+      "remaining": [
+        "/dev/ttyFollowerRight",
+        "/dev/ttyLeaderLeft",
+        "/dev/ttyLeaderRight"
+      ],
+      "unplug_pass": true,
+      "replug_pass": true,
+      "user_socket_description": "top USB-A port at back beside GPIO pins",
+      "utc": "2026-10-24T18:20:52.872281+00:00"
+    },
+    {
+      "label": 2,
+      "expected_arm": "right follower",
+      "expected_name": "/dev/ttyFollowerRight",
+      "observed_missing": [
+        "/dev/ttyFollowerRight"
+      ],
+      "remaining": [
+        "/dev/ttyFollowerLeft",
+        "/dev/ttyLeaderLeft",
+        "/dev/ttyLeaderRight"
+      ],
+      "unplug_pass": true,
+      "replug_pass": true,
+      "user_socket_description": "USB-A socket immediately below cable1, at back beside GPIO",
+      "utc": "2026-10-24T18:23:07.629956+00:00"
+    },
+    {
+      "label": 3,
+      "expected_arm": "left leader",
+      "expected_name": "/dev/ttyLeaderLeft",
+      "observed_missing": [
+        "/dev/ttyLeaderLeft"
+      ],
+      "remaining": [
+        "/dev/ttyFollowerLeft",
+        "/dev/ttyFollowerRight",
+        "/dev/ttyLeaderRight"
+      ],
+      "unplug_pass": true,
+      "replug_pass": true,
+      "user_socket_description": "USB-A socket on the alternative USB2.0 multiport dock",
+      "utc": "2026-10-24T18:24:26.282822+00:00"
+    },
+    {
+      "label": 4,
+      "expected_arm": "right leader",
+      "expected_name": "/dev/ttyLeaderRight",
+      "observed_missing": [
+        "/dev/ttyLeaderRight"
+      ],
+      "remaining": [
+        "/dev/ttyFollowerLeft",
+        "/dev/ttyFollowerRight",
+        "/dev/ttyLeaderLeft"
+      ],
+      "unplug_pass": true,
+      "replug_pass": true,
+      "user_socket_description": "other USB-A socket on the alternative USB2.0 multiport dock",
+      "utc": "2026-10-24T18:26:09.094137+00:00"
+    }
+  ],
+  "pending": null,
+  "final_devices": [
+    {
+      "tty": "ttyCH341USB0",
+      "path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.4/1-4.4:1.0/tty/ttyCH341USB0",
+      "name": "/dev/ttyFollowerLeft"
+    },
+    {
+      "tty": "ttyCH341USB1",
+      "path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.3/1-4.3:1.0/tty/ttyCH341USB1",
+      "name": "/dev/ttyFollowerRight"
+    },
+    {
+      "tty": "ttyCH341USB2",
+      "path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-1/1-1.2/1-1.2:1.0/tty/ttyCH341USB2",
+      "name": "/dev/ttyLeaderLeft"
+    },
+    {
+      "tty": "ttyCH341USB3",
+      "path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-1/1-1.3/1-1.3:1.0/tty/ttyCH341USB3",
+      "name": "/dev/ttyLeaderRight"
+    }
+  ],
+  "completed_local": "2026-10-24T22:27:03.974306+04:00",
+  "conclusion": "Each cable1..4 independently unplugged and replugged to same socket. Only expected alias disappeared each time; other three stayed present. All four aliases restored. Labels1=left follower,2=right follower,3=left leader,4=right leader verified physically by this procedure. No motor commands sent."
+}

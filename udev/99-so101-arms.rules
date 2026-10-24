@@ -1,0 +1,16 @@
+# SO101 seven-device rig: followers direct; leaders on the WCH USB-C dock.
+# Wrist cameras use the UGREEN hub; camera roles use /dev/v4l/by-path links.
+# These names follow physical USB paths. Update if the cables are relocated.
+SUBSYSTEM=="tty", KERNEL=="ttyCH341USB*", KERNELS=="1-4.4", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="ttyFollowerLeft", MODE="0666"
+SUBSYSTEM=="tty", KERNEL=="ttyCH341USB*", KERNELS=="1-4.3", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="ttyFollowerRight", MODE="0666"
+SUBSYSTEM=="tty", KERNEL=="ttyCH341USB*", KERNELS=="1-1.2", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="ttyLeaderLeft", MODE="0666"
+SUBSYSTEM=="tty", KERNEL=="ttyCH341USB*", KERNELS=="1-1.3", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="ttyLeaderRight", MODE="0666"
+
+# Keep the motor controllers and the hubs in this rig awake across reconnects.
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="7523", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="809d", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0c45", ATTR{idProduct}=="6230", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0610", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0626", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="5420", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="0420", TEST=="power/control", ATTR{power/control}="on"

@@ -1,0 +1,477 @@
+SO101 FOUR-ARM + THREE-CAMERA RIG: CURRENT HANDOVER
+PHYSICAL NUMBERED-CABLE CHECK: COMPLETE.
+User independently unplugged cables1,2,3,4 in sequence, reconnecting each to its
+original socket. Agent observed only the expected persistent alias disappear
+at each step and verified preceding cable returned. All four are now reconnected.
+  Cable1 = LEFT FOLLOWER = ttyFollowerLeft; top Orin USB-A at back beside GPIO.
+  Cable2 = RIGHT FOLLOWER = ttyFollowerRight; USB-A immediately below cable1.
+  Cable3 = LEFT LEADER = ttyLeaderLeft; socket on the alternative USB2 multiport dock.
+  Cable4 = RIGHT LEADER = ttyLeaderRight; other USB-A socket on that same dock.
+Both unplug and replug checks PASS for all4. No motor commands or calibration.
+Evidence: /home/thumbi/so101_numbered_cable_check.json, copied into audit JSON.
+This independently verifies numbered-cable mapping beyond earlier plug-order/
+position-fingerprint checks. Keep each cable in its verified socket; path-based
+names follow the USB sockets. No naming changes were needed during this check.
+All prior seven-device streaming evidence remains valid; intentional disconnects
+here were the requested test, not unexplained USB drops. This follow-up is complete.
+
+Updated 2026-10-24 ~22:12 Asia/Dubai. Current facts below supersede historical notes.
+
+CURRENT USER OBJECTIVE
+Find and verify a working seven-device USB layout: four SO101 arms plus three
+USB cameras, with Orin powered through one USB-C port. Preserve a detailed handover.
+Earlier four-arm-only audit is complete and preserved in the historical section.
+Do not automatically start calibration, torque/movement, recording or teleoperation.
+
+LIVE STATUS: FOLLOW-UP COMPLETE; SEVEN-DEVICE LAYOUT VERIFIED.
+Both followers are direct; both leaders use the USB-C dock; two wrist cameras use
+UGREEN; main camera is direct. Four arms + three real-scene streams passed together
+for60s with zero USB changes, motors60Hz and cameras~29.3FPS at640x480MJPG nominal30.
+Finalization so101_final_seven_check.json (2026-10-24T18:09:45.114798+00:00) PASS:
+300 reads/arm at60Hz, all four close/reopens pass, GPU pass, no USB changes.
+Final udev rules are INSTALLED and byte-identical to /home/thumbi/99-so101-arms.rules.
+Dock1-1 and all three camera USB devices have power/control=on after rule application.
+All final arm identities also match original raw-position fingerprints.
+No user action remains to complete this verification. No calibration or motion
+was started. Connectivity/capture is ready for the next user-requested calibration
+stage; software/bimanual/training limits below still apply.
+
+WORKING SEVEN-DEVICE LAYOUT (KEEP THESE CABLE POSITIONS)
+Orin USB-C #1: original Orin power supply, leave connected.
+Free Orin USB-C: alternative multiport dock, USB-C lead directly into Orin.
+  Dock USB-A socket used first: LEFT LEADER -> USB path 1-1.2 -> ttyCH341USB2
+  Dock other USB-A socket: RIGHT LEADER -> USB path 1-1.3 -> ttyCH341USB3
+Orin native USB-A sockets:
+  LEFT FOLLOWER -> path 1-4.4 -> ttyCH341USB0 -> ttyFollowerLeft
+  RIGHT FOLLOWER -> path 1-4.3 -> ttyCH341USB1 -> ttyFollowerRight
+  UGREEN hub -> path 1-4.1 (USB2), SuperSpeed companion 2-3.1
+    UGREEN numbered socket1 -> LEFT WRIST CAMERA -> path 1-4.1.4 -> video0
+    UGREEN numbered socket2 -> RIGHT WRIST CAMERA -> path 1-4.1.3 -> video2
+  MAIN/TOP CAMERA direct -> path 1-4.2 -> video4
+This uses all four Orin USB-A sockets and the free USB-C data socket. Two spare
+UGREEN sockets remain unused. Native USB-A sockets share onboard Realtek hub
+1-4/2-3, not independent host controllers. All three cameras are USB2 high speed.
+
+FINAL DEVICE NAMES / CAMERA CONFIGURATION
+INSTALLED /etc/udev/rules.d/99-so101-arms.rules (matching home copy) maps:
+  ttyFollowerLeft  -> 1-4.4
+  ttyFollowerRight -> 1-4.3
+  ttyLeaderLeft    -> 1-1.2
+  ttyLeaderRight   -> 1-1.3
+All four aliases are present in the host udev database and passed final reads.
+Probe scripts retain raw leader overrides for diagnostic comparison, but normal
+operation should use the installed aliases to survive tty-number changes.
+Final camera JSON: /home/thumbi/so101_cameras.json
+  left_wrist: /dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.4:1.0-video-index0
+  right_wrist: /dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0
+  top: /dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index0
+Each entry type=opencv, width=640, height=480, fps=30, fourcc=MJPG.
+This JSON was decoded successfully through local draccus CameraConfig and
+make_cameras_from_configs; objects created without connecting in agent sandbox.
+Use by-PATH links, not video numbers or by-ID: all cameras share serial SN0001,
+so by-ID symlinks collide. video1/3/5 are metadata nodes, not three more cameras.
+
+VERIFIED FOLLOW-UP RESULTS
+1. Alternative dock: unknown brand/model, about 8 functions incl. Ethernet/SD,
+   only two external USB-A sockets, no separate power adapter. Identifies as
+   WCH 1a86:809d USB2.0 HUB at 1-1, 480Mbps, six internal ports. Its built-in
+   Ethernet is 1a86:5394 USB 10/100 LAN at 1-1.5, cdc_ether. Other dock functions
+   were not tested. Attachment logged UCSI_GET_PDOS failed (-70), but subsequent
+   measured USB data tests passed; do not diagnose those warnings as data failure.
+2. Left leader only on dock: so101_dock_one_arm.json PASS. All four arms each
+   completed 1800 six-motor reads at60Hz/30s, close/reopen and GPU pass, no USB changes.
+3. Both leaders on dock: so101_dock_two_arms.json PASS. All four arms each
+   completed 3600 reads at60Hz/60s, close/reopen and GPU pass, no USB changes.
+4. Cameras identify as Sonix 0c45:6230 Autodarts DIY Cam, serial SN0001 on all.
+   so101_camera_inventory.json contains v4l2 formats. MJPG only, resolutions
+   including 640x480@30 and up to1920x1080@30. Recommended STARTING mode is
+   640x480@30 MJPG, from HF LeRobot examples and confirmed supported locally.
+   This is a practical baseline, not a universal optimum for every VLA task.
+5. First seven-device test passed rates but saved images were black. Agent viewed
+   them; user confirmed camera caps were still on and removed them. That initial
+   test did not establish realistic MJPEG content load. Archived report:
+   so101_seven_devices_capped.json; black snapshots so101_camera_frames_capped/.
+6. Real-scene repeat: so101_seven_devices.json, UTC 2026-10-24T18:02:15.846001+00:00.
+   Full concurrent 60-second test with all four motor buses AND all three camera
+   streams. All motors 3600 reads each at60Hz, zero explicit retries/errors.
+   All motor ports closed and reopened successfully (30 further reads each).
+   All three camera streams negotiated640x480@30FPS MJPG through LOCAL LeRobot
+   OpenCVCamera, actual selected backend V4L2. Frames: left1762, right1761, top1761;
+   achieved approximately29.28-29.32FPS (within95% threshold of nominal30).
+   Zero USB topology changes. CUDA elementwise/matmul/convolution also passed.
+   Agent viewed end-of-run images and confirmed visible tabletop scenes on all3.
+   Image mean/std are recorded for first and last frames. Mounting, focus/view
+   coverage and optical calibration are not finalized. No cameras are robot-mounted
+   as a requirement of this test. No actual motion or datasets have been recorded.
+
+HUB / ADAPTER VERDICT (IMPORTANT CORRECTION TO EARLY SUMMARY)
+UGREEN four-port USB3 hub IS USEFUL in the measured seven-device layout: two wrist
+cameras on it passed real-scene concurrent capture alongside all four motor buses.
+It previously FAILED four-arm USB persistence, including when plugged directly
+into USB-A without the C-to-A adapter. Do not use it for the four-arm connection
+that failed, and do not call it universally broken based on that workload.
+The original failed path was OrinUSB-C -> C-to-A adapter -> UGREEN -> four arms.
+Reproducing failure WITHOUT the adapter excludes it as the sole cause; it does
+NOT prove the adapter independently good or bad. Adapter is unused in final layout.
+Power shortage has not been electrically measured; exact cause of earlier arm
+resets remains unknown. Kernel EMI? and -110/-71 messages are not unique diagnoses.
+A two-USB-A dock alone with one USB-C occupied for power only gives six external
+connections. Adding the UGREEN camera branch supplies the needed seventh device.
+No new purchase is necessary for the tested layout, subject to limits below.
+
+SCRIPTS / ARTIFACTS FOR THE CURRENT TASK
+  so101_inventory.json: accumulated audit with raw report copies and followup.
+  so101_preflight.py: read-only bus + optional camera + GPU diagnostic. Motor
+    disconnect explicitly disable_torque=False; bus.write/sync_write blocked.
+    Uses four bus threads and camera threads concurrently. Holds buses open until
+    all read loops finish, then closes; separately verifies all ports reopen.
+    Cameras use installed LeRobot OpenCVCamera; --fourcc and --snapshot-dir options.
+    Requests/negotiated settings, measured rates, USB changes and image stats saved.
+  so101_seven_device_probe.sh: 60s/60Hz motors + 3x640x480 nominal30FPS MJPG.
+    Uses raw leader tty overrides and stable camera by-path links. Saves snapshots.
+  so101_apply_and_check.sh: backs up /etc/udev/rules.d/99-so101-arms.rules,
+    installs home candidate, reloads rules, applies targeted dock/camera keep-awake,
+    triggers tty aliases, settles, checks four names, then runs read-only preflight.
+    Optional args seconds/output. Default report is NOW so101_preflight_latest.json,
+    so old clean direct baseline is not overwritten by an unqualified rerun.
+  with_jetson_cuda.sh: required verified CUDA12.6 process-only launcher; see history.
+  so101_dock_probe.sh: current 60s both-leaders-on-dock probe (one-arm report retained).
+  so101_camera_inventory.py: normal-terminal v4l2 identity/mode discovery; v4l2-ctl
+    installed at /usr/bin/v4l2-ctl. Does not itself capture frames.
+  so101_camera_frames/camera_0.png left wrist; camera_1.png right; camera_2.png main.
+    After real-scene run these are END-OF-RUN RGB snapshots. Caps are now removed.
+  so101_cameras.json: stable camera config, decoded against local LeRobot.
+  99-so101-arms.rules: copy of the final installed seven-device rules, byte-verified.
+  99-so101-arms.direct.rules: saved previous all-four-direct variant for fallback;
+    its physical mapping is historical and cannot be blindly applied to dock layout.
+
+REMAINING LIMITATIONS / NEXT WORK AFTER FINALIZATION
+Transport/capture readiness is verified in this fixed layout. Not a complete
+teleoperation/training signoff. No zero/limit calibration or movement performed.
+Local LeRobot0.4.0 has SO101 single-arm modes, but only SO100 bimanual wrappers;
+configure/adapt combined SO101 mode before bimanual teleoperation. Use distinct
+arm calibration IDs and preserve correct normalizations (gripper0..100).
+Venv Torch2.11/Torchvision0.26 exceed LeRobot's declared <2.8/<0.23 requirements.
+Imports and tested GPU operations pass with saved CUDA launcher; compatibility
+cleanup remains before a broad training signoff. Inherited PyNaCl lacks cffi.
+GPU workaround does not modify installed packages; source checkout remains clean.
+The agent sandbox hides serial/GPU/video nodes. All actual device tests were run
+by user in a normal terminal, with JSON saved to home for agent inspection.
+Future changes in USB sockets require updating path-based arm/camera configuration.
+Reboot persistence, motor motion/power peaks, sustained multi-hour recording,
+exact camera synchronization, optical calibration and all policy paths untested.
+Dock Ethernet/SD ports unused. Camera view/focus should be set after mounting.
+
+NEXT MODEL
+The seven-device follow-up is COMPLETE. Preserve the working layout above.
+Read so101_seven_devices.json and so101_final_seven_check.json for actual evidence.
+Do not rerun successful long tests unless wiring/code changes or failures justify
+it. If user requests calibration, use the final aliases in the CURRENT layout,
+not historical all-four-direct rules below. Keep the two leaders on the verified
+WCH dock and wrist cameras on UGREEN; do not restore old wiring by default.
+Do not launch calibration/motion/recording automatically. Future user requests
+may authorize those tasks; the current task is setup verification and port layout.
+Primary sources for FPS and Orin ports:
+  https://github.com/huggingface/lerobot/blob/main/docs/source/cheat-sheet.mdx
+  https://docs.nvidia.com/jetson/agx-orin-devkit/user-guide/latest/howto.html
+  https://docs.nvidia.com/jetson/agx-orin-devkit/user-guide/hardware_layout.html
+  https://wiki.seeedstudio.com/lerobot_so100m/
+
+PRIOR COMPLETED AUDIT AND BASELINE (historical details follow):
+
+Updated: 2026-10-24 ~21:27, Asia/Dubai. This file describes observed evidence, not assumed causes.
+
+LIVE STATUS: THE REQUESTED AUDIT IS COMPLETE.
+Hub-without-adapter comparison FAILED USB persistence. All four arms are restored
+directly to Orin USB-A sockets. Final names/rules are installed and verified.
+FINAL SHORT TEST PASSED: all 4 buses, 60 Hz, 300 reads each, close/reopen checks,
+and GPU computations; zero USB changes. Report: so101_final_check.json.
+Arm identities also cross-checked against raw-position fingerprints from the
+90-second baseline: each final arm best matches its original same-named arm
+(raw-count total distances left follower 0, right follower 17, left leader 1,
+right leader 1). No unresolved user action is needed to finish this audit.
+Communication is ready to begin manual calibration in the direct configuration.
+Calibration itself has NOT started. Full teleoperation/training still has the
+version, bimanual configuration, camera, motion, and reboot limits documented below.
+
+CURRENT OBJECTIVE
+The user wants to know whether the newly purchased UGREEN hub is useful and to
+verify the Orin, lerobot_env, and all four SO101 arms before motor-limit/zero
+calibration. Do not start calibration, enable torque, or launch teleoperation as
+part of this audit. The user also requests a detailed handover for another model.
+The hardware comparison and restored-state verification are now complete.
+Continue with calibration or further software work only when the user requests it.
+
+LATEST VERIFIED RESULT
+ALL FOUR ARMS CONNECTED TO THE ORIN'S USB SOCKETS PASSED.
+Evidence: /home/thumbi/so101_preflight_direct.json
+Each arm completed 5,400 six-motor position reads at 60 Hz over 90 seconds.
+All 24 expected motor IDs/models responded; firmware consistency checked within
+each arm. No explicit retries were used. All four ports then closed and reopened
+and completed another 30 reads each. Zero USB topology changes during testing.
+Position-read p95 was approximately 2.65-2.70 ms; maximum 6.22 ms across arms.
+CUDA elementwise operations, matrix multiplication, and convolution PASS when
+using the saved JetPack cuBLAS launcher. No motor register writes were made.
+This establishes communication readiness for calibration in this direct layout.
+It does not verify motion under torque, mechanical limits, cameras, reboot
+persistence, complete ML training, or every CUDA/LeRobot code path.
+Final restored wiring was independently checked for 5 seconds at 60 Hz plus
+close/reopen, GPU tests, and position-based identity matching. Installed rules
+match /home/thumbi/99-so101-arms.rules byte for byte. No kernel USB errors were
+found in the inspected log after the final check's start.
+
+HUB COMPARISON RESULT AND IMMEDIATE NEXT STEP
+The UGREEN hub was also tested WITHOUT the USB-C-to-USB-A adapter, plugged
+directly into the back/top Orin USB-A socket at path 1-4.4.
+All four arms were connected in the original numbered order. All enumerated,
+but the left leader at 1-4.4.2 repeatedly disconnected/re-enumerated while IDLE;
+the right leader at 1-4.4.1 also reset. At least 24 port2 disabled-by-hub resets
+were recorded from 21:17:34 through the log capture around 21:19:59.
+Evidence: /home/thumbi/so101_hub_usb_a_results.json, including full kernel log.
+No motor-load test was needed after repeated idle persistence failure reproduced.
+VERDICT: This external hub connection is not reliable enough for this four-arm
+robot rig, even with the USB-C adapter removed. Use the verified all-four-direct
+layout. Exact electrical cause (hub/cable/signal/power interaction) is not measured;
+do not claim a proven power shortage or a universal defect in UGREEN hubs.
+RESTORATION IS COMPLETE. so101_final_check.json passes all four buses/reopens,
+GPU, and zero USB changes. Installed rules match the final candidate and all
+four identities match original position fingerprints. No further audit test is
+pending. The next practical work is user-requested manual per-arm calibration,
+followed by combined SO101 configuration and camera/motion tests as appropriate.
+A brief normal-terminal read/reopen test can confirm restored state; no need to
+repeat the already clean 90-second baseline. Update this file and final audit.
+The original failed arrangement was only later disclosed to be:
+  Orin USB-C -> UGREEN C-to-A adapter -> UGREEN four-port USB 3 hub -> arms.
+The hub has no separate power adapter. Advertised speed is 5 Gbps; exact model
+has not been supplied. Do not conclude that every bus-powered hub cannot handle
+four CH340 controllers, or that this particular hub itself is defective. The
+earlier tests implicated the complete adapter/hub/host-port path.
+The adapter was thus excluded as the sole cause. Original hub socket mapping
+was used during this comparison, and no candidate hub naming rules were installed
+because the hardware failed persistence before motor testing.
+
+ENVIRONMENT / ACCESS LIMITS
+Host is a physical NVIDIA Jetson AGX Orin Developer Kit, approximately 64 GB RAM.
+Ubuntu 22.04.5 LTS; actually installed JetPack 6.2.3+b81, L4T 36.5.2,
+kernel 5.15.199-tegra, CUDA toolkit 12.6.68, cuDNN 9.3.0.75.
+Python 3.10.12 venv: /home/thumbi/workspaces/lerobot_env
+Source checkout: /home/thumbi/workspaces/lerobot, LeRobot 0.4.0, editable import.
+Initial git status was clean. No source checkout changes or package installations
+have been made during this audit.
+The agent execution sandbox reads host sysfs and udev data but hides hardware
+nodes under /dev, including serial, video and GPU devices. Do NOT interpret
+missing /dev nodes or CUDA unavailable inside the agent as a host hardware fault.
+The agent cannot write /etc or obtain sandbox escalation. Have the user execute
+the provided concrete scripts in a NORMAL Orin terminal. These scripts save JSON
+under /home/thumbi, which the agent can read directly. User has been cooperative
+with concise hardware steps and normal-terminal commands.
+The sandbox's dmesg access is denied, but journalctl -k works and provides useful
+host kernel USB errors. lsusb without -t fails libusb initialization in sandbox;
+lsusb -t and /sys/bus/usb/devices are usable. Do not attempt sandbox bypasses.
+
+KNOWN-GOOD DIRECT WIRING / IDENTITIES
+These are current verified physical USB paths, with installed aliases; tty
+numbers may change after reconnecting, so use the aliases:
+  Left follower  -> 1-4.4 -> ttyCH341USB0 -> /dev/ttyFollowerLeft
+  Right follower -> 1-4.3 -> ttyCH341USB1 -> /dev/ttyFollowerRight
+  Left leader    -> 1-4.1 -> ttyCH341USB2 -> /dev/ttyLeaderLeft
+  Right leader   -> 1-4.2 -> ttyCH341USB3 -> /dev/ttyLeaderRight
+THIS IS THE FINAL RESTORED LAYOUT, superseding the 90-second baseline's mapping.
+udev initialization order: 1-4.4 at 19582490627 us, 1-4.3 at 19588646691 us,
+1-4.1 at 19605162846 us, 1-4.2 at 19613870670 us (since boot).
+The user was instructed left follower, right follower, left leader, right leader
+with gaps and confirmed completion. Earlier 90-second baseline had different
+role-to-socket assignments; keep its historical mapping in the JSON as evidence.
+All four are on the Orin's own USB-A sockets; an onboard Realtek hub is visible
+at 1-4. They are not four independent USB host controllers.
+All CH340 bridges have VID:PID 1a86:7523 and identical advertised serial string;
+physical path matching is used. They enumerate at USB full speed, 12 Mbps.
+
+DRIVER / UDEV / POWER MANAGEMENT
+Custom WCH ch341 module V1.9 On 2025.12 is loaded, matching running kernel vermagic.
+Driver file: /lib/modules/5.15.199-tegra/kernel/drivers/usb/serial/ch341.ko
+Autoload: /etc/modules-load.d/ch341.conf contains ch341.
+Original hub socket mapping was inverted internally:
+  socket 1 -> suffix .4; socket 2 -> .3; socket 3 -> .2; socket 4 -> .1.
+Original external hub was 1-1, Genesys Logic 05e3:0610 (USB2) / 05e3:0626 (USB3).
+Onboard Realtek hub is 0bda:5420 / 0bda:0420.
+Installed rules: /etc/udev/rules.d/99-so101-arms.rules
+The user ran so101_apply_and_check.sh to install current rules; old rules are
+backed up next to that file with .backup-YYYYMMDD-HHMMSS suffixes.
+Prepared current candidate: /home/thumbi/99-so101-arms.rules
+Saved final direct candidate: /home/thumbi/99-so101-arms.direct.rules
+Historical 90-second baseline rules: /home/thumbi/99-so101-arms.direct.baseline.rules
+Current rules match ttyCH341USB*, USB path, VID/PID, create the four aliases, and
+retain the previously chosen MODE=0666. They also set power/control=on for the
+CH340 devices and Genesys/Realtek hubs on add/change events.
+Runtime global usbcore autosuspend is already -1. The original handover disabled
+autosuspend only at runtime. New targeted udev rules should apply across device
+adds/reboots, but a reboot has NOT been performed to test persistence.
+Relocating cables changes path-based identity. Update rules before calibration.
+
+DIAGNOSTIC HISTORY
+1. Initially all four arms were physically connected to hub sockets 1..4. Only
+   followers at 1-1.4 and 1-1.3 enumerated. Leaders at 1-1.1/.2 logged descriptor
+   timeouts (-110), address errors (-71), and failure to enumerate. Both visible
+   followers remained enumerated for a 60-second passive observation.
+2. User swapped hub sockets 1 and 4. Left follower appeared at 1-1.1, right leader
+   at 1-1.4; three controllers became visible. Kernel also reset the untouched
+   right follower, with disabled-by-hub (EMI?) messages.
+3. User moved left leader directly to Orin at 1-4.2. All four controllers became
+   visible. More external-hub port resets were logged.
+4. User moved right leader to Orin 1-4.1 and restored left follower to hub socket
+   1. Both followers remained on the hub. All four held enumeration for 60 seconds.
+5. First active test: /home/thumbi/so101_preflight_results.json
+   90 s at 60 Hz per arm. Left follower and leaders passed 5,400 reads each.
+   Right follower failed after 5,399 successful reads with missing status packet.
+   All 24 motors passed initial handshake and raw telemetry checks. No USB
+   disconnects were captured. GPU matmul failed CUBLAS_STATUS_ALLOC_FAILED.
+   Kernel logged failed-to-set-dtr/rts for 1-1.3 near shutdown.
+6. Modified test to hold all serial ports open until all read loops finish,
+   separating port-close traffic from sampling on other arms. This was a
+   hypothesis about the end-of-test failure, not proof that it was a test artifact.
+   Also tested process-only JetPack cuBLAS preloading.
+   Second test: /home/thumbi/so101_preflight_repeat.json
+   Both leaders passed 5,400 reads; BOTH hub-connected followers failed to OPEN
+   their serial ports. No USB re-enumeration. CUDA computations passed with
+   JetPack cuBLAS. This showed the hub-connected buses were not reusable reliably.
+7. User disclosed the extra C-to-A adapter and moved all arms to Orin USB sockets.
+   Corrected previous inference: combined USB-C/adapter/hub path is implicated;
+   the hub alone has not been isolated yet.
+8. Direct test: /home/thumbi/so101_preflight_direct.json
+   All arms passed 5,400 reads at 60 Hz, then 30 reads after close/reopen.
+   GPU passed. No USB changes or further kernel errors during the observed test.
+9. Hub directly on USB-A, no C-to-A adapter: idle enumeration FAILED with repeated
+   left-leader and some right-leader resets. See hub_usb_a_results.json above.
+10. User restored all four direct, in explicit left follower/right follower/
+    left leader/right leader order. New mapping above. Final rules installed.
+    so101_final_check.json: all four buses 300/300 reads at 60 Hz, all reopen
+    checks pass, GPU elementwise/matmul/convolution pass, zero USB changes.
+    Original-position fingerprints confirm every final arm identity.
+
+CUDA ISSUE AND VERIFIED WORKAROUND
+Torch 2.11.0 is a CUDA 12.6 build compiled for sm_87 (Orin). It loads pip-installed
+nvidia-cublas-cu12 12.9.2.10 from lerobot_env instead of JetPack cuBLAS 12.6.1.4.
+nvidia-cuda-nvrtc-cu12 12.9.86 is also installed. These pip packages have other
+metadata dependents, including nvidia-cudss-cu12 and cuda-toolkit extras.
+Do not blindly uninstall them or replace the working NVIDIA Torch build with a
+generic CPU wheel. No package deletion/installation has been performed.
+Torch's _load_global_deps explicitly preloads libraries from site-packages.
+Ordinary LD_LIBRARY_PATH already points to /usr/local/cuda/lib64 but does not
+prevent the observed 12.9 library selection.
+Saved launcher: /home/thumbi/with_jetson_cuda.sh
+It prepends lerobot_env/bin to PATH and uses process-only LD_PRELOAD:
+  /usr/local/cuda/lib64/libcublasLt.so.12
+  /usr/local/cuda/lib64/libcublas.so.12
+Usage: bash /home/thumbi/with_jetson_cuda.sh python your_script.py
+Or: bash /home/thumbi/with_jetson_cuda.sh lerobot-calibrate --help
+Under this launcher, real-host tests report Orin, CUDA available, approximately
+59 GB free GPU/shared memory, correct elementwise sum 32768, matmul value 128,
+convolution value 9, cuDNN version 90300. Maps include system cuBLAS 12.6 and also
+a pip libcublasLt mapping; do not claim every mixed-library issue is eliminated.
+Without this launcher, the normal-terminal baseline matmul failed.
+There is still a dependency-version compatibility exception described below.
+
+SOFTWARE / HOST AUDIT
+Host initial CPU temp ~48.8 C, GPU ~43.9 C, RAM ~56 GiB available, storage ~845 GiB
+available. MAXN power mode. No relevant OOM or critical thermal event found in
+the inspected kernel log; normal throttle cooling-device registration is not a
+throttling incident. This is not a full stress test of the Orin board.
+Venv includes system-site-packages=true; inherited distro packages are visible.
+Verified imports: lerobot, numpy 2.2.6, pandas 2.3.3, deepdiff 8.6.2,
+pyserial 3.5, scservo_sdk/feetech-servo-sdk 1.0.0, torch 2.11.0,
+torchvision 0.26.0, cv2 4.12.0, av 15.1.0, datasets 4.1.1,
+diffusers 0.35.2, accelerate 1.15.0, draccus distribution 0.10.0, rerun 0.26.2.
+Also passed imports for SO101 follower/leader, existing BiSO100 classes,
+lerobot_dataset, ACT, diffusion, train, eval, teleoperate and record modules.
+CLI --help passed: lerobot-teleoperate, lerobot-calibrate, lerobot-record.
+CPU matrix multiply and torchvision NMS passed. OpenCV JPEG encode/decode passed.
+PyAV libx264 encode/decode round-trip passed for three frames.
+Previous NumPy/pandas ABI error is resolved in tested paths.
+pip check still reports:
+  lerobot 0.4.0 requires torch >=2.2.1,<2.8.0; installed 2.11.0.
+  lerobot 0.4.0 requires torchvision >=0.21.0,<0.23.0; installed 0.26.0.
+  Ubuntu-inherited PyNaCl 1.5.0 requires cffi, which is absent.
+These were recorded, not silently ignored or fixed. Tested paths work under the
+CUDA launcher; this is not a complete compatibility signoff for training.
+pynput cannot acquire X display inside sandbox; that is not an established
+normal-terminal failure. Headless OpenCV is installed; GUI display not tested.
+User confirms NO cameras attached to either Orin or hub. Camera capture is
+deliberately untested and should be configured/tested later, including combined
+USB load with chosen camera resolutions and FPS.
+
+LEROBOT API / CALIBRATION / BIMANUAL LIMITS
+Use current source imports:
+  from lerobot.motors import Motor, MotorNormMode
+  from lerobot.motors.feetech import FeetechMotorsBus
+Motor IDs per arm are 1 shoulder_pan, 2 shoulder_lift, 3 elbow_flex,
+4 wrist_flex, 5 wrist_roll, 6 gripper. All are sts3215 in this configuration.
+Motor() requires MotorNormMode. Read signature: bus.read(register, motor_name).
+Uncalibrated checks use normalize=False for read/sync_read.
+Feetech bus.connect() pings/checks IDs, models and firmware and does not configure
+motors. Robot/teleoperator high-level connect() calls configure() and may change
+torque/operating mode/calibration. Avoid using it in a read-only audit.
+IMPORTANT: bus.disconnect() disables torque by default. Diagnostics explicitly
+use bus.disconnect(disable_torque=False) and block bus.write/sync_write.
+No zero/limit calibration has been run. No calibration cache existed at the
+default /home/thumbi/.cache/huggingface/lerobot/calibration at the start.
+Choose distinct IDs for all four arms when later calibrating. Preserve gripper
+normalization RANGE_0_100 in normal LeRobot classes; raw diagnostics used DEGREES
+only as a required configuration enum while reading normalize=False.
+This checkout has single so101_follower/so101_leader modes, and bimanual
+bi_so100_follower/bi_so100_leader modes. Dedicated bi_so101 modes are NOT
+registered. Existing bimanual wrappers instantiate SO100 classes and state they
+can be adapted to SO101. Plan/configure that adaptation before combined SO101
+teleoperation and use matching calibration IDs/paths. No such code change yet.
+
+FILES / COMMANDS FOR CONTINUATION
+  /home/thumbi/so101_inventory.json        Accumulated evidence/software audit.
+  /home/thumbi/so101_usb_watch.json        Final split-layout passive watch.
+  /home/thumbi/so101_preflight.py          Read-only diagnostic, CLI --help.
+  /home/thumbi/so101_apply_and_check.sh    Back up/install current candidate udev
+                                         rules; run 90 s/60 Hz test + reopen + GPU.
+                                         Optional positional args: seconds and
+                                         output JSON path. For final restore use:
+    bash /home/thumbi/so101_apply_and_check.sh 5 /home/thumbi/so101_final_check.json
+  /home/thumbi/99-so101-arms.rules         CURRENT candidate; inspect before use.
+  /home/thumbi/99-so101-arms.direct.rules  Saved known-good direct variant.
+  /home/thumbi/with_jetson_cuda.sh         Verified process-only CUDA launcher.
+  /home/thumbi/so101_repeat_check.sh       Earlier split-layout retry helper.
+  /home/thumbi/so101_preflight_results.json First active split-layout test.
+  /home/thumbi/so101_preflight_repeat.json  Split-layout retry.
+  /home/thumbi/so101_preflight_direct.json  Clean all-four-direct baseline.
+  /home/thumbi/so101_hub_usb_a_results.json Failed hub-without-adapter comparison.
+  /home/thumbi/so101_final_check.json       Final restored-state verification, PASS.
+Inspect saved report data, not just whether a shell prompt returned.
+Reports intentionally keep full_setup_approved=false because motion/camera/
+version compatibility/reboot testing remain outside these checks.
+If a bus fails, error_causes now preserves inner serial/OS exception chains.
+Progress prints every 15 s. Healthy active test takes ~90 s plus handshakes,
+close/reopen and CUDA startup. Do not mistake quiet startup for a hung process.
+The udev helper currently writes so101_preflight_direct.json; preserve that clean
+baseline when doing a short restored-state test by selecting another --output.
+
+USEFUL READ-ONLY HOST COMMANDS
+  lsusb -t
+  journalctl -k --since '5 minutes ago' --no-pager
+  udevadm info -q property -p /sys/class/tty/ttyCH341USB0
+  Read /sys/class/tty/ttyCH341USB*/device paths or Path(...).resolve().
+  Read /sys/bus/usb/devices/*/{idVendor,idProduct,devnum,power/control}.
+Kernel -110 is a timeout; -71 is a protocol error. Neither identifies power as
+the unique root cause. EMI? text is a kernel diagnostic hint, not a measurement.
+Primary references consulted:
+  https://origin.kernel.org/doc/html/v5.15/driver-api/usb/error-codes.html
+  https://docs.kernel.org/driver-api/usb/power-management.html
+  https://docs.nvidia.com/cuda/archive/12.6.1/cublas/index.html
+  https://docs.nvidia.com/deeplearning/frameworks/install-pytorch-jetson-platform/
+
+NEXT MODEL: START BY READING THIS FILE AND THE LATEST ACTUAL TEST JSON.
+This verification request is complete. Do not redo clean baseline tests unless
+wiring/code changes or failures justify it. Keep the external hub off these
+robot connections. If the user now requests calibration, use the final aliases
+above, distinct IDs and current SO101 APIs, and guide the physical interactive
+steps. If they request combined teleoperation, first address the missing SO101
+bimanual mode/configuration. If they request training, address declared version
+compatibility and preserve/retest the working CUDA launcher. Camera capture,
+motion under torque, and reboot persistence have not been tested. Do not
+automatically start calibration or motion as a continuation of this audit.

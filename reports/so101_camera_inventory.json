@@ -1,0 +1,161 @@
+{
+  "utc": "2026-10-24T17:51:34.386686+00:00",
+  "nodes": [
+    {
+      "device": "/dev/video0",
+      "name": "Autodarts DIY Cam: Autodarts DI",
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.1/1-4.1.4/1-4.1.4:1.0/video4linux/video0",
+      "udev": {
+        "ID_PATH": "platform-3610000.usb-usb-0:4.1.4:1.0",
+        "ID_SERIAL": "Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001",
+        "ID_VENDOR_ID": "0c45",
+        "ID_MODEL_ID": "6230",
+        "ID_V4L_PRODUCT": "Autodarts DIY Cam: Autodarts DI",
+        "DEVLINKS": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.4:1.0-video-index0 /dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001-video-index0"
+      },
+      "info": {
+        "returncode": 0,
+        "stdout": "Driver Info:\n\tDriver name      : uvcvideo\n\tCard type        : Autodarts DIY Cam: Autodarts DI\n\tBus info         : usb-3610000.usb-4.1.4\n\tDriver version   : 5.15.199\n\tCapabilities     : 0x84a00001\n\t\tVideo Capture\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\n\t\tDevice Capabilities\n\tDevice Caps      : 0x04200001\n\t\tVideo Capture\n\t\tStreaming\n\t\tExtended Pix Format\nMedia Driver Info:\n\tDriver name      : uvcvideo\n\tModel            : Autodarts DIY Cam: Autodarts DI\n\tSerial           : SN0001\n\tBus info         : usb-3610000.usb-4.1.4\n\tMedia version    : 5.15.199\n\tHardware revision: 0x00000100 (256)\n\tDriver version   : 5.15.199\nInterface Info:\n\tID               : 0x03000002\n\tType             : V4L Video\nEntity Info:\n\tID               : 0x00000001 (1)\n\tName             : Autodarts DIY Cam: Autodarts DI\n\tFunction         : V4L2 I/O\n\tFlags            : default\n\tPad 0x01000007   : 0: Sink\n\t  Link 0x02000010: from remote pad 0x100000a of entity 'Extension 3' (Video Pixel Formatter): Data, Enabled, Immutable\n",
+        "stderr": ""
+      },
+      "modes": {
+        "returncode": 0,
+        "stdout": "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n\t[0]: 'MJPG' (Motion-JPEG, compressed)\n\t\tSize: Discrete 1280x720\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1920x1080\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x1024\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x960\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1024x768\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 800x600\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 640x480\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 352x288\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 320x240\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x720\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n",
+        "stderr": ""
+      },
+      "formats": [
+        "MJPG"
+      ],
+      "capture_formats_reported": true
+    },
+    {
+      "device": "/dev/video1",
+      "name": "Autodarts DIY Cam: Autodarts DI",
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.1/1-4.1.4/1-4.1.4:1.0/video4linux/video1",
+      "udev": {
+        "ID_PATH": "platform-3610000.usb-usb-0:4.1.4:1.0",
+        "ID_SERIAL": "Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001",
+        "ID_VENDOR_ID": "0c45",
+        "ID_MODEL_ID": "6230",
+        "ID_V4L_PRODUCT": "Autodarts DIY Cam: Autodarts DI",
+        "DEVLINKS": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.4:1.0-video-index1 /dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001-video-index1"
+      },
+      "info": {
+        "returncode": 0,
+        "stdout": "Driver Info:\n\tDriver name      : uvcvideo\n\tCard type        : Autodarts DIY Cam: Autodarts DI\n\tBus info         : usb-3610000.usb-4.1.4\n\tDriver version   : 5.15.199\n\tCapabilities     : 0x84a00001\n\t\tVideo Capture\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\n\t\tDevice Capabilities\n\tDevice Caps      : 0x04a00000\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\nMedia Driver Info:\n\tDriver name      : uvcvideo\n\tModel            : Autodarts DIY Cam: Autodarts DI\n\tSerial           : SN0001\n\tBus info         : usb-3610000.usb-4.1.4\n\tMedia version    : 5.15.199\n\tHardware revision: 0x00000100 (256)\n\tDriver version   : 5.15.199\nInterface Info:\n\tID               : 0x03000005\n\tType             : V4L Video\nEntity Info:\n\tID               : 0x00000004 (4)\n\tName             : Autodarts DIY Cam: Autodarts DI\n\tFunction         : V4L2 I/O\n",
+        "stderr": ""
+      },
+      "modes": {
+        "returncode": 0,
+        "stdout": "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n",
+        "stderr": ""
+      },
+      "formats": [],
+      "capture_formats_reported": false
+    },
+    {
+      "device": "/dev/video2",
+      "name": "Autodarts DIY Cam: Autodarts DI",
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.1/1-4.1.3/1-4.1.3:1.0/video4linux/video2",
+      "udev": {
+        "ID_PATH": "platform-3610000.usb-usb-0:4.1.3:1.0",
+        "ID_SERIAL": "Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001",
+        "ID_VENDOR_ID": "0c45",
+        "ID_MODEL_ID": "6230",
+        "ID_V4L_PRODUCT": "Autodarts DIY Cam: Autodarts DI",
+        "DEVLINKS": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0 /dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001-video-index0"
+      },
+      "info": {
+        "returncode": 0,
+        "stdout": "Driver Info:\n\tDriver name      : uvcvideo\n\tCard type        : Autodarts DIY Cam: Autodarts DI\n\tBus info         : usb-3610000.usb-4.1.3\n\tDriver version   : 5.15.199\n\tCapabilities     : 0x84a00001\n\t\tVideo Capture\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\n\t\tDevice Capabilities\n\tDevice Caps      : 0x04200001\n\t\tVideo Capture\n\t\tStreaming\n\t\tExtended Pix Format\nMedia Driver Info:\n\tDriver name      : uvcvideo\n\tModel            : Autodarts DIY Cam: Autodarts DI\n\tSerial           : SN0001\n\tBus info         : usb-3610000.usb-4.1.3\n\tMedia version    : 5.15.199\n\tHardware revision: 0x00000100 (256)\n\tDriver version   : 5.15.199\nInterface Info:\n\tID               : 0x03000002\n\tType             : V4L Video\nEntity Info:\n\tID               : 0x00000001 (1)\n\tName             : Autodarts DIY Cam: Autodarts DI\n\tFunction         : V4L2 I/O\n\tFlags            : default\n\tPad 0x01000007   : 0: Sink\n\t  Link 0x02000010: from remote pad 0x100000a of entity 'Extension 3' (Video Pixel Formatter): Data, Enabled, Immutable\n",
+        "stderr": ""
+      },
+      "modes": {
+        "returncode": 0,
+        "stdout": "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n\t[0]: 'MJPG' (Motion-JPEG, compressed)\n\t\tSize: Discrete 1280x720\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1920x1080\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x1024\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x960\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1024x768\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 800x600\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 640x480\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 352x288\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 320x240\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x720\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n",
+        "stderr": ""
+      },
+      "formats": [
+        "MJPG"
+      ],
+      "capture_formats_reported": true
+    },
+    {
+      "device": "/dev/video3",
+      "name": "Autodarts DIY Cam: Autodarts DI",
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.1/1-4.1.3/1-4.1.3:1.0/video4linux/video3",
+      "udev": {
+        "ID_PATH": "platform-3610000.usb-usb-0:4.1.3:1.0",
+        "ID_SERIAL": "Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001",
+        "ID_VENDOR_ID": "0c45",
+        "ID_MODEL_ID": "6230",
+        "ID_V4L_PRODUCT": "Autodarts DIY Cam: Autodarts DI",
+        "DEVLINKS": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index1 /dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001-video-index1"
+      },
+      "info": {
+        "returncode": 0,
+        "stdout": "Driver Info:\n\tDriver name      : uvcvideo\n\tCard type        : Autodarts DIY Cam: Autodarts DI\n\tBus info         : usb-3610000.usb-4.1.3\n\tDriver version   : 5.15.199\n\tCapabilities     : 0x84a00001\n\t\tVideo Capture\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\n\t\tDevice Capabilities\n\tDevice Caps      : 0x04a00000\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\nMedia Driver Info:\n\tDriver name      : uvcvideo\n\tModel            : Autodarts DIY Cam: Autodarts DI\n\tSerial           : SN0001\n\tBus info         : usb-3610000.usb-4.1.3\n\tMedia version    : 5.15.199\n\tHardware revision: 0x00000100 (256)\n\tDriver version   : 5.15.199\nInterface Info:\n\tID               : 0x03000005\n\tType             : V4L Video\nEntity Info:\n\tID               : 0x00000004 (4)\n\tName             : Autodarts DIY Cam: Autodarts DI\n\tFunction         : V4L2 I/O\n",
+        "stderr": ""
+      },
+      "modes": {
+        "returncode": 0,
+        "stdout": "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n",
+        "stderr": ""
+      },
+      "formats": [],
+      "capture_formats_reported": false
+    },
+    {
+      "device": "/dev/video4",
+      "name": "Autodarts DIY Cam: Autodarts DI",
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.2/1-4.2:1.0/video4linux/video4",
+      "udev": {
+        "ID_PATH": "platform-3610000.usb-usb-0:4.2:1.0",
+        "ID_SERIAL": "Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001",
+        "ID_VENDOR_ID": "0c45",
+        "ID_MODEL_ID": "6230",
+        "ID_V4L_PRODUCT": "Autodarts DIY Cam: Autodarts DI",
+        "DEVLINKS": "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001-video-index0 /dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index0"
+      },
+      "info": {
+        "returncode": 0,
+        "stdout": "Driver Info:\n\tDriver name      : uvcvideo\n\tCard type        : Autodarts DIY Cam: Autodarts DI\n\tBus info         : usb-3610000.usb-4.2\n\tDriver version   : 5.15.199\n\tCapabilities     : 0x84a00001\n\t\tVideo Capture\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\n\t\tDevice Capabilities\n\tDevice Caps      : 0x04200001\n\t\tVideo Capture\n\t\tStreaming\n\t\tExtended Pix Format\nMedia Driver Info:\n\tDriver name      : uvcvideo\n\tModel            : Autodarts DIY Cam: Autodarts DI\n\tSerial           : SN0001\n\tBus info         : usb-3610000.usb-4.2\n\tMedia version    : 5.15.199\n\tHardware revision: 0x00000100 (256)\n\tDriver version   : 5.15.199\nInterface Info:\n\tID               : 0x03000002\n\tType             : V4L Video\nEntity Info:\n\tID               : 0x00000001 (1)\n\tName             : Autodarts DIY Cam: Autodarts DI\n\tFunction         : V4L2 I/O\n\tFlags            : default\n\tPad 0x01000007   : 0: Sink\n\t  Link 0x02000010: from remote pad 0x100000a of entity 'Extension 3' (Video Pixel Formatter): Data, Enabled, Immutable\n",
+        "stderr": ""
+      },
+      "modes": {
+        "returncode": 0,
+        "stdout": "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n\t[0]: 'MJPG' (Motion-JPEG, compressed)\n\t\tSize: Discrete 1280x720\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1920x1080\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x1024\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x960\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1024x768\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 800x600\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 640x480\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 352x288\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 320x240\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x720\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n",
+        "stderr": ""
+      },
+      "formats": [
+        "MJPG"
+      ],
+      "capture_formats_reported": true
+    },
+    {
+      "device": "/dev/video5",
+      "name": "Autodarts DIY Cam: Autodarts DI",
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.2/1-4.2:1.0/video4linux/video5",
+      "udev": {
+        "ID_PATH": "platform-3610000.usb-usb-0:4.2:1.0",
+        "ID_SERIAL": "Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001",
+        "ID_VENDOR_ID": "0c45",
+        "ID_MODEL_ID": "6230",
+        "ID_V4L_PRODUCT": "Autodarts DIY Cam: Autodarts DI",
+        "DEVLINKS": "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Autodarts_DIY_Cam_SN0001-video-index1 /dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index1"
+      },
+      "info": {
+        "returncode": 0,
+        "stdout": "Driver Info:\n\tDriver name      : uvcvideo\n\tCard type        : Autodarts DIY Cam: Autodarts DI\n\tBus info         : usb-3610000.usb-4.2\n\tDriver version   : 5.15.199\n\tCapabilities     : 0x84a00001\n\t\tVideo Capture\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\n\t\tDevice Capabilities\n\tDevice Caps      : 0x04a00000\n\t\tMetadata Capture\n\t\tStreaming\n\t\tExtended Pix Format\nMedia Driver Info:\n\tDriver name      : uvcvideo\n\tModel            : Autodarts DIY Cam: Autodarts DI\n\tSerial           : SN0001\n\tBus info         : usb-3610000.usb-4.2\n\tMedia version    : 5.15.199\n\tHardware revision: 0x00000100 (256)\n\tDriver version   : 5.15.199\nInterface Info:\n\tID               : 0x03000005\n\tType             : V4L Video\nEntity Info:\n\tID               : 0x00000004 (4)\n\tName             : Autodarts DIY Cam: Autodarts DI\n\tFunction         : V4L2 I/O\n",
+        "stderr": ""
+      },
+      "modes": {
+        "returncode": 0,
+        "stdout": "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n",
+        "stderr": ""
+      },
+      "formats": [],
+      "capture_formats_reported": false
+    }
+  ]
+}

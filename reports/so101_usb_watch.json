@@ -1,0 +1,42 @@
+{
+  "utc": "2026-10-24T16:56:56.224228+00:00",
+  "duration_s": 60,
+  "initial": {
+    "1-1.3": {
+      "devnum": "118",
+      "state": "active"
+    },
+    "1-4.1": {
+      "devnum": "126",
+      "state": "active"
+    },
+    "1-1.4": {
+      "devnum": "127",
+      "state": "active"
+    },
+    "1-4.2": {
+      "devnum": "121",
+      "state": "active"
+    }
+  },
+  "final": {
+    "1-1.3": {
+      "devnum": "118",
+      "state": "active"
+    },
+    "1-4.1": {
+      "devnum": "126",
+      "state": "active"
+    },
+    "1-1.4": {
+      "devnum": "127",
+      "state": "active"
+    },
+    "1-4.2": {
+      "devnum": "121",
+      "state": "active"
+    }
+  },
+  "changes": [],
+  "scope": "USB enumeration; see preflight results for motor register reads."
+}

@@ -1,0 +1,953 @@
+{
+  "utc": "2026-10-24T18:02:15.846001+00:00",
+  "python": "3.10.12",
+  "kernel": "5.15.199-tegra",
+  "usb_initial": {
+    "1-1": {
+      "idVendor": "1a86",
+      "idProduct": "809d",
+      "product": "USB2.0 HUB",
+      "speed": "480",
+      "devnum": "67",
+      "power/control": "on"
+    },
+    "1-1.2": {
+      "idVendor": "1a86",
+      "idProduct": "7523",
+      "product": "USB Serial",
+      "speed": "12",
+      "devnum": "69",
+      "power/control": "on"
+    },
+    "1-1.3": {
+      "idVendor": "1a86",
+      "idProduct": "7523",
+      "product": "USB Serial",
+      "speed": "12",
+      "devnum": "70",
+      "power/control": "on"
+    },
+    "1-1.5": {
+      "idVendor": "1a86",
+      "idProduct": "5394",
+      "product": "USB 10/100 LAN",
+      "speed": "480",
+      "devnum": "68",
+      "power/control": "on"
+    },
+    "1-3": {
+      "idVendor": "13d3",
+      "idProduct": "3549",
+      "product": "Bluetooth Radio",
+      "speed": "12",
+      "devnum": "2",
+      "power/control": "on"
+    },
+    "1-4": {
+      "idVendor": "0bda",
+      "idProduct": "5420",
+      "product": "4-Port USB 2.0 Hub",
+      "speed": "480",
+      "devnum": "3",
+      "power/control": "on"
+    },
+    "1-4.1": {
+      "idVendor": "05e3",
+      "idProduct": "0610",
+      "product": "USB2.1 Hub",
+      "speed": "480",
+      "devnum": "72",
+      "power/control": "on"
+    },
+    "1-4.1.3": {
+      "idVendor": "0c45",
+      "idProduct": "6230",
+      "product": "Autodarts DIY Cam",
+      "speed": "480",
+      "devnum": "74",
+      "power/control": "auto"
+    },
+    "1-4.1.4": {
+      "idVendor": "0c45",
+      "idProduct": "6230",
+      "product": "Autodarts DIY Cam",
+      "speed": "480",
+      "devnum": "73",
+      "power/control": "auto"
+    },
+    "1-4.2": {
+      "idVendor": "0c45",
+      "idProduct": "6230",
+      "product": "Autodarts DIY Cam",
+      "speed": "480",
+      "devnum": "75",
+      "power/control": "auto"
+    },
+    "1-4.3": {
+      "idVendor": "1a86",
+      "idProduct": "7523",
+      "product": "USB Serial",
+      "speed": "12",
+      "devnum": "63",
+      "power/control": "on"
+    },
+    "1-4.4": {
+      "idVendor": "1a86",
+      "idProduct": "7523",
+      "product": "USB Serial",
+      "speed": "12",
+      "devnum": "62",
+      "power/control": "on"
+    },
+    "2-3": {
+      "idVendor": "0bda",
+      "idProduct": "0420",
+      "product": "4-Port USB 3.0 Hub",
+      "speed": "10000",
+      "devnum": "2",
+      "power/control": "on"
+    },
+    "2-3.1": {
+      "idVendor": "05e3",
+      "idProduct": "0626",
+      "product": "USB3.1 Hub",
+      "speed": "5000",
+      "devnum": "7",
+      "power/control": "on"
+    },
+    "usb1": {
+      "idVendor": "1d6b",
+      "idProduct": "0002",
+      "product": "xHCI Host Controller",
+      "speed": "480",
+      "devnum": "1",
+      "power/control": "on"
+    },
+    "usb2": {
+      "idVendor": "1d6b",
+      "idProduct": "0003",
+      "product": "xHCI Host Controller",
+      "speed": "10000",
+      "devnum": "1",
+      "power/control": "on"
+    }
+  },
+  "serial_inventory": {
+    "ttyCH341USB0": {
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.4/1-4.4:1.0/tty/ttyCH341USB0",
+      "device_visible": true
+    },
+    "ttyCH341USB1": {
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-4/1-4.3/1-4.3:1.0/tty/ttyCH341USB1",
+      "device_visible": true
+    },
+    "ttyCH341USB2": {
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-1/1-1.2/1-1.2:1.0/tty/ttyCH341USB2",
+      "device_visible": true
+    },
+    "ttyCH341USB3": {
+      "sysfs_path": "/sys/devices/platform/bus@0/3610000.usb/usb1/1-1/1-1.3/1-1.3:1.0/tty/ttyCH341USB3",
+      "device_visible": true
+    }
+  },
+  "autosuspend": "-1",
+  "camera_nodes": [
+    "/sys/class/video4linux/video5",
+    "/sys/class/video4linux/video3",
+    "/sys/class/video4linux/video1",
+    "/sys/class/video4linux/video4",
+    "/sys/class/video4linux/video2",
+    "/sys/class/video4linux/video0"
+  ],
+  "requested": {
+    "seconds": 60.0,
+    "arm_hz": 60.0,
+    "cameras": [
+      "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.4:1.0-video-index0",
+      "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0",
+      "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index0"
+    ],
+    "ports": {
+      "follower_left": "/dev/ttyFollowerLeft",
+      "follower_right": "/dev/ttyFollowerRight",
+      "leader_left": "/dev/ttyCH341USB2",
+      "leader_right": "/dev/ttyCH341USB3"
+    },
+    "camera_fps": 30.0,
+    "camera_width": 640,
+    "camera_height": 480,
+    "camera_fourcc": "MJPG"
+  },
+  "limitations": "Read traffic only. No motor motion, supply measurements, reconnect or reboot test.",
+  "pip_check": {
+    "returncode": 1,
+    "output": "pynacl 1.5.0 requires cffi, which is not installed.\nlerobot 0.4.0 has requirement torch<2.8.0,>=2.2.1, but you have torch 2.11.0.\nlerobot 0.4.0 has requirement torchvision<0.23.0,>=0.21.0, but you have torchvision 0.26.0.\n"
+  },
+  "versions": {
+    "lerobot": "0.4.0",
+    "numpy": "2.2.6",
+    "pandas": "2.3.3",
+    "deepdiff": "8.6.2",
+    "torch": "2.11.0",
+    "torchvision": "0.26.0",
+    "feetech-servo-sdk": "1.0.0"
+  },
+  "buses": {
+    "follower_left": {
+      "port": "/dev/ttyFollowerLeft",
+      "status": "PASS",
+      "samples": 3600,
+      "errors": [],
+      "baudrate": 1000000,
+      "handshake": "PASS: expected IDs/models and same firmware within arm",
+      "registers_raw": {
+        "shoulder_pan": {
+          "Present_Position": 836,
+          "Present_Voltage": 125,
+          "Present_Temperature": 35,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "shoulder_lift": {
+          "Present_Position": 2805,
+          "Present_Voltage": 124,
+          "Present_Temperature": 36,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "elbow_flex": {
+          "Present_Position": 668,
+          "Present_Voltage": 125,
+          "Present_Temperature": 35,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_flex": {
+          "Present_Position": 582,
+          "Present_Voltage": 126,
+          "Present_Temperature": 36,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_roll": {
+          "Present_Position": 1998,
+          "Present_Voltage": 125,
+          "Present_Temperature": 36,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "gripper": {
+          "Present_Position": 3888,
+          "Present_Voltage": 125,
+          "Present_Temperature": 38,
+          "Torque_Enable": 0,
+          "Status": 0
+        }
+      },
+      "last_positions_raw": {
+        "shoulder_pan": 836,
+        "shoulder_lift": 2805,
+        "elbow_flex": 668,
+        "wrist_flex": 582,
+        "wrist_roll": 1998,
+        "gripper": 3888
+      },
+      "elapsed_s": 60.0,
+      "achieved_hz": 60.0,
+      "read_p95_ms": 2.8,
+      "read_max_ms": 8.25
+    },
+    "follower_right": {
+      "port": "/dev/ttyFollowerRight",
+      "status": "PASS",
+      "samples": 3600,
+      "errors": [],
+      "baudrate": 1000000,
+      "handshake": "PASS: expected IDs/models and same firmware within arm",
+      "registers_raw": {
+        "shoulder_pan": {
+          "Present_Position": 95,
+          "Present_Voltage": 126,
+          "Present_Temperature": 37,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "shoulder_lift": {
+          "Present_Position": 3331,
+          "Present_Voltage": 124,
+          "Present_Temperature": 37,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "elbow_flex": {
+          "Present_Position": 486,
+          "Present_Voltage": 124,
+          "Present_Temperature": 36,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_flex": {
+          "Present_Position": 197,
+          "Present_Voltage": 125,
+          "Present_Temperature": 37,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_roll": {
+          "Present_Position": 2018,
+          "Present_Voltage": 125,
+          "Present_Temperature": 38,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "gripper": {
+          "Present_Position": 3991,
+          "Present_Voltage": 125,
+          "Present_Temperature": 39,
+          "Torque_Enable": 0,
+          "Status": 0
+        }
+      },
+      "last_positions_raw": {
+        "shoulder_pan": 95,
+        "shoulder_lift": 3331,
+        "elbow_flex": 486,
+        "wrist_flex": 197,
+        "wrist_roll": 2018,
+        "gripper": 3991
+      },
+      "elapsed_s": 60.0,
+      "achieved_hz": 60.0,
+      "read_p95_ms": 3.0,
+      "read_max_ms": 7.73
+    },
+    "leader_left": {
+      "port": "/dev/ttyCH341USB2",
+      "status": "PASS",
+      "samples": 3600,
+      "errors": [],
+      "baudrate": 1000000,
+      "handshake": "PASS: expected IDs/models and same firmware within arm",
+      "registers_raw": {
+        "shoulder_pan": {
+          "Present_Position": 4016,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "shoulder_lift": {
+          "Present_Position": 3774,
+          "Present_Voltage": 54,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "elbow_flex": {
+          "Present_Position": 3451,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_flex": {
+          "Present_Position": 791,
+          "Present_Voltage": 54,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_roll": {
+          "Present_Position": 2245,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "gripper": {
+          "Present_Position": 3801,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        }
+      },
+      "last_positions_raw": {
+        "shoulder_pan": 4016,
+        "shoulder_lift": 3774,
+        "elbow_flex": 3451,
+        "wrist_flex": 791,
+        "wrist_roll": 2245,
+        "gripper": 3801
+      },
+      "elapsed_s": 60.0,
+      "achieved_hz": 60.0,
+      "read_p95_ms": 3.72,
+      "read_max_ms": 6.52
+    },
+    "leader_right": {
+      "port": "/dev/ttyCH341USB3",
+      "status": "PASS",
+      "samples": 3600,
+      "errors": [],
+      "baudrate": 1000000,
+      "handshake": "PASS: expected IDs/models and same firmware within arm",
+      "registers_raw": {
+        "shoulder_pan": {
+          "Present_Position": 1641,
+          "Present_Voltage": 54,
+          "Present_Temperature": 30,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "shoulder_lift": {
+          "Present_Position": 224,
+          "Present_Voltage": 54,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "elbow_flex": {
+          "Present_Position": 880,
+          "Present_Voltage": 54,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_flex": {
+          "Present_Position": 280,
+          "Present_Voltage": 54,
+          "Present_Temperature": 30,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_roll": {
+          "Present_Position": 710,
+          "Present_Voltage": 54,
+          "Present_Temperature": 32,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "gripper": {
+          "Present_Position": 56,
+          "Present_Voltage": 54,
+          "Present_Temperature": 32,
+          "Torque_Enable": 0,
+          "Status": 0
+        }
+      },
+      "last_positions_raw": {
+        "shoulder_pan": 1641,
+        "shoulder_lift": 224,
+        "elbow_flex": 880,
+        "wrist_flex": 280,
+        "wrist_roll": 710,
+        "gripper": 56
+      },
+      "elapsed_s": 60.0,
+      "achieved_hz": 60.0,
+      "read_p95_ms": 2.78,
+      "read_max_ms": 8.4
+    }
+  },
+  "cameras": {
+    "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.4:1.0-video-index0": {
+      "device": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.4:1.0-video-index0",
+      "status": "PASS",
+      "frames": 1762,
+      "backend": "V4L2",
+      "driver": "lerobot.cameras.opencv.OpenCVCamera",
+      "negotiated": {
+        "width": 640.0,
+        "height": 480.0,
+        "fps": 30.0,
+        "fourcc": "MJPG"
+      },
+      "first_frame_stats": {
+        "mean": 232.267,
+        "std": 41.219,
+        "min": 0,
+        "max": 255
+      },
+      "snapshot": "/home/thumbi/so101_camera_frames/camera_0.png",
+      "last_frame_stats": {
+        "mean": 135.486,
+        "std": 32.058,
+        "min": 0,
+        "max": 201
+      },
+      "achieved_fps": 29.32
+    },
+    "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0": {
+      "device": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0",
+      "status": "PASS",
+      "frames": 1761,
+      "backend": "V4L2",
+      "driver": "lerobot.cameras.opencv.OpenCVCamera",
+      "negotiated": {
+        "width": 640.0,
+        "height": 480.0,
+        "fps": 30.0,
+        "fourcc": "MJPG"
+      },
+      "first_frame_stats": {
+        "mean": 194.652,
+        "std": 65.788,
+        "min": 0,
+        "max": 255
+      },
+      "snapshot": "/home/thumbi/so101_camera_frames/camera_1.png",
+      "last_frame_stats": {
+        "mean": 125.583,
+        "std": 54.757,
+        "min": 0,
+        "max": 238
+      },
+      "achieved_fps": 29.28
+    },
+    "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index0": {
+      "device": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index0",
+      "status": "PASS",
+      "frames": 1761,
+      "backend": "V4L2",
+      "driver": "lerobot.cameras.opencv.OpenCVCamera",
+      "negotiated": {
+        "width": 640.0,
+        "height": 480.0,
+        "fps": 30.0,
+        "fourcc": "MJPG"
+      },
+      "first_frame_stats": {
+        "mean": 219.355,
+        "std": 52.994,
+        "min": 0,
+        "max": 255
+      },
+      "snapshot": "/home/thumbi/so101_camera_frames/camera_2.png",
+      "last_frame_stats": {
+        "mean": 133.646,
+        "std": 36.494,
+        "min": 0,
+        "max": 186
+      },
+      "achieved_fps": 29.28
+    }
+  },
+  "reopen_buses": {
+    "follower_left": {
+      "port": "/dev/ttyFollowerLeft",
+      "status": "PASS",
+      "samples": 30,
+      "errors": [],
+      "baudrate": 1000000,
+      "handshake": "PASS: expected IDs/models and same firmware within arm",
+      "registers_raw": {
+        "shoulder_pan": {
+          "Present_Position": 836,
+          "Present_Voltage": 125,
+          "Present_Temperature": 36,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "shoulder_lift": {
+          "Present_Position": 2805,
+          "Present_Voltage": 124,
+          "Present_Temperature": 36,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "elbow_flex": {
+          "Present_Position": 668,
+          "Present_Voltage": 125,
+          "Present_Temperature": 35,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_flex": {
+          "Present_Position": 582,
+          "Present_Voltage": 126,
+          "Present_Temperature": 36,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_roll": {
+          "Present_Position": 1998,
+          "Present_Voltage": 125,
+          "Present_Temperature": 37,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "gripper": {
+          "Present_Position": 3888,
+          "Present_Voltage": 125,
+          "Present_Temperature": 38,
+          "Torque_Enable": 0,
+          "Status": 0
+        }
+      },
+      "last_positions_raw": {
+        "shoulder_pan": 836,
+        "shoulder_lift": 2805,
+        "elbow_flex": 668,
+        "wrist_flex": 582,
+        "wrist_roll": 1998,
+        "gripper": 3888
+      },
+      "elapsed_s": 1.0,
+      "achieved_hz": 30.0,
+      "read_p95_ms": 2.64,
+      "read_max_ms": 4.73
+    },
+    "follower_right": {
+      "port": "/dev/ttyFollowerRight",
+      "status": "PASS",
+      "samples": 30,
+      "errors": [],
+      "baudrate": 1000000,
+      "handshake": "PASS: expected IDs/models and same firmware within arm",
+      "registers_raw": {
+        "shoulder_pan": {
+          "Present_Position": 95,
+          "Present_Voltage": 126,
+          "Present_Temperature": 37,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "shoulder_lift": {
+          "Present_Position": 3331,
+          "Present_Voltage": 125,
+          "Present_Temperature": 37,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "elbow_flex": {
+          "Present_Position": 486,
+          "Present_Voltage": 124,
+          "Present_Temperature": 36,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_flex": {
+          "Present_Position": 197,
+          "Present_Voltage": 125,
+          "Present_Temperature": 37,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_roll": {
+          "Present_Position": 2018,
+          "Present_Voltage": 125,
+          "Present_Temperature": 38,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "gripper": {
+          "Present_Position": 3991,
+          "Present_Voltage": 125,
+          "Present_Temperature": 39,
+          "Torque_Enable": 0,
+          "Status": 0
+        }
+      },
+      "last_positions_raw": {
+        "shoulder_pan": 95,
+        "shoulder_lift": 3331,
+        "elbow_flex": 486,
+        "wrist_flex": 197,
+        "wrist_roll": 2018,
+        "gripper": 3991
+      },
+      "elapsed_s": 1.0,
+      "achieved_hz": 30.0,
+      "read_p95_ms": 2.73,
+      "read_max_ms": 5.77
+    },
+    "leader_left": {
+      "port": "/dev/ttyCH341USB2",
+      "status": "PASS",
+      "samples": 30,
+      "errors": [],
+      "baudrate": 1000000,
+      "handshake": "PASS: expected IDs/models and same firmware within arm",
+      "registers_raw": {
+        "shoulder_pan": {
+          "Present_Position": 4016,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "shoulder_lift": {
+          "Present_Position": 3774,
+          "Present_Voltage": 54,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "elbow_flex": {
+          "Present_Position": 3451,
+          "Present_Voltage": 54,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_flex": {
+          "Present_Position": 791,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_roll": {
+          "Present_Position": 2245,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "gripper": {
+          "Present_Position": 3801,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        }
+      },
+      "last_positions_raw": {
+        "shoulder_pan": 4016,
+        "shoulder_lift": 3774,
+        "elbow_flex": 3451,
+        "wrist_flex": 791,
+        "wrist_roll": 2245,
+        "gripper": 3801
+      },
+      "elapsed_s": 1.0,
+      "achieved_hz": 30.0,
+      "read_p95_ms": 2.76,
+      "read_max_ms": 3.43
+    },
+    "leader_right": {
+      "port": "/dev/ttyCH341USB3",
+      "status": "PASS",
+      "samples": 30,
+      "errors": [],
+      "baudrate": 1000000,
+      "handshake": "PASS: expected IDs/models and same firmware within arm",
+      "registers_raw": {
+        "shoulder_pan": {
+          "Present_Position": 1641,
+          "Present_Voltage": 54,
+          "Present_Temperature": 30,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "shoulder_lift": {
+          "Present_Position": 224,
+          "Present_Voltage": 54,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "elbow_flex": {
+          "Present_Position": 880,
+          "Present_Voltage": 55,
+          "Present_Temperature": 31,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_flex": {
+          "Present_Position": 280,
+          "Present_Voltage": 54,
+          "Present_Temperature": 30,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "wrist_roll": {
+          "Present_Position": 710,
+          "Present_Voltage": 54,
+          "Present_Temperature": 32,
+          "Torque_Enable": 0,
+          "Status": 0
+        },
+        "gripper": {
+          "Present_Position": 56,
+          "Present_Voltage": 54,
+          "Present_Temperature": 32,
+          "Torque_Enable": 0,
+          "Status": 0
+        }
+      },
+      "last_positions_raw": {
+        "shoulder_pan": 1641,
+        "shoulder_lift": 224,
+        "elbow_flex": 880,
+        "wrist_flex": 280,
+        "wrist_roll": 710,
+        "gripper": 56
+      },
+      "elapsed_s": 1.0,
+      "achieved_hz": 30.0,
+      "read_p95_ms": 2.65,
+      "read_max_ms": 6.24
+    }
+  },
+  "usb_changes": [],
+  "usb_final": {
+    "1-1": {
+      "idVendor": "1a86",
+      "idProduct": "809d",
+      "product": "USB2.0 HUB",
+      "speed": "480",
+      "devnum": "67",
+      "power/control": "on"
+    },
+    "1-1.2": {
+      "idVendor": "1a86",
+      "idProduct": "7523",
+      "product": "USB Serial",
+      "speed": "12",
+      "devnum": "69",
+      "power/control": "on"
+    },
+    "1-1.3": {
+      "idVendor": "1a86",
+      "idProduct": "7523",
+      "product": "USB Serial",
+      "speed": "12",
+      "devnum": "70",
+      "power/control": "on"
+    },
+    "1-1.5": {
+      "idVendor": "1a86",
+      "idProduct": "5394",
+      "product": "USB 10/100 LAN",
+      "speed": "480",
+      "devnum": "68",
+      "power/control": "on"
+    },
+    "1-3": {
+      "idVendor": "13d3",
+      "idProduct": "3549",
+      "product": "Bluetooth Radio",
+      "speed": "12",
+      "devnum": "2",
+      "power/control": "on"
+    },
+    "1-4": {
+      "idVendor": "0bda",
+      "idProduct": "5420",
+      "product": "4-Port USB 2.0 Hub",
+      "speed": "480",
+      "devnum": "3",
+      "power/control": "on"
+    },
+    "1-4.1": {
+      "idVendor": "05e3",
+      "idProduct": "0610",
+      "product": "USB2.1 Hub",
+      "speed": "480",
+      "devnum": "72",
+      "power/control": "on"
+    },
+    "1-4.1.3": {
+      "idVendor": "0c45",
+      "idProduct": "6230",
+      "product": "Autodarts DIY Cam",
+      "speed": "480",
+      "devnum": "74",
+      "power/control": "auto"
+    },
+    "1-4.1.4": {
+      "idVendor": "0c45",
+      "idProduct": "6230",
+      "product": "Autodarts DIY Cam",
+      "speed": "480",
+      "devnum": "73",
+      "power/control": "auto"
+    },
+    "1-4.2": {
+      "idVendor": "0c45",
+      "idProduct": "6230",
+      "product": "Autodarts DIY Cam",
+      "speed": "480",
+      "devnum": "75",
+      "power/control": "auto"
+    },
+    "1-4.3": {
+      "idVendor": "1a86",
+      "idProduct": "7523",
+      "product": "USB Serial",
+      "speed": "12",
+      "devnum": "63",
+      "power/control": "on"
+    },
+    "1-4.4": {
+      "idVendor": "1a86",
+      "idProduct": "7523",
+      "product": "USB Serial",
+      "speed": "12",
+      "devnum": "62",
+      "power/control": "on"
+    },
+    "2-3": {
+      "idVendor": "0bda",
+      "idProduct": "0420",
+      "product": "4-Port USB 3.0 Hub",
+      "speed": "10000",
+      "devnum": "2",
+      "power/control": "on"
+    },
+    "2-3.1": {
+      "idVendor": "05e3",
+      "idProduct": "0626",
+      "product": "USB3.1 Hub",
+      "speed": "5000",
+      "devnum": "7",
+      "power/control": "on"
+    },
+    "usb1": {
+      "idVendor": "1d6b",
+      "idProduct": "0002",
+      "product": "xHCI Host Controller",
+      "speed": "480",
+      "devnum": "1",
+      "power/control": "on"
+    },
+    "usb2": {
+      "idVendor": "1d6b",
+      "idProduct": "0003",
+      "product": "xHCI Host Controller",
+      "speed": "10000",
+      "devnum": "1",
+      "power/control": "on"
+    }
+  },
+  "gpu": {
+    "cuda_build": "12.6",
+    "available": true,
+    "status": "PASS",
+    "name": "Orin",
+    "memory_free_total_bytes": [
+      59342184448,
+      65879834624
+    ],
+    "elementwise_sum": 32768.0,
+    "matmul_value": 128.0,
+    "conv_value": 9.0,
+    "cudnn_version": 90300,
+    "loaded_libraries": [
+      "/home/thumbi/workspaces/lerobot_env/lib/python3.10/site-packages/nvidia/cublas/lib/libcublasLt.so.12",
+      "/usr/lib/aarch64-linux-gnu/libcudnn.so.9.3.0",
+      "/usr/lib/aarch64-linux-gnu/libcudnn_engines_precompiled.so.9.3.0",
+      "/usr/lib/aarch64-linux-gnu/libcudnn_engines_runtime_compiled.so.9.3.0",
+      "/usr/lib/aarch64-linux-gnu/libcudnn_graph.so.9.3.0",
+      "/usr/lib/aarch64-linux-gnu/libcudnn_heuristic.so.9.3.0",
+      "/usr/local/cuda-12.6/targets/aarch64-linux/lib/libcublas.so.12.6.1.4",
+      "/usr/local/cuda-12.6/targets/aarch64-linux/lib/libcublasLt.so.12.6.1.4",
+      "/usr/local/cuda-12.6/targets/aarch64-linux/lib/libcudart.so.12.6.68"
+    ]
+  },
+  "communication_result": "PASS",
+  "full_setup_approved": false,
+  "approval_note": "Review package conflicts, GPU, intended cameras, identity/reconnect tests and motion separately."
+}
