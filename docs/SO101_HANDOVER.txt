@@ -1,3 +1,89 @@
+SO101 BIMANUAL RIG (JETSON AGX ORIN) — CURRENT HANDOVER
+Updated 2026-10-25 ~13:05 Asia/Dubai. This top section supersedes everything below it.
+NEXT MODEL: read this section, then ~/.claude memory (so101-rig-naming, so101-next-steps,
+verify-deps-before-changes). Older history follows under "PREVIOUS HANDOVER".
+
+GOAL / DEADLINE
+IEEE Global Robot Championship 2026, Malta, 28-29 Nov 2026, Robot Arm AI Challenge
+(user does the "physical AI" part; startup is in NVIDIA Inception; plans ~$10k AWS for training).
+Rulebook v0.5: https://www.ieeemalta.org/wp-content/uploads/2026/10/Robot-Championship-2026-V0.5.pdf
+(~/Downloads/images.jpeg is NOT the rulebook). Key rules: two identical self-built SO-101 arms,
+bases 500 mm apart (user has set this), clamps; learned policy only (no scripted/teleop control
+in scored runs); ALL inference on the connected computer (the Orin) - no cloud during runs;
+emergency stop REQUIRED (5.7.2); top cam on organizer H-rig + one side pole; <=2 m USB; submit
+report + weights/datasets/code at registration. Games: G1 colour/shape/dynamic sort (4 colours x
+4 shapes x small/large, bins), G2 pouring/folding/wrap (bimanual), final tower duel.
+Objects: user printed WHITE test objects; must reprint in eSun PLA Basic Blue/Fire Engine Red/
+Green + PLA+ Yellow (matte) plus 4 coloured bins before recording real training data.
+
+USER RULES
+- Before ANY drastic change verify all deps match Orin (JetPack 6.2.3, L4T 36.5.2, CUDA 12.6.68,
+  cuDNN 9.3, aarch64, sm_87, Ubuntu 22.04) and SO101 (STS3215, CH340 1a86:7523, 1 Mbaud).
+  Test side-by-side, keep fallback, report evidence.
+- Never start calibration/torque/motion without the user. Use names exactly as below.
+
+NAMING (cables numbered by user)
+  cable1 LEFT FOLLOWER  -> Orin USB-A top beside GPIO (1-4.4) -> /dev/ttyFollowerLeft
+  cable2 RIGHT FOLLOWER -> Orin USB-A below it        (1-4.3) -> /dev/ttyFollowerRight
+  cable3 LEFT LEADER    -> WCH USB-C dock socket      (1-1.2) -> /dev/ttyLeaderLeft
+  cable4 RIGHT LEADER   -> WCH USB-C dock other socket(1-1.3) -> /dev/ttyLeaderRight
+  UGREEN hub -> Orin USB-A 1-4.1; wrist cams in UGREEN socket1 (left, 1-4.1.4) / socket2 (right, 1-4.1.3)
+  top camera -> Orin USB-A 1-4.2. Use /dev/v4l/by-path links (all cams share serial SN0001).
+  Planned calibration IDs: followers thumbi_left/thumbi_right (robot), leaders thumbi_left/
+  thumbi_right (teleop) - matches bi_so_follower/bi_so_leader id suffixing with base id "thumbi".
+
+DAILY CHECK: bash ~/so101_daily_check.sh [--no-cameras] [--seconds N]  (read-only; reports to
+  ~/so101_daily/). Still uses OLD env (0.4.0 venv via with_jetson_cuda.sh). Switch to v061 env
+  after the 0.6.1 hardware test passes.
+
+LEROBOT 0.6.1 MIGRATION (decided by user; not yet switched over)
+- 0.6.1 needs Python 3.12 (core code uses `type X =`). Official PyTorch cp312 aarch64 wheels lack
+  sm_87 (TESTED: "no kernel image"). Jetson AI Lab has no cp312 for CUDA 12.6.
+- BUILT FROM SOURCE (PASS 04:02): torch 2.11.0 + torchvision 0.26.0, py3.12, CUDA 12.6, cuDNN 9.3,
+  sm_87 only, same commit/flags as NVIDIA's Jetson cp310 wheel (OpenBLAS, no MKLDNN, flash +
+  mem-efficient attention), NCCL off. Script ~/workspaces/build_torch_py312.sh, wheels in
+  ~/workspaces/build/wheels, log ~/workspaces/build/build.log (~2.3 h).
+- Env: ~/workspaces/lerobot_v061_env (uv-managed CPython 3.12.15). Source: ~/workspaces/lerobot_v061
+  (tag v0.6.1, editable). Installed with
+    uv pip install --override ~/workspaces/build/overrides.txt -e "lerobot_v061[feetech,core_scripts,training,smolvla,diffusion,peft,async]"
+  pip check clean; NO pip nvidia-* packages; only system CUDA/cuDNN libs load.
+  bi_so_follower / bi_so_leader / so101_* registered. ACT (12-DoF, 3 cams 640x480) GPU fwd 56 ms fp32.
+- TODO torchcodec: PyPI 0.11.1 aarch64 wheel links CUDA 13 (libnvrtc.so.13) -> cannot load.
+  FFmpeg -dev headers are NOW INSTALLED (libavcodec 58.134.100). Next: bash ~/workspaces/build_torchcodec.sh
+  (CPU build vs FFmpeg 4.4; ends with TORCHCODEC_PASS). PyAV 15.1 works meanwhile.
+- Old env ~/workspaces/lerobot_env (0.4.0, py3.10, Jetson AI Lab torch 2.11 cp310) kept as fallback.
+- Build scripts + setup README pushed to GitHub (adarshbaburaj/Thumbi, private) under setup/.
+
+OPEN ISSUE (13:00 2026-10-25) - FOLLOWER USB PORTS
+1. 12:47 daily check: all 4 arms read 600/600 @60 Hz, but on REOPEN both followers (Orin native
+   USB-A 1-4.4, 1-4.3) failed: SerialException [Errno 5] Input/output error; leaders reopened fine.
+   Same follower-only reopen failure was seen on 2026-10-24 (then on UGREEN hub). It is intermittent
+   (passed 22:09 and 01:05). Custom WCH ch341 driver V1.9 is in use.
+2. After USB replug and a 12 V power cycle, BOTH Orin native ports 1-4.3 and 1-4.4 refused to
+   enumerate any device (descriptor read -110, setup address -71, "unable to enumerate"),
+   while cameras on 1-4.1/1-4.2 kept working.
+3. Swap test: cable1 (left follower) plugged into dock socket 1-1.3 enumerated instantly; read-only
+   scservo read: all 6 motors 12.4-12.5 V, comm OK. => follower board + cable OK; Orin ports 1-4.3/4.4
+   (onboard Realtek hub 0bda:5420) in a bad state. Left leader cable3 also dropped 3x at 12:54-12:56
+   (possibly handling).
+4. NEXT: restore canonical wiring (cable4 back in dock 1-1.3, cable1 in 1-4.4), REBOOT the Orin
+   (also first reboot-persistence test), run daily check. If 1-4.3/1-4.4 still fail after reboot:
+   hardware/port issue - consider moving followers to different sockets and updating udev rules +
+   daily check. Then investigate the follower reopen EIO (compare in-kernel ch341 vs WCH V1.9,
+   check whether follower CH340 is powered from the 12 V board rail).
+
+REMAINING PLAN (after ports are stable)
+ a. build torchcodec; rerun read-only arm+camera test with v061 env; 30-min soak (4 arms 60 Hz +
+    3 cams 30 FPS); recording-encoder benchmark (LeRobot AV1/libsvtav1 vs h264 for 3x30 FPS on Orin);
+    camera decode CPU load; switch daily check to v061 env.
+ b. scripts: thumbi_calibrate.sh (4 arms one at a time, ids above), thumbi_teleop.sh (bi_so_follower
+    + bi_so_leader + 3 cams), thumbi_record.sh; software e-stop (torque off both followers) + hardware
+    button parts list.
+ c. With user: calibrate 4 arms (0.6.1 calibrates wrist_roll as full turn; sweep other joints),
+    teleop test, then data collection per round, AWS training (same LeRobot 0.6.1/py3.12), Orin inference
+    benchmarks (ACT fp16, SmolVLA), competition report/submission.
+
+PREVIOUS HANDOVER (2026-10-24, still valid for history)
 SO101 FOUR-ARM + THREE-CAMERA RIG: CURRENT HANDOVER
 PHYSICAL NUMBERED-CABLE CHECK: COMPLETE.
 User independently unplugged cables1,2,3,4 in sequence, reconnecting each to its
