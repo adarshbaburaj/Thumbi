@@ -67,7 +67,56 @@ def bin_roi():
     return tuple(_WA["bin_box"]) if _WA and "bin_box" in _WA else BIN_ROI
 
 
+USE_SAM3 = __import__("os").environ.get("CHAND_NO_SAM3") is None   # Meta SAM 3 for the top camera (local GPU)
+LAST_SOURCE = {"detector": "colour"}
+
+
+def _detect_sam3(img):
+    """Objects from SAM 3 masks ("small red object"); each mask must really be red (colour check inside the mask)."""
+    import sam3_detect
+    res = sam3_detect.segment(img)
+    if res is None:
+        return None
+    red = red_mask(img) > 0
+    x0, y0, x1, y1 = bin_roi()
+    objs = []
+    for r in sorted(res, key=lambda r: -r["score"]):
+        m = r["mask"]
+        area = int(m.sum())
+        if area < MIN_AREA or area > 20000:                       # too small / too big (the bin, the table)
+            continue
+        if red[m].mean() < 0.35:                                   # SAM found an object, but it is not red
+            continue
+        cs, _ = cv2.findContours(m.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(cs, key=cv2.contourArea)
+        (cx, cy), (w, h), ang = cv2.minAreaRect(c)
+        if (x0 <= cx <= x1 and y0 <= cy <= y1) or not in_work_area(cx, cy):
+            continue
+        if any(np.hypot(o["u"] - cx, o["v"] - cy) < 12 for o in objs):   # duplicate mask of the same object
+            continue
+        a_long = np.deg2rad(ang if w >= h else ang + 90.0)
+        objs.append({"id": f"red_{len(objs)}", "colour": "red", "u": round(cx), "v": round(cy),
+                     "angle_deg": round(ang, 1), "size_px": round(max(w, h)), "contour": c, "shape": shape_of(c, w, h),
+                     "axis_px": [round(float(np.cos(a_long)), 3), round(float(np.sin(a_long)), 3)],
+                     "score": round(r["score"], 2), "detector": "sam3"})
+    return objs
+
+
 def detect(img):
+    if USE_SAM3:
+        try:
+            o = _detect_sam3(img)
+            if o is not None:
+                LAST_SOURCE["detector"] = "sam3"
+                x0, y0, x1, y1 = bin_roi()
+                return o, (x0, y0, x1 - x0, y1 - y0)
+        except Exception as e:
+            print("SAM 3 detection failed, colour fallback:", e, flush=True)
+    LAST_SOURCE["detector"] = "colour"
+    return _detect_colour(img)
+
+
+def _detect_colour(img):
     objs = []
     cnts, _ = cv2.findContours(red_mask(img), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     x0, y0, x1, y1 = bin_roi()

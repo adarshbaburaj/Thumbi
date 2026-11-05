@@ -150,6 +150,8 @@ def main():
         viz.start()
     cam = cams.Cams.start(); viz.stream(cam)
     print("cameras on:", list(cam.cams), flush=True)
+    if perceive.USE_SAM3:                       # load + warm up SAM 3 now (first call ~13 s), not during the first look
+        t0 = time.time(); perceive.detect(cam.fresh("top")); print(f"object detector: {perceive.LAST_SOURCE['detector']} (warm-up {time.time() - t0:.0f} s)", flush=True)
     fR = SOFollower(SOFollowerRobotConfig(port=FOLLOWER_PORT, id=ARM_ID, max_relative_target=5.0)); fR.connect(calibrate=False)
     execute.boost_gripper(fR)
     hold = lambda: st["pause"]                       # workers never touch Tk
