@@ -49,8 +49,30 @@ for _j in ET.parse(URDF).getroot().findall("joint"):
         LIMITS[_j.get("name")] = (float(_j.find("limit").get("lower")), float(_j.find("limit").get("upper")))
 
 
+# precomputed per joint (speed: plan_pick calls fk ~3-4k times; this is ~4x faster than building matrices each call)
+_PRE = []
+for _name, _typ, _To, _axis in CHAIN:
+    if _typ == "revolute" and _name in JOINTS:
+        _ax = _axis / np.linalg.norm(_axis)
+        _K = np.array([[0, -_ax[2], _ax[1]], [_ax[2], 0, -_ax[0]], [-_ax[1], _ax[0], 0]])
+        _PRE.append((_To, JOINTS.index(_name), _K, _K @ _K))
+    else:
+        _PRE.append((_To, None, None, None))
+
+
 def fk(q_deg):
     """q_deg: 5 LeRobot degrees (pan, lift, elbow, wrist_flex, wrist_roll) -> 4x4 tip pose, translation in mm."""
+    q = np.deg2rad(np.asarray(q_deg, float))
+    R, p = np.eye(3), np.zeros(3)
+    for To, i, K, KK in _PRE:
+        p = p + R @ To[:3, 3]; R = R @ To[:3, :3]
+        if i is not None:
+            R = R @ (np.eye(3) + np.sin(q[i]) * K + (1 - np.cos(q[i])) * KK)
+    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = p * 1000.0
+    return T
+
+
+def _fk_old(q_deg):
     q = dict(zip(JOINTS, np.deg2rad(np.asarray(q_deg, float))))
     T = np.eye(4)
     for name, typ, To, axis in CHAIN:
@@ -91,7 +113,11 @@ def ik(target_mm, q0_deg, down=True, iters=200, tol_mm=1.0, axis=None):
             J[:, i] = (resid(q + dq) - r) / eps
         lam = 2.0
         step = -np.linalg.solve(J.T @ J + lam * np.eye(4), J.T @ r)
-        q[:4] = np.clip(q[:4] + np.clip(step, -10, 10), lo[:4], hi[:4])
+        q_new = np.clip(q[:4] + np.clip(step, -10, 10), lo[:4], hi[:4])
+        moved = np.abs(q_new - q[:4]).max()
+        q[:4] = q_new
+        if moved < 2e-3:          # converged (a 5-DoF arm often can't match the tool axis exactly: stop, don't spin)
+            break
     return q, float(np.linalg.norm(fk_xyz(q) - target))
 
 

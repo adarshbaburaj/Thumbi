@@ -16,10 +16,18 @@ PATHS = {
 _active = None
 
 
+# Capture size per camera. The top camera captures 1280x960 (same field of view as 640x480, checked 2026-11-20:
+# snapshots/fov_compare.jpg) so the shape VLM gets 4x the pixels per object; everything geometric (calibration, SAM,
+# areas, thresholds) still works on the 640x480 image that latest()/fresh() return. *_full() = the 1280x960 frame.
+WORK = (640, 480)
+CAPTURE = {"top": (1280, 960)}
+
+
 class _Cam(threading.Thread):
     def __init__(self, name, path):
         super().__init__(daemon=True)
         self.name, self.path = name, path
+        self.size = CAPTURE.get(name, WORK)
         self.frame, self.t, self.ok = None, 0.0, False
         self.cond = threading.Condition()
         self.running = True
@@ -27,7 +35,7 @@ class _Cam(threading.Thread):
     def run(self):
         c = cv2.VideoCapture(self.path, cv2.CAP_V4L2)
         c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        c.set(3, 640); c.set(4, 480); c.set(cv2.CAP_PROP_FPS, 30)
+        c.set(3, self.size[0]); c.set(4, self.size[1]); c.set(cv2.CAP_PROP_FPS, 30)
         c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         while self.running:
             ok, f = c.read()
@@ -55,11 +63,22 @@ class Cams:
                 time.sleep(0.05)
         return _active
 
+    @staticmethod
+    def _work(f):
+        return f if f is None or f.shape[1] == WORK[0] else cv2.resize(f, WORK, interpolation=cv2.INTER_AREA)
+
     def latest(self, name):
+        c = self.cams.get(name)
+        return None if c is None else self._work(c.frame)
+
+    def latest_full(self, name):
         c = self.cams.get(name)
         return None if c is None else c.frame
 
     def fresh(self, name, settle_frames=2, timeout=2.0):
+        return self._work(self.fresh_full(name, settle_frames, timeout))
+
+    def fresh_full(self, name, settle_frames=2, timeout=2.0):
         """A frame captured after this call (skip `settle_frames` to let auto-exposure/motion blur settle)."""
         c = self.cams[name]
         t_call, n = time.time(), 0

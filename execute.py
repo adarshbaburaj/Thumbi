@@ -43,6 +43,21 @@ def boost_gripper(follower):
     return {k: b.read(k, "gripper", normalize=False) for k in GRIP_BOOST}
 
 
+# Smoothing at the servo (user 2026-11-20 14:05: arm shaky when turning). LeRobot's configure() sets every servo's
+# Acceleration to 254 (= no ramp): each 50 Hz target step makes the servo sprint and stop -> a staircase velocity,
+# worst on the pan joint that turns the whole arm. A hardware ramp blends the steps (the servo-side equivalent of
+# temporal ensembling). STS3215 unit = 100 steps/s^2 ~ 8.8 deg/s^2; our min-jerk moves need < ~40 deg/s^2 (4-5 units),
+# so these values smooth the 20 ms steps without slowing the planned motion. Re-applied after every connect.
+SERVO_ACCEL = {"shoulder_pan": 30, "shoulder_lift": 40, "elbow_flex": 40, "wrist_flex": 60, "wrist_roll": 60}
+
+
+def smooth_servos(follower, accel=None):
+    b = follower.bus
+    for m, a in (accel or SERVO_ACCEL).items():
+        b.write("Acceleration", m, int(a))
+    return {m: b.read("Acceleration", m, normalize=False) for m in SERVO_ACCEL}
+
+
 def pushback(load, cur):
     return abs(load) > HOLD_LOAD or cur > HOLD_CUR
 
@@ -165,7 +180,10 @@ class Mover:
             k = min(int(np.searchsorted(cum, d, side="right")) - 1, len(seg) - 1)
             a = 0 if seg[k] == 0 else (d - cum[k]) / seg[k]
             qd = P[k] + (P[k + 1] - P[k]) * min(1.0, a)
-            self.bias = np.clip(self.bias + 0.5 * KI * (qd - self.read()), -MAX_BIAS, MAX_BIAS)
+            # sag integral ONLY in the last part of the path (user 2026-11-20 13:45: arm shaky; integrating the servo's
+            # normal lag while moving built bias that then overshot). Mid-path: just keep sending, no bus read.
+            if i / n >= INTEGRATE_FROM:
+                self.bias = np.clip(self.bias + 0.5 * KI * (qd - self.read()), -MAX_BIAS, MAX_BIAS)
             self._send(qd + self.bias, grip)
             t_next += 1 / HZ
             time.sleep(max(0.0, t_next - time.perf_counter()))
@@ -260,7 +278,8 @@ import kin  # noqa: E402
 
 APPROACH_MM = 60.0   # back off along the tool axis before the grasp
 LIFT_MM = 70.0
-REACH_MM = (90.0, 375.0)
+REACH_MM = (175.0, 375.0)   # min 175 (user 2026-11-20 13:55): closer grasps folded the arm into itself and it rubbed
+MIN_PATH_R_MM = 130.0        # no tip point of the approach / lift lines closer than this to the arm's own base axis
 
 
 def _rotz(v, a):
@@ -362,7 +381,7 @@ def roll_across(seed, axis_px, calib):
     return float(best)
 
 
-def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0):
+def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy=None):
     """Joint targets for one rock, from the demo's grasp style:
     the demo's tip offset and tool tilt are expressed relative to the rock's direction from the base and
     rotated to the new rock. Seeded from the demo grasp joints so the arm uses the same posture."""
@@ -386,11 +405,20 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0):
         descend, e2 = line(tip - APPROACH_MM * axis, tip, q_grasp, axis, backwards=True)
         lift, e3 = line(tip, tip + [0, 0, LIFT_MM], q_grasp, axis)
         err = max(e1, e2, e3)
+        r_min = min(np.hypot(*kin.fk_xyz(q)[:2]) for q in np.vstack([descend, lift]))
+        if r_min < MIN_PATH_R_MM:
+            err = max(err, 50.0)          # self-collision risk: the tool would pass too close to the arm's own base
         if err <= 6:
             break
     else:
         raise ValueError(f"no smooth straight-line grasp (IK/posture error {err:.1f})")
     q_pre, q_lift = descend[0], lift[-1]
+    if bin_xy is not None:              # Game 1: carry to a LIVE bin position (any of the 4 bins, they can move)
+        g1 = plan_bin_carry(calib, bin_xy, q_lift)
+        return dict(q_pre=q_pre, q_grasp=q_grasp, q_lift=q_lift, descend=descend, lift=lift, tip=tip.round(1).tolist(),
+                    ik_err=round(err, 1), tilt_blend=blend, pre_tip=(tip - APPROACH_MM * axis), axis=axis,
+                    az=float(np.arctan2(y, x)), shift=list(shift), rock=rock, calib=calib, tilt_min=tilt_min, dz=dz,
+                    bin_xy=list(bin_xy), **g1)
     # carry: demo path with the grasp difference faded out, so it ends exactly at the demo drop pose
     C = np.array(skill["carry_q_deg"], float)
     delta = q_grasp - np.array(skill["grasp"]["q_deg"], float)
@@ -409,6 +437,68 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0):
                 rock=rock, calib=calib, tilt_min=tilt_min, dz=dz)
 
 
+# ---------------------------------------------------------------- Game 1: drop into a live bin
+# Heights are relative to the TABLE (table z = calib rock_top_z_mm - rock_height_mm, ~-28 mm in the arm frame).
+G1_BIN_RIM_MM = 100.0      # bin rim above the table (user measured ~10 cm, 2026-11-20)
+G1_DROP_CLEAR_MM = 35.0    # release tip this far above the rim: grasp is ~10 mm above the table, so the object's
+                           # bottom hangs ~15 mm below the tip -> ~20 mm over the rim; tallest object (L cylinder) 8 cm
+G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
+G1_DZ = {"small": 0.0, "large": 5.0}    # grip large objects a bit higher; tune at the rig
+
+
+def table_z(calib):
+    return float(calib["rock_top_z_mm"]) - float(calib.get("rock_height_mm", 30.0))
+
+
+def _ik_any(p, seed, axes):
+    """IK for point p: position only first (a drop needs no exact tool angle) if the gripper then points at least
+    ~60 deg down; else the first tool direction from `axes` that reaches it within 4 mm."""
+    q, e = kin.ik(p, seed, down=False, axis=None, iters=120)
+    if e < 4.0 and kin.fk(q)[2, 2] < -0.5:
+        return q, e
+    best = (None, 1e9)
+    for ax in axes:
+        q, e = kin.ik(p, seed, down=False, axis=ax)
+        if e < 4.0:
+            return q, e
+        if e < best[1]:
+            best = (q, e)
+    return best
+
+
+def plan_bin_carry(calib, bin_xy, q_lift):
+    """Carry for one drop: lift pose -> straight up to transit height -> over the bin at transit height -> down to
+    release height (rim + clearance). Tool pointing down, or tilted outward if the bin is too far for vertical.
+    Returns dict(carry=Nx5 path, drop=release pose, above_bin=pose to back out to, bin_tip=[x,y,z])."""
+    tz = table_z(calib)
+    bx, by = float(bin_xy[0]), float(bin_xy[1])
+    r = np.hypot(bx, by)
+    if r > REACH_MM[1] + 60:
+        raise ValueError(f"bin at {r:.0f} mm, out of reach")
+    out_dir = np.array([bx / r, by / r, 0.0])
+    axes = [np.array([0, 0, -1.0])] + [(np.array([0, 0, -1.0]) * np.cos(a) + out_dir * np.sin(a)) for a in np.deg2rad((25, 45, 60))]
+    p_lift = kin.fk_xyz(q_lift)
+    zt = tz + G1_TRANSIT_MM
+    zd = tz + G1_BIN_RIM_MM + G1_DROP_CLEAR_MM
+    q_up, e1 = _ik_any([p_lift[0], p_lift[1], max(zt, p_lift[2])], q_lift, axes)
+    seed = q_up.copy(); seed[0] = -np.rad2deg(np.arctan2(by, bx)) + (q_lift[0] + np.rad2deg(np.arctan2(p_lift[1], p_lift[0])))
+    q_over, e2 = _ik_any([bx, by, max(zt, zd)], seed, axes)
+    q_drop, e3 = _ik_any([bx, by, zd], q_over, axes)
+    err = max(e1, e2, e3)
+    if err > 8:
+        raise ValueError(f"no drop pose over the bin at ({bx:.0f},{by:.0f}) (IK error {err:.0f} mm)")
+    # joint-space sweep q_up -> q_over: check it stays above the rims; add a mid waypoint at transit height if not
+    path = [q_lift, q_up]
+    sweep = [q_up + (q_over - q_up) * t for t in np.linspace(0, 1, 9)]
+    if min(kin.fk_xyz(q)[2] for q in sweep) < tz + G1_BIN_RIM_MM + 15:
+        mid = (kin.fk_xyz(q_up) + kin.fk_xyz(q_over)) / 2; mid[2] = zt + 20
+        q_mid, _ = _ik_any(mid, (q_up + q_over) / 2, axes)
+        path.append(q_mid)
+    path += [q_over, q_drop]
+    return dict(carry=np.array(path), drop=q_drop, above_bin=q_over, bin_tip=[round(bx), round(by), round(zd)],
+                carry_err=round(err, 1))
+
+
 MAX_GRASPS = 4
 
 
@@ -422,13 +512,16 @@ def _retreat(mv, plan):
     mv.follow(plan["descend"][::-1][1:], peak_deg_s=25)
 
 
-def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, place=None, end_pose=None):
+def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, place=None, end_pose=None, rebin=None):
     """Executes a plan. step(name) is called before each phase (the mission uses it for step mode / HUD).
     vis (optional, see Vision) adds the camera checks: aim before closing, hold after lifting.
-    Returns dict(held=bool, grip=value, aim=[...], hold=...)."""
+    Returns dict(held=bool, grip=value, aim=[...], hold=...).
+    Game 1: plan from plan_pick(bin_xy=...); rebin(plan) -> new bin (x, y) mm if the bin moved (Round 3), else None:
+    checked over the bin, the arm re-aims before releasing. end_pose="stay": finish above the bin (no home move;
+    the next pick starts from there)."""
     g = skill["gripper"]
     g_open = g["open"] + 8          # a little wider than the demo for slack
-    home = mv.q.copy() if end_pose is None else np.asarray(end_pose, float)   # where to finish (rest or scan pose)
+    home = mv.q.copy() if end_pose is None or isinstance(end_pose, str) else np.asarray(end_pose, float)   # rest or scan pose
     out = {"aim": []}
     step("approach"); mv.move(plan["q_pre"], grip=g_open)
     # (the wrist-camera jacobian self-calibration is no longer needed: depth/side come from Jev's 'where' choice)
@@ -523,6 +616,12 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         place(mv, plan)
     elif held:
         step("carry");  mv.follow(plan["carry"][1:])
+        if rebin is not None and "bin_xy" in plan:
+            new = rebin(plan)
+            if new is not None:                       # the judge moved the bin: re-aim from where we are
+                g1 = plan_bin_carry(plan["calib"], new, mv.q)
+                print(f"  bin moved -> re-aim to ({new[0]:.0f},{new[1]:.0f})", flush=True); viz.text("bin moved: re-aim")
+                mv.follow(g1["carry"][2:]); plan = {**plan, **g1, "bin_xy": list(new)}; out["rebinned"] = list(new)
         mv.move(plan["drop"], settle_s=0.3)
         pos, load, cur = mv.grip_sense()                 # still pushing back over the bin = it really got there
         out["at_drop"] = {"pos": round(pos, 1), "load": load, "cur": cur, "held": bool(pos > GRIP_CLOSED + 2.0 and pushback(load, cur))}
@@ -531,7 +630,10 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
             mv.move(plan["above_bin"], settle_s=0.2)     # fingers out of the bin before anything else
     else:
         mv.gripper(g_open, wait=0.3)
-    step("home");     mv.move(home, grip=g["close_cmd"] + 6)  # rest, or the scan pose
+    if isinstance(end_pose, str) and end_pose == "stay":
+        pass                                         # above the bin (or above the object after a miss: already lifted)
+    else:
+        step("home");     mv.move(home, grip=g["close_cmd"] + 6)  # rest, or the scan pose
     out.update(held=held, grip=gm, shift_rt=[round(float(v), 1) for v in world_to_rt(plan["shift"], plan["az"])])
     return out
 

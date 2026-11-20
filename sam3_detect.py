@@ -5,6 +5,7 @@ perceive.detect() uses it for the top camera: each mask becomes one object (cent
 axis from the mask). The text embedding is computed once and reused; the model runs in bfloat16 on CUDA.
 If SAM 3 cannot load (no weights / no GPU memory), perceive falls back to colour segmentation.
 """
+import os
 import time
 import threading
 import numpy as np
@@ -13,7 +14,7 @@ MODEL_ID = "facebook/sam3"
 PROMPT = "small red object"
 SCORE_MIN = 0.4
 _lock = threading.Lock()
-_state = {"model": None, "proc": None, "text": None, "dev": None, "dtype": None, "err": None}
+_state = {"model": None, "proc": None, "text": None, "texts": {}, "dev": None, "dtype": None, "err": None}
 
 
 def _load():
@@ -26,7 +27,19 @@ def _load():
     with torch.no_grad():
         t = proc(text=PROMPT, return_tensors="pt").to(dev)
         text = {"input_ids": t["input_ids"], "attention_mask": t.get("attention_mask")}
+    if dev == "cuda" and os.environ.get("CHAND_SAM3_COMPILE", "1") == "1":
+        # Orin bench 2026-11-20: vision encoder = 0.55 of 0.70 s; torch.compile (inductor, triton 3.6) -> 0.76 -> 0.59 s
+        # per frame, masks identical (min IoU 0.993). Costs ~50 s on the first call (warm-up), cached on disk after.
+        model.vision_encoder = torch.compile(model.vision_encoder)   # also used by get_vision_features (segment_many)
     _state.update(model=model, proc=proc, text=text, dev=dev, dtype=dtype)
+
+
+def warm_up(img_bgr, prompt=None):
+    """Load + run once (compile happens here, not during the first real look). Returns seconds."""
+    t0 = time.time()
+    if available():
+        segment(img_bgr, prompt=prompt); segment(img_bgr, prompt=prompt)
+    return time.time() - t0
 
 
 def available():
@@ -40,8 +53,18 @@ def available():
         return _state["model"] is not None
 
 
-def segment(img_bgr, threshold=SCORE_MIN):
-    """List of dict(mask (H,W bool), box [x0,y0,x1,y1], score) for the prompt."""
+def _text(prompt):
+    """Text embedding inputs for a prompt (computed once per prompt and cached)."""
+    if prompt is None or prompt == PROMPT:
+        return _state["text"]
+    if prompt not in _state["texts"]:
+        t = _state["proc"](text=prompt, return_tensors="pt").to(_state["dev"])
+        _state["texts"][prompt] = {"input_ids": t["input_ids"], "attention_mask": t.get("attention_mask")}
+    return _state["texts"][prompt]
+
+
+def segment(img_bgr, threshold=SCORE_MIN, prompt=None):
+    """List of dict(mask (H,W bool), box [x0,y0,x1,y1], score) for the prompt (default PROMPT)."""
     import torch
     from PIL import Image
     if not available():
@@ -51,7 +74,7 @@ def segment(img_bgr, threshold=SCORE_MIN):
     with _lock, torch.no_grad():
         inp = proc(images=rgb, return_tensors="pt").to(_state["dev"])
         pv = inp["pixel_values"].to(_state["dtype"])
-        kw = {k: v for k, v in _state["text"].items() if v is not None}
+        kw = {k: v for k, v in _text(prompt).items() if v is not None}
         out = m(pixel_values=pv, **kw)
         res = proc.post_process_instance_segmentation(out, threshold=threshold, mask_threshold=0.5,
                                                       target_sizes=inp.get("original_sizes").tolist())[0]
@@ -60,6 +83,29 @@ def segment(img_bgr, threshold=SCORE_MIN):
         objs.append({"mask": mask.cpu().numpy().astype(bool), "box": [float(v) for v in box.float().cpu().tolist()],
                      "score": float(score)})
     return objs
+
+
+def segment_many(img_bgr, prompts):
+    """Several prompts on ONE image: the vision encoder (the expensive part, ~0.45 s compiled) runs once, then only the
+    DETR decoder per prompt (~0.15 s each). prompts = {prompt: threshold}. Returns {prompt: [dict(mask, box, score)]}."""
+    import torch
+    from PIL import Image
+    if not available():
+        return None
+    m, proc = _state["model"], _state["proc"]
+    rgb = Image.fromarray(img_bgr[:, :, ::-1].copy())
+    out_all = {}
+    with _lock, torch.no_grad():
+        inp = proc(images=rgb, return_tensors="pt").to(_state["dev"])
+        ve = m.get_vision_features(pixel_values=inp["pixel_values"].to(_state["dtype"]))
+        for prompt, thr in prompts.items():
+            kw = {k: v for k, v in _text(prompt).items() if v is not None}
+            out = m(vision_embeds=ve, **kw)
+            res = proc.post_process_instance_segmentation(out, threshold=thr, mask_threshold=0.5,
+                                                          target_sizes=inp.get("original_sizes").tolist())[0]
+            out_all[prompt] = [{"mask": mk.cpu().numpy().astype(bool), "box": [float(v) for v in b.float().cpu().tolist()],
+                                "score": float(sc)} for mk, b, sc in zip(res["masks"], res["boxes"], res["scores"])]
+    return out_all
 
 
 if __name__ == "__main__":     # quick test on an image: python sam3_detect.py snapshots/top_newcam.jpg

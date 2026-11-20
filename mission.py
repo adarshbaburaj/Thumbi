@@ -16,7 +16,7 @@ ARGS = sys.argv[1:]
 BACKEND = ARGS[ARGS.index("--backend") + 1] if "--backend" in ARGS else "meta_api"
 STEP = "--step" in ARGS
 JUDGE = "--no-judge" not in ARGS and "--offline" not in ARGS
-TWO_ARM = "--one-arm" not in ARGS and (HERE / "calib_left.json").exists() and Path("/dev/ttyFollowerRight").exists()
+TWO_ARM = "--one-arm" not in ARGS and (HERE / "calib_left.json").exists() and Path("/dev/ttyFollowerLeft").exists()
 MAX_PICKS = int(ARGS[ARGS.index("--max-picks") + 1]) if "--max-picks" in ARGS else 8
 
 if "--offline" in ARGS:
@@ -33,7 +33,7 @@ import cv2
 import kin, perceive, brain, execute, judge, cams, viz, two_arm, assist, cost, autotune
 from execute import Mover
 
-FOLLOWER_PORT, ARM_ID = "/dev/ttyFollowerLeft", "thumbi_right"
+FOLLOWER_PORT, ARM_ID = two_arm.RIGHT_PORT, two_arm.RIGHT_ID
 
 
 def _fails(r, history):
@@ -463,5 +463,378 @@ def main():
         cam.stop()
 
 
+# ============================================================================ GAME 1 (IEEE Malta, rulebook v0.7 §5.8.1)
+#   python mission.py --g1 --round 1|2|3 [--one-arm] [--dry] [--no-viz]
+# Round 1 colour -> same-colour bin. Rounds 2/3 shape -> bin (cube red, cylinder blue, dodecahedron green,
+# pentagonal prism ["hexagonal prism" in the rulebook] yellow). Round 3: the judge moves bins/objects while we work.
+# Wrong bin = negative points -> in shape rounds an object is only CARRIED once its shape is verified by two
+# differently-worded VLM answers (perceive.G1World); "other"/unsure objects are left alone.
+# Perception never blocks the arms: G1World runs SAM 3 (~1 Hz) + the VLM pool in the background; the dispatcher
+# reads snapshots. Each arm thread: plan (IK, ~0.3-1 s) -> pick -> carry to the bin's live position -> release ->
+# stays above the bin -> next object. Two arms: an arm whose object or bin lies near/over the midline between the
+# two bases holds the ZONE lock for that whole job; claims keep the arms >= CLAIM_PX apart.
+# --dry: no motors; plans are computed, and a "pick" just waits SIM_PICK_S and removes the object (logic test).
+SHAPE_BIN = {"cube": "red", "cylinder": "blue", "dodecahedron": "green", "pentagonal prism": "yellow"}
+CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other's object / bin
+MID_MARGIN_PX = 70     # jobs within this distance of the midline (or across it) need the shared-zone lock
+BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
+BIN_MOVED_MM = 25.0    # Round 3: re-aim over the bin if it moved more than this since planning
+OBJ_MOVED_PX = 12      # Round 3: object moved more than this before the descent -> abort and re-plan
+SIM_PICK_S = 6.0
+
+
+class _JobAbort(Exception):
+    pass
+
+
+def _plan_worker(args):
+    """Runs in a planner PROCESS (pool of 4: IK is pure numpy/Python, so threads would fight the 50 Hz motor loops
+    for the GIL). Returns (key, plan or None, error)."""
+    key, rock, skill, calib, shift, dz, bin_xy = args
+    try:
+        return key, execute.plan_pick(rock, skill, calib, shift=shift, dz=dz, bin_xy=bin_xy), None
+    except ValueError as e:
+        return key, None, str(e)
+
+
+def _dest(o, rnd):
+    if rnd == 1:
+        return o["colour"]
+    return SHAPE_BIN.get(o.get("shape"))
+
+
+G1_DROP_REACH_MM = 360.0   # the release pose (tip ~135 mm over the table) reaches this far reliably
+
+
+def _bin_point(bin_, base_px, r_mm=None):
+    """Release pixel: the bin CENTRE (user 14:10: a drop near the rim of the green bin) if the arm reaches it;
+    otherwise the first point from the centre toward the arm base that is within G1_DROP_REACH_MM, while staying at
+    least BIN_INSET_PX inside the outline. r_mm(u, v) -> distance from this arm's base in mm."""
+    c = bin_["contour"].reshape(-1, 2).astype(np.float32)
+    cu, cv_ = float(bin_["u"]), float(bin_["v"])
+    if r_mm is None or r_mm(cu, cv_) <= G1_DROP_REACH_MM:
+        return cu, cv_
+    d = np.array([base_px[0] - cu, base_px[1] - cv_]); n = np.linalg.norm(d)
+    if n < 1:
+        return cu, cv_
+    d /= n
+    best = (cu, cv_)
+    for t in range(0, 400, 3):
+        p = (cu + d[0] * t, cv_ + d[1] * t)
+        if cv2.pointPolygonTest(c, p, True) < BIN_INSET_PX:
+            break
+        best = p
+        if r_mm(*p) <= G1_DROP_REACH_MM:
+            break
+    return best
+
+
+def g1_main():
+    import os, threading
+    import tkinter as tk
+    os.environ["HF_HUB_OFFLINE"] = "1"; os.environ["TRANSFORMERS_OFFLINE"] = "1"   # rules: no cloud during runs
+    rnd = int(ARGS[ARGS.index("--round") + 1]) if "--round" in ARGS else 1
+    DRY = "--dry" in ARGS
+    names = ["right"] if "--one-arm" in ARGS else ["right", "left"]
+    skill = json.load(open(HERE / "skill.json"))
+    cal = {a: two_arm.calib(a) for a in names}
+    A_inv = {a: np.linalg.inv(np.vstack([np.asarray(cal[a]["A_px_to_mm"], float), [0, 0, 1]])) for a in names}
+    to_mm = lambda a, u, v: perceive.to_mm(u, v, cal[a])
+    to_px = lambda a, x, y: (A_inv[a] @ [x, y, 1.0])[:2]
+    base_px = {a: to_px(a, 0, 0) for a in names}
+    if len(names) == 2:                         # midline between the two bases (perpendicular bisector), in px
+        b0, b1 = base_px["right"], base_px["left"]
+        mid, nrm = (b0 + b1) / 2, (b1 - b0) / np.linalg.norm(b1 - b0)
+        side = lambda a, u, v: float(np.dot(np.array([u, v]) - mid, nrm)) * (-1 if a == "right" else 1)  # >0: own side
+    else:
+        side = lambda a, u, v: 1e9
+
+    # ---------------------------------------------------------------- planner pool (plans are computed AHEAD)
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    planner = ProcessPoolExecutor(4, mp_context=mp.get_context("fork"))
+    list(planner.map(time.sleep, [0.2] * 4))          # fork the 4 workers NOW, before CUDA/SAM 3 is initialised
+    plans, plan_futs = {}, {}                         # key -> (plan|None, err)
+
+    def plan_key(a, o, bp):
+        return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"])
+
+    def request_plan(a, o, bp):
+        k = plan_key(a, o, bp)
+        if k in plans or k in plan_futs:
+            return k
+        x, y = to_mm(a, o["u"], o["v"]); bx, by = to_mm(a, *bp)
+        rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
+        args = (k, {"x_mm": x, "y_mm": y, "shape": o.get("shape"), "id": o["id"]}, skill, cal[a],
+                execute.rt_to_world(rt, np.arctan2(y, x)), execute.G1_DZ.get(o["size"], 0.0), (bx, by))
+        plan_futs[k] = planner.submit(_plan_worker, args)
+        return k
+
+    def collect_plans():
+        for k in [k for k, f in plan_futs.items() if f.done()]:
+            f = plan_futs.pop(k)
+            try:
+                _, pl, err = f.result()
+            except Exception as e:
+                pl, err = None, f"planner crashed: {e}"
+            plans[k] = (pl, err)
+
+    # ---------------------------------------------------------------- hardware
+    cam = cams.Cams.start(("top",) if DRY else ("top", "right_wrist", "left_wrist"))
+    arms = {}
+    if not DRY:
+        for a in names:
+            f = two_arm.connect(a)           # refuses a port <-> calibration mismatch
+            execute.boost_gripper(f); execute.smooth_servos(f)
+            arms[a] = {"mv": Mover(f, None, name=a)}
+    else:
+        class _Sim:
+            def __init__(self, q): self.q = np.array(q, float); self.q_cmd = self.q
+        for a in names:
+            arms[a] = {"mv": _Sim(skill["rest_q_deg"])}
+    for a in names:
+        arms[a].update(rest=arms[a]["mv"].q.copy(), job=None, status="idle (rest)", claim=None, at_rest=True)
+
+    # ---------------------------------------------------------------- perception (background)
+    def tip_px(a):
+        mv = arms[a]["mv"]
+        t = kin.fk_xyz(getattr(mv, "q_cmd", mv.q))
+        return to_px(a, t[0], t[1])
+
+    def near_busy_tip(u, v, r=CARRY_IGNORE_PX):
+        return any(arms[a]["job"] is not None and np.hypot(*(tip_px(a) - [u, v])) < r for a in names)
+
+    if True:
+        import sam3_detect
+        t0 = time.time(); sam3_detect.warm_up(cam.fresh("top"), perceive.G1_PROMPT)
+        print(f"SAM 3 ready ({time.time() - t0:.0f} s); VLM {'up' if perceive.vlm_up() else 'DOWN (shapes from outline geometry!)'}", flush=True)
+    sim_gone = []          # --dry: "binned" objects are still on the real table -> ignore them from then on
+    world = perceive.G1World(lambda: cam.fresh_full("top", settle_frames=0), vote=rnd > 1,
+                             occluded=lambda u, v: near_busy_tip(u, v, 110),
+                             ignore=lambda u, v: near_busy_tip(u, v) or any(np.hypot(u - g[0], v - g[1]) < 15 for g in sim_gone))
+    world.look()                                # first look now (shapes start in the background)
+
+    # ---------------------------------------------------------------- UI
+    root = tk.Tk(); root.title(f"chand GAME 1 round {rnd}")
+    lab = tk.Label(root, font=("Sans", 14), width=110, height=12, justify="left"); lab.pack()
+    st = {"pause": "--autostart" not in ARGS, "quit": False}       # --autostart only for --dry tests
+    max_s = float(ARGS[ARGS.index("--max-s") + 1]) if "--max-s" in ARGS else 1e9
+    def key(e):
+        if e.char == " ": st["pause"] = not st["pause"]
+        if e.char and e.char.lower() == "q": st["quit"] = True; st["pause"] = False
+    root.bind("<Key>", key)
+    root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True, pause=False))
+    for a in names:
+        if not DRY: arms[a]["mv"].hold = lambda: st["pause"]
+    info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None}
+    ZONE = threading.Lock()
+    lock = threading.Lock()
+
+    def ui(extra=""):
+        el = 0 if info["t0"] is None else time.time() - info["t0"]
+        objs, bins = world.snapshot()
+        lines = [f"GAME 1 ROUND {rnd}  {'PAUSED (SPACE)' if st['pause'] else 'RUNNING'}   t {el:5.1f} s / 300   "
+                 f"binned {len(info['binned'])}   points (if all correct) {info['points']}",
+                 f"seen: {len(objs)} objects, shapes verified {sum(o['verified'] for o in objs)}, bins {sorted(bins)}, "
+                 f"look {world.stats['look_s']} s, VLM calls {world.stats['vlm_calls']}"]
+        for a in names:
+            lines.append(f"{a.upper():5s}: {arms[a]['status']}")
+        lines += [extra, "SPACE pause/resume    Q stop (arms go to rest)"]
+        try:
+            lab.configure(text="\n".join(lines)); root.update()
+        except tk.TclError:
+            st["quit"] = True
+
+    # ---------------------------------------------------------------- choosing work
+    def eligible(o):
+        if rnd > 1 and not (o["verified"] and o["shape"] in SHAPE_BIN):
+            return False
+        return info["failed"].get(o["tid"], 0) < 2 and _dest(o, rnd) is not None
+
+    def needs_zone(a, pts):
+        return len(names) == 2 and any(side(a, u, v) < MID_MARGIN_PX for u, v in pts)
+
+    def choose(a, objs, bins):
+        """Best object for arm a: most points first, then shortest (arm->object + object->bin), own side preferred."""
+        other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
+        cands = []
+        for o in objs:
+            if not eligible(o) or any(o["tid"] == c["tid"] for c in other):
+                continue
+            if any(k[0] == a and k[1] == o["tid"] and v[0] is None for k, v in plans.items() if
+                   k[2:4] == (round(o["u"] / 4), round(o["v"] / 4))):
+                continue                                 # this arm can't do it from here (planner said so)
+            b = bins.get(_dest(o, rnd))
+            if b is None:
+                continue
+            bp = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v)))
+            if any(np.hypot(o["u"] - c["u"], o["v"] - c["v"]) < CLAIM_PX or np.hypot(bp[0] - c["bu"], bp[1] - c["bv"]) < CLAIM_PX
+                   for c in other):          # never both arms at the same spot or over the same bin
+                continue
+            x, y = to_mm(a, o["u"], o["v"]); bx, by = to_mm(a, *bp)
+            r = np.hypot(x, y)
+            if not execute.REACH_MM[0] <= r <= execute.REACH_MM[1] or np.hypot(bx, by) > execute.REACH_MM[1] + 60:
+                continue
+            cost = r + np.hypot(bx - x, by - y) + (150 if side(a, o["u"], o["v"]) < 0 else 0)
+            score = (o["points"] if rnd > 1 else (2 if o["size"] == "large" else 1)) * 1000 - cost
+            cands.append((score, o, bp))
+        cands.sort(key=lambda c: -c[0])
+        for score, o, bp in cands[:8]:                  # plans ahead for the 8 best, in the background
+            request_plan(a, o, bp)
+        for score, o, bp in cands:
+            got = plans.get(plan_key(a, o, bp))
+            if got is not None and got[0] is not None:
+                return score, o, bp, got[0]
+        return None
+
+    # ---------------------------------------------------------------- one job (arm thread)
+    def job(a, o, bp, plan=None):
+        mv = arms[a]["mv"]
+        dest = _dest(o, rnd)
+        zone_pts = [(o["u"], o["v"]), bp]
+        zone = needs_zone(a, zone_pts)
+        x, y = to_mm(a, o["u"], o["v"]); bx, by = to_mm(a, *bp)
+        dz = execute.G1_DZ.get(o["size"], 0.0)
+        rock = {"x_mm": x, "y_mm": y, "shape": o.get("shape"), "id": o["id"]}
+        t_job = time.time()
+        rec = {"arm": a, "obj": o["id"], "tid": o["tid"], "colour": o["colour"], "shape": o.get("shape"), "size": o["size"],
+               "points": o["points"], "bin": dest, "u": o["u"], "v": o["v"], "t_start": round(t_job - info["t0"], 1)}
+        try:
+            if plan is None:
+                arms[a]["status"] = f"plan {o['id']} -> {dest} bin"
+                rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
+                plan = execute.plan_pick(rock, skill, cal[a], shift=execute.rt_to_world(rt, np.arctan2(y, x)), dz=dz, bin_xy=(bx, by))
+            rec["plan_s"] = round(time.time() - t_job, 2)
+            if zone:
+                arms[a]["status"] = "waiting for the shared middle area"
+                while not ZONE.acquire(timeout=0.2):
+                    if st["quit"]: raise KeyboardInterrupt
+            try:
+                if DRY:
+                    arms[a]["status"] = f"(dry) picking {o['id']} -> {dest} bin"
+                    time.sleep(SIM_PICK_S)
+                    res = {"held": True, "at_drop": {"held": True}}
+                else:
+                    def step(name):
+                        if st["quit"]: raise KeyboardInterrupt
+                        arms[a]["status"] = f"{o['id']} -> {dest} bin: {name}"
+                        if name == "descend" and rnd == 3:            # did the judge move it while we approached?
+                            objs, _ = world.snapshot()
+                            t = next((t for t in objs if t["tid"] == o["tid"]), None)
+                            if t is not None and np.hypot(t["u"] - o["u"], t["v"] - o["v"]) > OBJ_MOVED_PX:
+                                raise _JobAbort("object moved before the descent")
+                    def rebin(p):
+                        if rnd != 3: return None
+                        _, bins = world.snapshot(); b = bins.get(dest)
+                        if b is None: return None
+                        nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v))))
+                        return nb if np.hypot(nb[0] - p["bin_xy"][0], nb[1] - p["bin_xy"][1]) > BIN_MOVED_MM else None
+                    res = execute.pick_place(mv, plan, skill, step, vis=None, end_pose="stay", rebin=rebin)
+            finally:
+                if zone: ZONE.release()
+            ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
+            rec.update(result="binned" if ok else ("missed grasp" if not res.get("held") else "dropped on the way"),
+                       grasps=res.get("grasps"), rebinned=res.get("rebinned"))
+            if ok:
+                with lock:
+                    info["binned"].append(o["id"]); info["points"] += o["points"] if rnd > 1 else perceive.POINTS.get((o.get("shape"), o["size"]), 0)
+                world.forget(o["tid"])
+                if DRY: sim_gone.append((o["u"], o["v"]))
+                if not DRY and res.get("shift_rt") is not None:
+                    execute.memory_put(o.get("shape") or "_other", res["shift_rt"], True, arm=a)
+            else:
+                info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
+        except _JobAbort as e:
+            rec["result"] = f"aborted: {e}"
+            if not DRY: execute._retreat(mv, plan)
+        except ValueError as e:
+            rec["result"] = f"cannot plan: {e}"; info["failed"][o["tid"]] = 2
+        rec["t_job"] = round(time.time() - t_job, 1)
+        info["log"].append(rec)
+        print(f"  [{a}] {rec['obj']} -> {dest}: {rec['result']} ({rec['t_job']} s)", flush=True)
+
+    def run(a, o, bp, plan=None):
+        def wrap():
+            try:
+                job(a, o, bp, plan)
+            except KeyboardInterrupt:
+                pass
+            except Exception as e:
+                import traceback; traceback.print_exc(); print(f"  [{a}] job error: {e}", flush=True)
+            finally:
+                arms[a]["claim"] = None; arms[a]["job"] = None
+                arms[a]["status"] = "idle (above the last bin)" if not arms[a]["at_rest"] else "idle (rest)"
+        arms[a]["claim"] = {"tid": o["tid"], "u": o["u"], "v": o["v"], "bu": bp[0], "bv": bp[1]}
+        arms[a]["at_rest"] = False
+        t = threading.Thread(target=wrap, daemon=True); arms[a]["job"] = t; t.start()
+
+    def go_rest(a):
+        def wrap():
+            try:
+                if not DRY: arms[a]["mv"].move(arms[a]["rest"])
+            finally:
+                arms[a]["job"] = None; arms[a]["status"] = "idle (rest)"
+        arms[a]["at_rest"] = True; arms[a]["status"] = "going to rest"
+        t = threading.Thread(target=wrap, daemon=True); arms[a]["job"] = t; t.start()
+
+    # ---------------------------------------------------------------- dispatcher
+    world.start(min_period=1.0)
+    while st["pause"] and not st["quit"]:
+        ui("SPACE = START (timer starts)"); time.sleep(0.05)
+    info["t0"] = time.time(); idle_since = None
+    try:
+        while not st["quit"]:
+            ui()
+            if time.time() - info["t0"] > max_s:
+                break
+            if st["pause"]:
+                time.sleep(0.05); continue
+            objs, bins = world.snapshot()
+            collect_plans()
+            for a in names:
+                if arms[a]["job"] is not None:
+                    choose(a, objs, bins)              # busy: keep its next plans coming
+                    continue
+                c = choose(a, objs, bins)
+                if c is not None:
+                    run(a, c[1], c[2], c[3]); idle_since = None
+                elif not arms[a]["at_rest"]:
+                    # nothing for this arm right now: leave the view (the other arm / camera may need it)
+                    go_rest(a)
+            waiting = [o for o in objs if o["shape"] is None or (rnd > 1 and not o["verified"] and o["shape_src"] != "unsure x3")]
+            waiting += list(plan_futs)
+            if all(arms[a]["job"] is None and arms[a]["at_rest"] for a in names) and not waiting:
+                idle_since = idle_since or time.time()
+                if time.time() - idle_since > 4.0:
+                    left = [o["id"] for o in objs]
+                    ui(f"DONE: nothing pickable left ({len(left)} left alone: {left}) -> declare completion")
+                    info["done_t"] = info["done_t"] or round(time.time() - info["t0"], 1)
+            time.sleep(0.1)
+    finally:
+        st["quit"] = True; world.stop(); planner.shutdown(wait=False, cancel_futures=True)
+        for a in names:
+            if arms[a]["job"] is not None: arms[a]["job"].join(timeout=60)
+        if not DRY:
+            for a in names:
+                try:
+                    mv = arms[a]["mv"]; mv.hold = None
+                    if np.abs(mv.read() - arms[a]["rest"]).max() > 3: mv.move(arms[a]["rest"])
+                except Exception as e:
+                    print(f"{a} final rest move failed: {e}", flush=True)
+                try: mv.f.disconnect()
+                except Exception: pass
+        el = time.time() - (info["t0"] or time.time())
+        out = HERE / "logs" / time.strftime(f"g1_round{rnd}_%Y%m%d_%H%M%S{'_dry' if DRY else ''}.json")
+        json.dump({"round": rnd, "arms": names, "dry": DRY, "elapsed_s": round(el, 1), "done_t": info["done_t"],
+                   "binned": info["binned"], "points_if_correct": info["points"], "jobs": info["log"],
+                   "world_stats": world.stats, "plans": {"ok": sum(v[0] is not None for v in plans.values()),
+                   "failed": sum(v[0] is None for v in plans.values())}}, open(out, "w"), indent=1, default=str)
+        print(f"GAME 1 ROUND {rnd} END: binned {len(info['binned'])}, points if all correct {info['points']}, "
+              f"{el:.0f} s. Log: {out}", flush=True)
+        try: root.destroy()
+        except Exception: pass
+        cam.stop()
+
+
 if __name__ == "__main__":
-    main()
+    g1_main() if "--g1" in ARGS else main()

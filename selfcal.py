@@ -22,9 +22,10 @@ from execute import Mover
 HERE = Path(__file__).parent
 ARM = "left" if "--arm" in sys.argv and sys.argv[sys.argv.index("--arm") + 1] == "left" else "right"
 N = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else 10
-PORT = {"right": "/dev/ttyFollowerLeft", "left": "/dev/ttyFollowerRight"}[ARM]
+NEWCAM = "--oldcam" not in sys.argv     # 2026-11-20 rig: new top camera, arms at the top of the image, 4 bins
 CALIB = HERE / {"right": "calib.json", "left": "calib_left.json"}[ARM]
-R_MIN, R_MAX = 150.0, 305.0
+R_MIN, R_MAX = 185.0, 305.0     # 185: spots at ~150 mm folded the arm into itself (rubbing, inaccurate placements)
+KEEP = "--keep" in sys.argv       # start from the points in selfcal_points_<arm>.json with r >= R_MIN (same camera)
 
 
 def pick_spots(skill, calib, n):
@@ -33,6 +34,11 @@ def pick_spots(skill, calib, n):
     pts = np.array([p[:2] for p in json.loads((HERE / f"workspace_{ARM}.json").read_text())["points_mm_xyh"]], float)
     r = np.hypot(pts[:, 0], pts[:, 1])
     pts = pts[(r > R_MIN) & (r < R_MAX)]
+    if NEWCAM:          # no old-view filter: spots the top camera can't see are simply skipped (px None)
+        pts = pts[np.abs(np.arctan2(pts[:, 1], pts[:, 0])) < np.deg2rad(50)]     # in front of the arm, away from side bins / other arm
+        # the camera sees the table between the arms: right arm (top-left in the image) -> its +y side; left arm -> -y
+        pts = pts[pts[:, 1] > -30] if ARM == "right" else pts[pts[:, 1] < 30]
+        return _spread(pts, n * 2, skill, calib)          # spare spots: skipped ones are replaced
     # keep spots that were inside the OLD camera view between the old tape lines = surely on the table
     oc = json.loads((HERE / {"right": "calib_oldcam.json", "left": "calib_left_oldcam.json"}[ARM]).read_text())
     ow = json.loads((HERE / "work_area_oldcam.json").read_text())
@@ -45,6 +51,10 @@ def pick_spots(skill, calib, n):
     if ARM == "right":
         b = kin.fk_xyz(execute.bin_drop_q(skill))[:2]
         pts = pts[np.hypot(pts[:, 0] - b[0], pts[:, 1] - b[1]) > 120]
+    return _spread(pts, n, skill, calib)
+
+
+def _spread(pts, n, skill, calib):
     chosen = [pts[np.argmin(np.hypot(*(pts - pts.mean(0)).T))]]
     while len(chosen) < n * 3 and len(chosen) < len(pts):
         d = np.min([np.hypot(*(pts - c).T) for c in chosen], axis=0)
@@ -66,7 +76,8 @@ def find_cube(img):
     m = perceive.red_mask(img)
     import cv2
     cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    x0, y0, x1, y1 = perceive.bin_roi()
+    x0, y0, x1, y1 = perceive.bin_roi() if not NEWCAM else (-1, -1, -1, -1)
+    red_bin = perceive.detect_bins(img).get("red") if NEWCAM else None
     best = None
     for c in cs:
         a = cv2.contourArea(c)
@@ -75,9 +86,30 @@ def find_cube(img):
         (cx, cy), _, _ = cv2.minAreaRect(c)
         if x0 <= cx <= x1 and y0 <= cy <= y1:
             continue
+        if red_bin is not None and cv2.pointPolygonTest(red_bin["contour"], (float(cx), float(cy)), False) >= 0:
+            continue                                   # the red bin
+        if NEWCAM and (cy < perceive.G1_ARM_ZONE_V or a > 4000):
+            continue                                   # arm zone (top of the image) / not a cube
         if best is None or a > best[0]:
             best = (a, cx, cy)
     return None if best is None else (round(best[1], 1), round(best[2], 1))
+
+
+def obstacle_mask(img):
+    """Pixels to keep the cube away from: any saturated colour blob (bins, objects) or dark blob (black box),
+    except the red calibration cube itself, grown by ~60 px (~70 mm)."""
+    import cv2
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    m = (((hsv[..., 1] > 60) & (hsv[..., 2] > 30)) | (hsv[..., 2] < 50)).astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    cube = find_cube(img)
+    if cube is not None:              # remove the whole blob(s) touching the cube (cube + its shadow), not just a circle
+        n, lab = cv2.connectedComponents(m)
+        hit = set(np.unique(lab[max(0, int(cube[1]) - 20):int(cube[1]) + 20, max(0, int(cube[0]) - 20):int(cube[0]) + 20])) - {0}
+        for k in hit:
+            m[lab == k] = 0
+    m[:perceive.G1_ARM_ZONE_V] = 0                       # the arms themselves at the top of the image
+    return cv2.dilate(m, np.ones((121, 121), np.uint8)) > 0
 
 
 def fit_affine(px, mm):
@@ -98,8 +130,8 @@ def main():
     spots = pick_spots(skill, calib, N)
     print(f"{ARM}: {len(spots)} spots (arm mm): {np.round(spots).tolist()}", flush=True)
     cam = cams.Cams.start(("top",))
-    f = SOFollower(SOFollowerRobotConfig(port=PORT, id=f"thumbi_{ARM}", max_relative_target=5.0))
-    f.connect(calibrate=False); execute.boost_gripper(f)
+    import two_arm
+    f = two_arm.connect(ARM); execute.boost_gripper(f); print("servo ramps:", execute.smooth_servos(f), flush=True)       # refuses a port <-> calibration mismatch
     root = tk.Tk(); root.title(f"chand self-calibration: {ARM.upper()} arm")
     lab = tk.Label(root, font=("Sans", 15), width=70, height=6, justify="left"); lab.pack()
     st = {"go": False, "quit": False}
@@ -120,6 +152,11 @@ def main():
         return False
     mv = Mover(f, hold, name=ARM); rest = mv.q.copy()
     points = []
+    rest_img = [None]
+    if KEEP and (HERE / f"selfcal_points_{ARM}.json").exists():
+        points = [p for p in json.loads((HERE / f"selfcal_points_{ARM}.json").read_text())
+                  if np.hypot(*p["xyz_mm"][:2]) >= R_MIN and not p.get("hand")]
+        print(f"kept {len(points)} earlier points (r >= {R_MIN:.0f} mm, not hand-placed)", flush=True)
     try:
         mv.gripper(g_open, wait=0.5)
         while True:
@@ -131,6 +168,22 @@ def main():
             mv.gripper(g_open, wait=0.4)
         hand_gripped = True                     # the first grip is by hand: that placement is not exact
         for i, c in enumerate(spots):
+            if len(points) >= N:
+                break
+            if any(np.hypot(c[0] - p["xyz_mm"][0], c[1] - p["xyz_mm"][1]) < 40 for p in points):
+                continue                                   # already have a point here
+            # guard (user 13:45: the first run pushed a bin): after 4 placements, fit a provisional px<->mm map and
+            # skip spots that would land within ~70 mm of anything the camera sees (bins, boxes, other objects)
+            good = points                                  # hand-placed ones are good enough for this guard
+            if len(good) >= 4:
+                A_, _, _ = fit_affine(np.array([p["px"] for p in good], float), np.array([p["xyz_mm"][:2] for p in good], float))
+                Ai = np.linalg.inv(np.vstack([A_, [0, 0, 1]]))
+                u, v = (Ai @ [c[0], c[1], 1.0])[:2]
+                busy = obstacle_mask(rest_img[0]) if rest_img[0] is not None else np.zeros((480, 640), bool)
+                ui, vi = int(round(u)), int(round(v))
+                if not (0 <= ui < 640 and 0 <= vi < 480) or busy[vi, ui]:
+                    print(f"  spot {i + 1}: px ({u:.0f},{v:.0f}) is near a bin/object or off-image -> skipped", flush=True)
+                    continue
             plan = execute.plan_pick({"x_mm": float(c[0]), "y_mm": float(c[1])}, skill, calib)
             say(f"spot {i + 1}/{len(spots)}: putting the cube down at {np.round(c).tolist()} mm")
             mv.move(plan["q_lift"])
@@ -139,7 +192,9 @@ def main():
             mv.follow(plan["descend"][::-1][1:], peak_deg_s=25)         # back off along the approach line
             mv.move(rest)                                               # out of the camera view
             time.sleep(0.3)
-            px = find_cube(cam.fresh("top", settle_frames=4))
+            img_rest = cam.fresh("top", settle_frames=4)
+            px = find_cube(img_rest)
+            rest_img[0] = img_rest            # arm at rest: the obstacle guard uses THIS view (not one with the arm over the table)
             say(f"spot {i + 1}/{len(spots)}: camera sees the cube at px {px}")
             if px is not None:
                 points.append({"px": list(px), "xyz_mm": [round(float(c[0]), 1), round(float(c[1]), 1), calib["rock_top_z_mm"]],
@@ -174,7 +229,8 @@ def main():
         except Exception: pass
         f.disconnect(); cam.stop()
     if len(points) >= 5:
-        use = [p for p in points if not p.get("hand")] or points       # hand-gripped placements are not exact
+        use = [p for p in points if not p.get("hand")]                 # hand-gripped placements are not exact
+        use = use if len(use) >= 8 else points
         px = np.array([p["px"] for p in use], float); mm = np.array([p["xyz_mm"][:2] for p in use], float)
         A, err, loo = fit_affine(px, mm)
         old = CALIB.with_name(CALIB.stem + "_before_selfcal.json"); old.write_text(CALIB.read_text())

@@ -1,6 +1,7 @@
 """Chand eyes: top-cam snapshot -> object list.
-Current backend: HSV (plan B). SAM 3 gets added later as the primary backend.
-Usage: python perceive.py [image.jpg]   (no arg = grab from top cam)
+Hackathon mode (red objects): SAM 3 "small red object" with HSV fallback.  python perceive.py [image.jpg]
+Game 1 mode (4 colours, 4 shapes, 2 sizes, 4 bins): detect_g1().        python perceive.py --g1 [image.jpg] [--no-vlm]
+(no image = grab from the top cam; --g1 needs llama-server with Qwen3-VL on CHAND_VLM_URL for learned shapes)
 """
 import sys, json, cv2, numpy as np
 
@@ -149,7 +150,429 @@ def draw(img, objs, bin_box):
     return out
 
 
+# =====================================================================================================
+# Game 1 (Malta, 2026-11-20): all 4 colours, 4 shapes, 2 sizes + the 4 bins.
+#   SAM 3 ("toy block on the table") -> one mask per object
+#   colour = majority hue inside the mask, size = mask area (> G1_SIZE_SPLIT_PX = large)
+#   shape  = learned: Qwen3-VL (llama-server on 127.0.0.1) on a contrast-boosted 3x crop, 4 requests in parallel
+#            (fallback when the server is down: contour polygon count, marked "shape_src": "geometry")
+#   bins   = big blobs per colour, centre + box every snapshot (they can move in Round 3)
+# Benchmarks: ~/thumbi_research/RESEARCH_LOG.md (scatter 2: shape 20/20 with Qwen3-VL-8B, 4.3 s for 20 objects).
+# =====================================================================================================
+import os
+G1_PROMPT = "toy block on the table"
+G1_SAM_THRESHOLD = 0.25         # 0.3 dropped a large green cylinder (score 0.32 -> sometimes below) 2026-11-20
+G1_BIN_PROMPT, G1_BIN_THRESHOLD = "plastic bin", 0.5    # SAM 3 finds all 4 bins whole (0.87-0.91), even the dark red/blue
+G1_BIN_SAM_MIN_AREA = 8000                                # px; a toy block can also score ~0.4 as "plastic bin"
+# bin colour from the mean Lab (a*, b*) angle of the mask's not-black pixels (dark bins: HSV hue is noise at V 13-44)
+G1_BIN_HUE_DEG = {"red": 25, "yellow": 85, "green": 145, "blue": 280}
+G1_SIZE_SPLIT_PX = 1700          # SAM mask area: small 1000-1430 px, large 2000-2400 px (scatter 2, current camera)
+G1_ARM_ZONE_V = 70               # objects whose centre is above this image row are arm parts
+G1_OBJ_AREA = (150, 6000)        # px; bigger = bin, smaller = speck
+G1_BIN_MIN_AREA = 5000           # px of one colour in one blob = a bin (dark red/blue bins at the image edge: ~6200-6400 px; 2 touching objects < 4400)
+VLM_URL = os.environ.get("CHAND_VLM_URL", "http://127.0.0.1:8090")
+SHAPES = ("cube", "cylinder", "dodecahedron", "pentagonal prism")   # rulebook "hexagonal prism" = our pentagonal prism
+POINTS = {("pentagonal prism", "small"): 5, ("pentagonal prism", "large"): 5, ("dodecahedron", "small"): 3,
+          ("dodecahedron", "large"): 4, ("cylinder", "small"): 2, ("cylinder", "large"): 3,
+          ("cube", "small"): 1, ("cube", "large"): 2}
+
+
+def _hue_masks(hsv, s_min=35, v_min=35):
+    H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    ok = (S > s_min) & (V > v_min)
+    return {"red": ok & ((H < 8) | (H > 160)), "yellow": ok & (H >= 8) & (H < 35),
+            "green": ok & (H >= 35) & (H < 90), "blue": ok & (H >= 95) & (H < 135)}
+
+
+def colour_of(hsv, mask):
+    """Majority colour inside a mask, or None (white / grey object)."""
+    votes = {c: int((m & mask).sum()) for c, m in _hue_masks(hsv).items()}
+    c = max(votes, key=votes.get)
+    return c if votes[c] >= 30 else None
+
+
+def detect_bins(img):
+    """The 4 bins by colour: {colour: {"u","v","box":[x0,y0,x1,y1],"area","contour"}} (biggest blob per colour)."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    k = np.ones((9, 9), np.uint8)
+    out = {}
+    for c, m in _hue_masks(hsv, s_min=60, v_min=15).items():
+        m = cv2.morphologyEx(cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
+        cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cs = [x for x in cs if cv2.contourArea(x) >= G1_BIN_MIN_AREA]
+        if not cs:
+            continue
+        b = max(cs, key=cv2.contourArea)
+        x, y, w, h = cv2.boundingRect(b)
+        mo = cv2.moments(b)
+        out[c] = {"u": round(mo["m10"] / mo["m00"]), "v": round(mo["m01"] / mo["m00"]), "box": [x, y, x + w, y + h],
+                  "area": int(cv2.contourArea(b)), "contour": cv2.convexHull(b)}
+    return out
+
+
+def _crop_for_vlm(img, box, pad=10, full=None):
+    """Contrast-boosted crop around a 640x480 box. full = the same frame at a higher resolution (top cam 1280x960):
+    the crop is then cut from it (more real pixels per object instead of upscaled ones)."""
+    x0, y0, x1, y1 = box
+    if full is not None and full.shape[1] > img.shape[1]:
+        k = full.shape[1] / img.shape[1]
+        x0, y0, x1, y1, pad = (int(round(v * k)) for v in (x0, y0, x1, y1, pad))
+        img, up = full, 3 / k
+    else:
+        up = 3
+    c = img[max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad]
+    lab = cv2.cvtColor(c, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    l = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4)).apply(l)          # dark blue blocks need the contrast
+    c = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
+    return cv2.resize(c, None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC)
+
+
+def vlm_up(url=None, timeout=1.0):
+    import urllib.request
+    try:
+        return b"ok" in urllib.request.urlopen((url or VLM_URL) + "/health", timeout=timeout).read()
+    except Exception:
+        return False
+
+
+_SHAPE_Q = {   # two wordings that each scored 20/20 on scatter 2 (bench 2026-11-20, ~/thumbi_research/data/vlm_speed)
+    "name": "Top-down camera photo of ONE toy block on a plain table. Shapes: {s}, other. Answer with the shape name only.",
+    "json": 'Top-down camera photo of ONE toy block on a plain table. Shapes: {s}, other. JSON only: {{"shape":"..."}}'}
+_SHAPE_GRAMMAR = {
+    "name": "root ::= " + " | ".join(f'"{x}"' for x in SHAPES + ("other",)),
+    "json": 'root ::= "{\\"shape\\":\\"" (' + " | ".join(f'"{x}"' for x in SHAPES + ("other",)) + ') "\\"}"'}
+
+
+def _ask_shape(crop, mode="name", url=None, timeout=20):
+    """One VLM call; the grammar forces a valid shape name (no parsing failures, 3-8 output tokens)."""
+    import base64, urllib.request
+    b64 = base64.b64encode(cv2.imencode(".png", crop)[1].tobytes()).decode()
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}},
+        {"type": "text", "text": _SHAPE_Q[mode].format(s=", ".join(SHAPES))}]}],
+        "temperature": 0, "max_tokens": 16, "grammar": _SHAPE_GRAMMAR[mode]}
+    try:
+        r = json.load(urllib.request.urlopen(urllib.request.Request(
+            (url or VLM_URL) + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}),
+            timeout=timeout))
+        t = r["choices"][0]["message"]["content"]
+        return next((x for x in SHAPES if x in t), "other")
+    except Exception:
+        return None
+
+
+def classify_shapes(crops, url=None, workers=4, timeout=20, vote=False):
+    """Learned shape per crop (Qwen3-VL-8B via llama-server, --parallel 4). Returns shape names ("other" if unsure,
+    None if the server failed). vote=True asks both wordings and returns "unsure" when they disagree (wrong bin =
+    negative points, so an unsure object is better left for a second look)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(c):
+        a = _ask_shape(c, "name", url, timeout)
+        if not vote or a is None:
+            return a
+        b = _ask_shape(c, "json", url, timeout)
+        return a if b is None or a == b else "unsure"
+    with ThreadPoolExecutor(workers) as ex:
+        return list(ex.map(one, crops))
+
+
+def _geom_shape(c):
+    """Fallback only (no VLM): polygon count of the top-view outline."""
+    n = len(cv2.approxPolyDP(c, 0.04 * cv2.arcLength(c, True), True))
+    return {4: "cube", 5: "pentagonal prism"}.get(n, "cylinder" if n > 8 else "dodecahedron" if n >= 6 else "other")
+
+
+def _lab_colour(img, mask):
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    sel = mask & (lab[..., 0] > 15)
+    if sel.sum() < 50:
+        return None, None
+    ang = float(np.degrees(np.arctan2(lab[..., 2][sel].mean() - 128, lab[..., 1][sel].mean() - 128)) % 360)
+    d = {c: min(abs(ang - h), 360 - abs(ang - h)) for c, h in G1_BIN_HUE_DEG.items()}
+    c = min(d, key=d.get)
+    return (c if d[c] < 35 else None), round(ang)
+
+
+def _bins_from_sam(img, res):
+    """{colour: bin} from SAM 'plastic bin' masks (biggest per colour). bin = u, v (mask centroid), box, area, contour
+    (convex hull), mask, src."""
+    out = {}
+    for r in res or []:
+        m = r["mask"]; a = int(m.sum())
+        if a < G1_BIN_SAM_MIN_AREA:
+            continue
+        c, ang = _lab_colour(img, m)
+        if c is None or (c in out and out[c]["area"] >= a):
+            continue
+        cs, _ = cv2.findContours(m.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cnt = cv2.convexHull(max(cs, key=cv2.contourArea))
+        ys, xs = np.nonzero(m)
+        x, y, w, h = cv2.boundingRect(cnt)
+        out[c] = {"u": int(round(xs.mean())), "v": int(round(ys.mean())), "box": [x, y, x + w, y + h], "area": a,
+                  "contour": cnt, "mask": m, "src": "sam", "lab_deg": ang, "score": round(r["score"], 2)}
+    return out
+
+
+def segment_g1(img, bins=None):
+    """SAM 3 objects for Game 1 WITHOUT shapes: list of {colour, u, v, angle_deg, area_px, size, score, box, contour}.
+    One SAM vision pass, two prompts: objects + "plastic bin" (bins from SAM; colour thresholds only fill in a bin SAM
+    missed). Objects inside a bin (mask, grown 8 px), cut by the image edge or in the arm zone are dropped.
+    Returns (objects, bins)."""
+    import sam3_detect
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    many = sam3_detect.segment_many(img, {G1_PROMPT: G1_SAM_THRESHOLD, G1_BIN_PROMPT: G1_BIN_THRESHOLD}) or {}
+    res = many.get(G1_PROMPT, [])
+    sam_bins = _bins_from_sam(img, many.get(G1_BIN_PROMPT))
+    if bins is None:
+        bins = detect_bins(img)
+    bins = {**{c: b for c, b in bins.items() if c not in sam_bins}, **sam_bins}
+    in_bin = np.zeros(img.shape[:2], np.uint8)
+    for b in bins.values():
+        if "mask" in b:
+            in_bin |= b["mask"].astype(np.uint8)
+        else:
+            cv2.drawContours(in_bin, [b["contour"]], -1, 1, -1)
+    in_bin = cv2.dilate(in_bin, np.ones((17, 17), np.uint8)) > 0
+    H, W = img.shape[:2]
+    cand = []
+    for r in sorted(res, key=lambda r: -r["score"]):
+        m = r["mask"]
+        a = int(m.sum())
+        x0, y0, x1, y1 = [int(v) for v in r["box"]]
+        if not (G1_OBJ_AREA[0] <= a <= G1_OBJ_AREA[1]) or (y0 + y1) / 2 < G1_ARM_ZONE_V:
+            continue
+        if x0 <= 1 or x1 >= W - 2 or y1 >= H - 2:                       # cut by the image edge
+            continue
+        if (m & in_bin).sum() > 0.3 * a:
+            continue                                                   # in (or on the rim of) a bin
+        col = colour_of(hsv, m)
+        if col is None:
+            continue
+        cs, _ = cv2.findContours(m.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(cs, key=cv2.contourArea)
+        (cx, cy), (w, h), ang = cv2.minAreaRect(c)
+        if any(np.hypot(o["u"] - cx, o["v"] - cy) < 12 for o in cand):  # duplicate mask
+            continue
+        cand.append({"colour": col, "u": round(cx), "v": round(cy), "angle_deg": round(ang, 1), "area_px": a,
+                     "size": "large" if a > G1_SIZE_SPLIT_PX else "small", "score": round(r["score"], 2),
+                     "box": [x0, y0, x1, y1], "contour": c})
+    return cand, bins
+
+
+def detect_g1(img, classify=True, url=None):
+    """Game 1 scene, one shot: (objects, bins, timing). Objects sorted by points (highest first).
+    object = {id, colour, shape, size, points, u, v, angle_deg, area_px, score, shape_src, box, contour}"""
+    import time
+    t0 = time.time()
+    cand, bins = segment_g1(img)
+    t_sam = time.time() - t0
+    t1 = time.time()
+    shapes = classify_shapes([_crop_for_vlm(img, o["box"]) for o in cand], url) if classify and cand and vlm_up(url) \
+        else [None] * len(cand)
+    for o, sh in zip(cand, shapes):
+        o["shape"], o["shape_src"] = (sh, "vlm") if sh else (_geom_shape(o["contour"]), "geometry")
+        o["points"] = POINTS.get((o["shape"], o["size"]), 0)
+    cand.sort(key=lambda o: (-o["points"], o["v"]))
+    for i, o in enumerate(cand):
+        o["id"] = f"{o['colour']}_{o['shape'].replace(' ', '_')}_{o['size'][0]}{i}"
+    return cand, bins, {"sam_s": round(t_sam, 2), "shape_s": round(time.time() - t1, 2), "total_s": round(time.time() - t0, 2)}
+
+
+class G1World:
+    """Live Game 1 world model for the mission (Round 3: bins and objects move while the arms work).
+
+    A background thread loops: newest top frame -> bins (HSV, ~10 ms) + SAM 3 objects (~0.6 s compiled) -> TRACKS.
+    A detection joins the nearest track of the same colour within TRACK_PX (and similar area); otherwise it is a
+    new track. Each new track's crop goes to the VLM pool at once (shape vote, ~0.3-0.5 s, 4 in parallel), so the
+    arms never wait for shapes, and a shape is asked only ONCE per object, not every frame.
+    A track that moved more than MOVED_PX (judge moved it) keeps its shape if the area matches.
+    Tracks not seen for LOST_S disappear (picked, binned, or under an arm: `occluded(u, v)` from the mission keeps
+    a track alive while an arm hides it). snapshot() never blocks."""
+    TRACK_PX = 28
+    LOST_S = 2.5
+    BIN_LOST_S = 30.0
+
+    def __init__(self, grab, vote=True, url=None, occluded=lambda u, v: False, ignore=lambda u, v: False):
+        import threading
+        self.grab, self.vote, self.url, self.occluded, self.ignore = grab, vote, url, occluded, ignore
+        self.tracks, self.bins, self.next_id = {}, {}, 0
+        self.lock = threading.Lock()
+        self.running = False
+        self.stats = {"looks": 0, "look_s": 0.0, "vlm_calls": 0, "vlm_s": 0.0}
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(4)                  # = llama-server --parallel 4
+        self.vlm_ok = vlm_up(url)
+
+    # ---------------------------------------------------------------- classification (VLM pool)
+    def _classify(self, tid, crop, mode="name"):
+        """mode "name": first answer (fast). Then a second, differently-worded "json" answer on the same crop
+        VERIFIES it in the background (queued behind all first answers): agree -> verified; disagree -> shape
+        cleared and asked again on a newer frame (max 3 rounds, then "other" = never picked in shape rounds)."""
+        import time
+        t0 = time.time()
+        sh = _ask_shape(crop, mode, self.url)
+        with self.lock:
+            self.stats["vlm_calls"] += 1; self.stats["vlm_s"] += time.time() - t0
+            t = self.tracks.get(tid)
+            if t is None:
+                return
+            if sh is None:                                  # server down -> outline geometry, marked, never verified
+                t.update(shape=t["geom"], shape_src="geometry", pending=False)
+                return
+            if mode == "name":
+                t["asks"] += 1
+                t.update(shape=sh, shape_src="vlm", verified=False)
+                if self.vote:
+                    self.pool.submit(self._classify, tid, crop, "json")
+                    return                                  # still pending until verified
+                t["pending"] = False
+            else:
+                if sh == t["shape"]:
+                    t["verified"] = True
+                elif t["asks"] < 3:
+                    t.update(shape=None, shape_src="disagree", verified=False)   # re-asked on the next look
+                else:
+                    t.update(shape="other", shape_src="unsure x3", verified=False)
+                t["pending"] = False
+
+    # ---------------------------------------------------------------- one look
+    def look(self, img=None):
+        import time
+        t0 = time.time()
+        full = self.grab() if img is None else img
+        img = full if full.shape[1] <= 640 else cv2.resize(full, (640, int(round(full.shape[0] * 640 / full.shape[1]))), interpolation=cv2.INTER_AREA)
+        dets, bins_now = segment_g1(img)
+        now = time.time()
+        with self.lock:
+            for c, b in bins_now.items():
+                b["seen"] = now
+                old = self.bins.get(c)
+                b["moved_px"] = 0.0 if old is None else float(np.hypot(b["u"] - old["u"], b["v"] - old["v"]))
+                self.bins[c] = b
+            for c in list(self.bins):
+                if now - self.bins[c]["seen"] > self.BIN_LOST_S:
+                    del self.bins[c]
+            used = set()
+            for d in sorted(dets, key=lambda d: -d["area_px"]):
+                if self.ignore(d["u"], d["v"]):
+                    continue                                   # e.g. the object an arm is carrying
+                best, bd = None, 1e9
+                for tid, t in self.tracks.items():
+                    if tid in used or t["colour"] != d["colour"]:
+                        continue
+                    dist = np.hypot(t["u"] - d["u"], t["v"] - d["v"])
+                    if dist < bd:
+                        best, bd = tid, dist
+                if best is not None and bd <= self.TRACK_PX:
+                    t = self.tracks[best]
+                elif best is not None and bd <= 4 * self.TRACK_PX and abs(self.tracks[best]["area_px"] - d["area_px"]) < 0.25 * d["area_px"] \
+                        and now - self.tracks[best]["seen"] > 0.3:
+                    t = self.tracks[best]; t["moved"] = now          # same object, moved by the judge
+                else:
+                    best = self.next_id; self.next_id += 1
+                    t = self.tracks[best] = {"tid": best, "shape": None, "shape_src": None, "pending": False, "asks": 0, "verified": False,
+                                             "born": now, "moved": None}
+                used.add(best)
+                t.update({k: d[k] for k in ("colour", "u", "v", "angle_deg", "area_px", "size", "score", "box", "contour")},
+                         seen=now, geom=_geom_shape(d["contour"]))
+                if t["shape"] is None and not t["pending"]:   # new, or the two wordings disagreed
+                    t["pending"] = True
+                    if self.vlm_ok:
+                        self.pool.submit(self._classify, best, _crop_for_vlm(img, d["box"], full=full))
+                    else:
+                        t["shape"], t["shape_src"], t["pending"] = t["geom"], "geometry", False
+            for tid in list(self.tracks):
+                t = self.tracks[tid]
+                if tid not in used and now - t["seen"] > self.LOST_S and not self.occluded(t["u"], t["v"]):
+                    del self.tracks[tid]
+            self.frame, self.full, self.frame_t = img, full, now
+            self.stats["looks"] += 1; self.stats["look_s"] = round(time.time() - t0, 2)
+
+    def forget(self, tid):
+        with self.lock:
+            self.tracks.pop(tid, None)
+
+    def snapshot(self):
+        """(objects, bins): copies. object = track + points + id (tracks keep their tid across frames)."""
+        with self.lock:
+            objs = []
+            for t in self.tracks.values():
+                o = {k: v for k, v in t.items() if k != "contour"}
+                o["contour"] = t["contour"]
+                o["points"] = POINTS.get((t["shape"], t["size"]), 0) if t["shape"] else 0
+                o["id"] = f"t{t['tid']}_{t['colour']}_{(t['shape'] or '?').replace(' ', '_')}_{t['size'][0]}"
+                objs.append(o)
+            return objs, {c: dict(b) for c, b in self.bins.items()}
+
+    def pending(self):
+        with self.lock:
+            return sum(1 for t in self.tracks.values() if t["pending"] and t["shape"] is None)
+
+    def start(self, min_period=1.0, busy_vlm=6):
+        """min_period: at most one SAM look per second (SAM and the VLM share the GPU: looking flat out made the first
+        20 shapes take 23 s instead of ~10). While more than busy_vlm shapes are queued (start of a round), looks
+        wait, so the VLM gets the GPU."""
+        import threading, time
+        self.running = True
+
+        def loop():
+            while self.running:
+                t0 = time.time()
+                try:
+                    self.look()
+                except Exception as e:
+                    print("G1World look failed:", e, flush=True)
+                while self.running and (time.time() - t0 < min_period or self.pending() > busy_vlm):
+                    time.sleep(0.05)
+        threading.Thread(target=loop, daemon=True).start()
+        return self
+
+    def stop(self):
+        self.running = False
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+BGR = {"red": (40, 40, 220), "green": (60, 180, 60), "blue": (200, 90, 30), "yellow": (40, 210, 230)}
+
+
+def draw_g1(img, objs, bins):
+    out = img.copy()
+    for c, b in bins.items():
+        cv2.drawContours(out, [b["contour"]], -1, BGR[c], 2)
+        cv2.putText(out, f"{c} bin", (b["u"] - 25, b["v"]), 0, 0.5, (0, 0, 0), 2)
+    for o in objs:
+        cv2.drawContours(out, [o["contour"]], -1, (255, 255, 255), 1)
+        t = f"{o['shape'][:4]} {o['size'][0].upper()} {o['points']}p" + ("" if o["shape_src"] == "vlm" else "?")
+        cv2.putText(out, t, (o["box"][0], o["box"][1] - 3), 0, 0.38, (0, 0, 0), 2)
+        cv2.putText(out, t, (o["box"][0], o["box"][1] - 3), 0, 0.38, BGR[o["colour"]], 1)
+    return out
+
+
+def g1_table(objs, bins, timing, calib=None):
+    lines = [f"{'id':34s} {'colour':7s} {'shape':17s} {'size':6s} pts   u    v   angle" + ("   x_mm  y_mm" if calib else "")]
+    for o in objs:
+        l = f"{o['id']:34s} {o['colour']:7s} {o['shape']:17s} {o['size']:6s} {o['points']:3d} {o['u']:4d} {o['v']:4d} {o['angle_deg']:6.1f}"
+        if calib:
+            x, y = to_mm(o["u"], o["v"], calib)
+            l += f" {x:6.0f} {y:5.0f}"
+        lines.append(l + ("" if o["shape_src"] == "vlm" else "  (shape from geometry)"))
+    lines.append("bins: " + ", ".join(f"{c} ({b['u']},{b['v']})" for c, b in bins.items()) + f"   missing: {[c for c in BGR if c not in bins]}")
+    lines.append(f"time: SAM {timing['sam_s']} s, shapes {timing['shape_s']} s, total {timing['total_s']} s")
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
+    if "--g1" in sys.argv:          # Game 1: python perceive.py --g1 [image.jpg] [--no-vlm]
+        a = [x for x in sys.argv[1:] if not x.startswith("--")]
+        img = cv2.imread(a[0]) if a else grab()
+        objs, bins, timing = detect_g1(img, classify="--no-vlm" not in sys.argv)
+        print(g1_table(objs, bins, timing))
+        import time as _t
+        f = f"snapshots/g1_{_t.strftime('%H%M%S')}.jpg"
+        cv2.imwrite(f, draw_g1(img, objs, bins)); cv2.imwrite("snapshots/g1_last.jpg", draw_g1(img, objs, bins)); print("saved", f)
+        sys.exit(0)
     img = cv2.imread(sys.argv[1]) if len(sys.argv) > 1 else grab()
     objs, bin_box = detect(img)
     cv2.imwrite("snapshots/perceive_last.jpg", draw(img, objs, bin_box))

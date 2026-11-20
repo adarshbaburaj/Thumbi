@@ -14,7 +14,23 @@ import numpy as np
 import execute, kin, perceive
 
 HERE = Path(__file__).parent
-LEFT_PORT, LEFT_ID = "/dev/ttyFollowerRight", "thumbi_left"
+# 2026-11-20 13:35 read-only homing-offset check: /dev/ttyFollowerLeft = thumbi_left, /dev/ttyFollowerRight = thumbi_right
+# (matches the rig notes; the Nov-5 Chand mapping was swapped)
+LEFT_PORT, LEFT_ID = "/dev/ttyFollowerLeft", "thumbi_left"
+RIGHT_PORT, RIGHT_ID = "/dev/ttyFollowerRight", "thumbi_right"
+PORTS = {"right": (RIGHT_PORT, RIGHT_ID), "left": (LEFT_PORT, LEFT_ID)}   # ONE place for arm <-> port <-> calibration id
+
+
+def connect(arm):
+    """Connect a follower and refuse if the port's motors don't match the calibration file (= wrong arm on that port)."""
+    from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
+    port, aid = PORTS[arm]
+    f = SOFollower(SOFollowerRobotConfig(port=port, id=aid, max_relative_target=5.0)); f.connect(calibrate=False)
+    if not f.is_calibrated:
+        f.disconnect()
+        raise SystemExit(f"{arm} arm: {port} does not match calibration '{aid}' (homing offsets differ) -> "
+                         f"wrong follower on this port? Fix two_arm.PORTS or the cables.")
+    return f
 CAL = {"right": "calib.json", "left": "calib_left.json"}
 _masks = {}
 
