@@ -572,6 +572,9 @@ def g1_main():
     # USER DEMOS (2026-11-22, learn_demos.py on thumbi_r1_right_v4): one grasp skill per teleop demo, stored relative to
     # where OUR perception saw that object, + the user's drop height/offset per bin. An arm with demos grasps like the
     # user: the 3 most similar demos (shape, size, position) are tries 1-3. Arms without demos keep the predictor.
+    import grasp_brain
+    BRAIN = grasp_brain.GraspBrain()
+    print(f"grasp brain: {len(BRAIN.tries)} tries in memory", flush=True)
     DEMOS = {}
     for a_ in names:
         f_ = HERE / f"demo_skills_{a_}.json"
@@ -614,20 +617,27 @@ def g1_main():
                     "grasp": {"demo_episode": dms[k]["episode"], "demo_shape": dms[k].get("shape")}}
             rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
             return rock
+        # GRASP BRAIN (2026-11-22): the style of this try is chosen from the rewards of all earlier tries
+        n_f = info["failed"].get(o["tid"], 0)
+        key_ = (a, o["tid"], n_f)
+        if key_ not in info["style_pick"]:
+            info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"], tried=info["styles"].get(o["tid"], {}))
+        style = info["style_pick"][key_]
+        if style == "tilted":                                    # user-demo style: tilted tool, no wrist turn, centre
+            rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": -1, "style": style, "grasp": {"style": style}}
+            rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
+            return rock
         A2 = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
         gs = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
-        n_f = info["failed"].get(o["tid"], 0)
-        k = min(n_f // 2, min(len(gs), 2) - 1) if gs else -1   # user: 2 tries per option: #1,#1,#2,#2 (then nudge, #1)
-        if n_f >= 4 and gs:
-            k = 0
-        rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k}
+        k = (1 if style == "vertical_2" and len(gs) > 1 else 0) if gs else -1
+        rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k, "style": style}
         if k < 0:
             rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
             return rock
         g = gs[k]
         rock["x_mm"], rock["y_mm"] = to_mm(a, g["u"], g["v"], OBJ_TOP_MM.get(o["size"], 30.0))
         n = A2 @ np.array(g["close_dir_px"]); rock["width_mm"] = float(np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])))
-        rock["grasp"] = {kk: g[kk] for kk in ("angle_deg", "score", "stable")} | {"round": g.get("round", False)}
+        rock["grasp"] = {kk: g[kk] for kk in ("angle_deg", "score", "stable")} | {"round": g.get("round", False), "style": style}
         # (tried 2026-11-22: 'cylinder + aspect < 1.5 = standing' -> standing small 1.46-1.56 vs lying large 1.50:
         #  the top view cannot tell them apart; across the narrow width is right for both, so no special case)
         if not rock["grasp"]["round"]:   # round outline (standing cylinder): every angle is equal -> keep the natural
@@ -647,7 +657,7 @@ def g1_main():
 
     def plan_key(a, o, bp):
         return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"],
-                info["failed"].get(o["tid"], 0))
+                info["failed"].get(o["tid"], 0), info["style_pick"].get((a, o["tid"], info["failed"].get(o["tid"], 0))))
 
     def request_plan(a, o, bp):
         k = plan_key(a, o, bp)
@@ -719,7 +729,7 @@ def g1_main():
     root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True, pause=False))
     for a in names:
         if not DRY: arms[a]["mv"].hold = lambda: st["pause"]
-    info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None}
+    info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None, "style_pick": {}, "styles": {}}
     ZONE = threading.Lock()
     lock = threading.Lock()
 
@@ -900,6 +910,14 @@ def g1_main():
         except ValueError as e:
             rec["result"] = f"cannot plan: {e}"; info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1   # next grasp may be reachable
         rec["t_job"] = round(time.time() - t_job, 1)
+        rec["style"] = rock.get("style")
+        out_ = grasp_brain.outcome_of(rec.get("result"))
+        if out_ and rock.get("style"):
+            st_ = info["styles"].setdefault(o["tid"], {}); st_[rock["style"]] = st_.get(rock["style"], 0) + 1
+            if not DRY:
+                BRAIN.record(arm=a, shape=o.get("shape"), size=o["size"], colour=o["colour"], style=rock["style"],
+                             outcome=out_, r_mm=round(float(np.hypot(x, y))), photo=rec.get("grasp_frame"),
+                             note=str(rec.get("result"))[:90], run=time.strftime("%Y%m%d_%H%M"))
         info["log"].append(rec)
         print(f"  [{a}] {rec['obj']} -> {dest}: {rec['result']} ({rec['t_job']} s)", flush=True)
 
@@ -985,6 +1003,10 @@ def g1_main():
                    "binned": info["binned"], "points_if_correct": info["points"], "jobs": info["log"],
                    "world_stats": world.stats, "plans": {"ok": sum(v[0] is not None for v in plans.values()),
                    "failed": sum(v[0] is None for v in plans.values())}}, open(out, "w"), indent=1, default=str)
+        try:
+            print("grasp lessons written:", BRAIN.lessons(), flush=True)
+        except Exception as e_:
+            print("grasp lessons failed:", e_, flush=True)
         print(f"GAME 1 ROUND {rnd} END: binned {len(info['binned'])}, points if all correct {info['points']}, "
               f"{el:.0f} s. Log: {out}", flush=True)
         try: root.destroy()
