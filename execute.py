@@ -294,7 +294,7 @@ class Mover:
             self._send(q_to + self.bias, grip)
             time.sleep(1 / HZ)
         e = q_to - self.read()
-        print(f"  move {d:.0f} deg in {T:.1f} s, final err {np.round(e, 1)} bias {np.round(self.bias, 1)} "
+        print(f"  [{self.name}] move {d:.0f} deg in {T:.1f} s, final err {np.round(e, 1)} bias {np.round(self.bias, 1)} "
               f"peak load % {self.peak_report()}", flush=True)
         self.q, self.grip = q_to, grip
         return e
@@ -332,7 +332,7 @@ class Mover:
             t_next += 1 / HZ
             time.sleep(max(0.0, t_next - time.perf_counter()))
         self.q, self.grip = P[-1].copy(), grip
-        print(f"  follow {L:.0f} deg in {T:.1f} s, peak load % {self.peak_report()}", flush=True)
+        print(f"  [{self.name}] follow {L:.0f} deg in {T:.1f} s, peak load % {self.peak_report()}", flush=True)
 
     def grip_sense(self):
         """Gripper (position deg, load %, current raw). STS3215 Present_Load: bit 10 = direction, low 10 bits =
@@ -592,7 +592,8 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         raise ValueError(f"no smooth straight-line grasp (IK/posture error {err:.1f})")
     q_pre, q_lift = descend[0], lift[-1]
     if bin_xy is not None:              # Game 1: carry to a LIVE bin position (any of the 4 bins, they can move)
-        g1 = plan_bin_carry(calib, bin_xy, q_lift, drop_h=rock.get("drop_h_mm"))
+        g1 = plan_bin_carry(calib, bin_xy, q_lift, drop_h=rock.get("drop_h_mm"),
+                            extra_clear=LARGE_CLEAR_MM if rock.get("size") == "large" else 0.0)
         return dict(q_pre=q_pre, q_grasp=q_grasp, q_lift=q_lift, descend=descend, lift=lift, tip=tip.round(1).tolist(),
                     ik_err=round(err, 1), tilt_blend=blend, pre_tip=(tip - APPROACH_MM * axis), axis=axis,
                     az=float(np.arctan2(y, x)), shift=list(shift), rock=rock, calib=calib, tilt_min=tilt_min, dz=dz,
@@ -646,7 +647,11 @@ def _ik_any(p, seed, axes):
     return best
 
 
-def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None):
+CARRY_DEG_S = 15.0         # carry speed with an object (~60 % of the 25 deg/s line speed; was the 40 deg/s big-move speed)
+LARGE_CLEAR_MM = 30.0      # extra carry height for large objects (a 45 mm cube hangs ~40 mm below the tip)
+
+
+def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
     """Carry for one drop: lift pose -> straight up to transit height -> over the bin at transit height -> down to
     release height (rim + clearance). Tool pointing down, or tilted outward if the bin is too far for vertical.
     Returns dict(carry=Nx5 path, drop=release pose, above_bin=pose to back out to, bin_tip=[x,y,z])."""
@@ -658,7 +663,7 @@ def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None):
     out_dir = np.array([bx / r, by / r, 0.0])
     axes = [np.array([0, 0, -1.0])] + [(np.array([0, 0, -1.0]) * np.cos(a) + out_dir * np.sin(a)) for a in np.deg2rad((25, 45, 60))]
     p_lift = kin.fk_xyz(q_lift)
-    zt = tz + G1_TRANSIT_MM
+    zt = tz + G1_TRANSIT_MM + float(extra_clear)      # large objects hang lower below the fingertips
     zd = tz + G1_DROP_INTO_MM               # 2026-11-22: every bin: go DEEP into the bin, then release (was rim + 35)
     if drop_h is not None:                 # user's demo drop height (tip above the table), e.g. INTO the red bin (60 mm):
         zd = tz + float(drop_h)            # reached straight down from the transit pose over the bin
@@ -963,11 +968,13 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     if held and place is not None:     # e.g. the left arm putting the object down at the handoff spot
         place(mv, plan)
     elif held:
-        step("carry");  mv.follow(plan["carry"][1:])
+        step("carry");  mv.follow(plan["carry"][1:], peak_deg_s=CARRY_DEG_S)   # holding an object: slower swing
         if rebin is not None and "bin_xy" in plan:
             new = rebin(plan)
             if new is not None:                       # the judge moved the bin: re-aim from where we are
-                g1 = plan_bin_carry(plan["calib"], new, mv.q, drop_h=(plan.get("rock") or {}).get("drop_h_mm"))
+                rk = plan.get("rock") or {}
+                g1 = plan_bin_carry(plan["calib"], new, mv.q, drop_h=rk.get("drop_h_mm"),
+                                    extra_clear=LARGE_CLEAR_MM if rk.get("size") == "large" else 0.0)
                 print(f"  bin moved -> re-aim to ({new[0]:.0f},{new[1]:.0f})", flush=True); viz.text("bin moved: re-aim")
                 mv.follow(g1["carry"][2:]); plan = {**plan, **g1, "bin_xy": list(new)}; out["rebinned"] = list(new)
         if "drop_line" in plan and len(plan["drop_line"]) > 1:

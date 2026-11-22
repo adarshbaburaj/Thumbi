@@ -626,13 +626,13 @@ def g1_main():
             info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"], tried=info["styles"].get(o["tid"], {}))
         style = info["style_pick"][key_]
         if style == "tilted":                                    # user-demo style: tilted tool, no wrist turn, centre
-            rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": -1, "style": style, "grasp": {"style": style}}
+            rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": -1, "style": style, "grasp": {"style": style}, "size": o["size"]}
             rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
             return rock
         A2 = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
         gs = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
         k = (1 if style == "vertical_2" and len(gs) > 1 else 0) if gs else -1
-        rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k, "style": style}
+        rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k, "style": style, "size": o["size"]}
         if k < 0:
             rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
             return rock
@@ -852,6 +852,8 @@ def g1_main():
                 xo, yo = to_mm(b_arm, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
                 if execute.REACH_MM[0] <= np.hypot(xo, yo) <= execute.REACH_MM[1] or arms[b_arm]["claim"] is not None and arms[b_arm]["claim"]["tid"] == o["tid"]:
                     continue                                       # the other arm can take it itself
+                if side(a, o["u"], o["v"]) < MID_MARGIN_PX:      # live 10: right arm reached into the LEFT arm's area
+                    continue                                       # for an object next to the left base -> never
                 hp = handoff_spot(a, b_arm, objs, bins)
                 if hp is None:
                     continue
