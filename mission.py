@@ -476,7 +476,8 @@ def main():
 # --dry: no motors; plans are computed, and a "pick" just waits SIM_PICK_S and removes the object (logic test).
 SHAPE_BIN = {"cube": "red", "cylinder": "blue", "dodecahedron": "green", "pentagonal prism": "yellow"}
 CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other's object / bin
-MID_MARGIN_PX = 70     # jobs within this distance of the midline (or across it) need the shared-zone lock
+MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it) need the shared-zone lock (70 -> 100,
+                       # user 2026-11-22: imaginary border; an arm near it also holds the lock while it goes home)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
 BIN_MOVED_MM = 10.0    # re-aim over the bin before release if its newest position differs by more than this (every round, 2026-11-22)
 OBJ_MOVED_PX = 12      # Round 3: object moved more than this before the descent -> abort and re-plan
@@ -765,6 +766,23 @@ def g1_main():
     def needs_zone(a, pts):
         return len(names) == 2 and any(side(a, u, v) < MID_MARGIN_PX for u, v in pts)
 
+    def home(a):
+        """Safe way home (execute.go_home_safe); while this arm's hand is near the border it holds the shared zone so
+        the other arm waits instead of meeting it there."""
+        if DRY:
+            return
+        mv = arms[a]["mv"]
+        near = needs_zone(a, [tuple(tip_px(a))])
+        if near:
+            while not ZONE.acquire(timeout=0.2):
+                if st["quit"]: break
+        try:
+            execute.go_home_safe(mv, arms[a]["rest"], cal[a], step=lambda n: arms[a].update(status=n))
+        finally:
+            if near:
+                try: ZONE.release()
+                except RuntimeError: pass
+
     def choose(a, objs, bins):
         """Best object for arm a: most points first, then shortest (arm->object + object->bin), own side preferred."""
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
@@ -864,6 +882,19 @@ def g1_main():
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
             rec.update(result="binned" if ok else ("missed grasp" if not res.get("held") else "dropped on the way"),
                        grasps=res.get("grasps"), rebinned=res.get("rebinned"))
+            if not DRY and res.get("held") and plan is not None:
+                # AUTO-CALIBRATION (2026-11-22, no user needed): a grasp that held = the object was between the jaws ->
+                # its top-camera pixel <-> the jaw centre from FK (fixed finger at the tip, object ~w/2 toward -x)
+                try:
+                    Tg = kin.fk(plan["q_grasp"]); w_ = float(rock.get("width_mm") or 30.0)
+                    jc = Tg[:3, 3] - (w_ / 2) * Tg[:3, 0]
+                    with open(HERE / f"calib_points_auto_{a}.jsonl", "a") as f_:
+                        f_.write(json.dumps({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "px": [o["u"], o["v"]], "size": o["size"],
+                                             "shape": o.get("shape"), "jaw_centre_mm": jc.round(1).tolist(),
+                                             "z_top_mm": float(tz[a] + OBJ_TOP_MM.get(o["size"], 30.0)), "style": rock.get("style"),
+                                             "binned": bool(ok)}) + "\n")
+                except Exception as e_:
+                    print("  auto-calib point failed:", e_, flush=True)
             if ok:
                 with lock:
                     info["binned"].append(o["id"]); info["points"] += o["points"] if rnd > 1 else perceive.POINTS.get((o.get("shape"), o["size"]), 0)
@@ -886,7 +917,7 @@ def g1_main():
                 if not DRY:                                   # MISS: get out of the camera's way, then look again
                     arms[a]["status"] = f"{o['id']}: missed -> clearing the view, re-looking"
                     try:
-                        mv.move(arms[a]["rest"])
+                        home(a)
                     except execute.Contact:
                         pass
                     t_clear = time.time()
@@ -941,7 +972,7 @@ def g1_main():
             try:
                 if not DRY:
                     try:
-                        arms[a]["mv"].move(arms[a]["rest"])
+                        home(a)
                     except execute.Contact as e:          # never let a guard stop kill the arm thread
                         print(f"  [{a}] rest move stopped by guard: {e} -> backing off, staying put", flush=True)
                         try: arms[a]["mv"].back_off()
@@ -992,7 +1023,7 @@ def g1_main():
             for a in names:
                 try:
                     mv = arms[a]["mv"]; mv.hold = None
-                    if np.abs(mv.read() - arms[a]["rest"]).max() > 3: mv.move(arms[a]["rest"])
+                    if np.abs(mv.read() - arms[a]["rest"]).max() > 3: execute.go_home_safe(mv, arms[a]["rest"], cal[a])
                 except Exception as e:
                     print(f"{a} final rest move failed: {e}", flush=True)
                 try: mv.f.disconnect()

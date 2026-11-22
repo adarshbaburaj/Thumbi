@@ -697,6 +697,41 @@ def transit_waypoint(q_now, plan):
     return None if e > 8 else q
 
 
+HOME_CLEAR_MM = 160.0     # tip height above the table before folding home (tallest object 80 mm, bin rims 100 mm)
+
+
+def go_home_safe(mv, rest_q, calib, step=lambda n: None):
+    """User 2026-11-22: going home knocked things over (one joint move from a low pose sweeps the hand through the
+    workspace). Now: straight UP to HOME_CLEAR_MM (same tool axis), check the fold-home sweep stays above
+    HOME_CLEAR_MM - 30 mm wherever it is over the table (r > 120 mm), add a high waypoint pulled toward the base if
+    not, then fold home."""
+    tz = table_z(calib)
+    T = kin.fk(mv.q); tip = T[:3, 3]
+    if tip[2] < tz + HOME_CLEAR_MM - 5:
+        up = np.r_[tip[:2], tz + HOME_CLEAR_MM]
+        path, e = line(tip, up, mv.q, T[:3, 2], step_mm=10)
+        if e <= 6 and len(path) > 1:
+            step("home: straight up"); mv.follow(path[1:], peak_deg_s=25)
+        else:                                   # no straight line: lift the shoulder back first (raises the hand)
+            q = mv.q.copy(); q[1] = max(q[1] - 25.0, np.rad2deg(kin.LIMITS["shoulder_lift"][0]) + 2)
+            step("home: shoulder up"); mv.move(q)
+    rest_q = np.asarray(rest_q, float)
+
+    def low(q0, q1):
+        for t_ in np.linspace(0, 1, 15):
+            p = kin.fk_xyz(q0 + (q1 - q0) * t_)
+            if np.hypot(p[0], p[1]) > 120 and p[2] < tz + HOME_CLEAR_MM - 30:
+                return True
+        return False
+    if low(mv.q, rest_q):
+        p = kin.fk_xyz(mv.q); r = np.hypot(p[0], p[1])
+        mid = np.r_[p[:2] * (140.0 / max(r, 1.0)), tz + HOME_CLEAR_MM + 40]
+        q_mid, e = _ik_any(mid, mv.q, [np.array([0, 0, -1.0]), kin.fk(mv.q)[:3, 2]])
+        if e < 10:
+            step("home: high waypoint"); mv.move(q_mid)
+    step("home: fold"); mv.move(rest_q)
+
+
 def nudge_object(mv, calib, obj_xy, to_xy, push_mm=40.0, step=lambda n: None):
     """User 2026-11-22: when the last grasp option failed, MOVE the object so the next grasp works better: closed jaws,
     tool straight down, start ~45 mm behind the object (seen from the push direction) at 45 mm, go down to 12 mm above

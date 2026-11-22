@@ -391,6 +391,8 @@ def grasp_candidates(contour, top=3):
         n = max(1, int(np.hypot(*(b - a)) // 2))
         dense.append(a + (b - a) * np.linspace(0, 1, n, endpoint=False)[:, None])
     P = np.vstack(dense)
+    mo = cv2.moments(np.asarray(contour, np.float32).reshape(-1, 1, 2))
+    cen = np.array([mo["m10"] / mo["m00"], mo["m01"] / mo["m00"]]) if mo["m00"] else P.mean(0)   # the object's centre "dot"
     cands = []
     for th in np.arange(0, 180, GRASP_STEP_DEG):
         n = np.array([np.cos(np.radians(th)), np.sin(np.radians(th))]); t = np.array([-n[1], n[0]])
@@ -402,7 +404,9 @@ def grasp_candidates(contour, top=3):
         stable = ov_hi >= ov_lo - 0.5
         span = max(1.0, pt.max() - pt.min())
         score = (la + lb) / 2 / span * (1.0 if stable else 0.3)
-        tc = (ov_lo + ov_hi) / 2 if stable else pt.mean()
+        # user 2026-11-22: grasp around the object's CENTRE dot: along the jaws, aim at the centroid (kept inside the
+        # stable contact overlap), not at the middle of the contact faces
+        tc = float(np.clip(cen @ t, ov_lo, ov_hi)) if stable else float(cen @ t)
         c = n * (lo + hi) / 2 + t * tc
         cands.append({"u": round(float(c[0]), 1), "v": round(float(c[1]), 1), "close_dir_px": [round(float(n[0]), 4), round(float(n[1]), 4)],
                       "width_px": round(float(hi - lo), 1), "contact_px": round(float(max(0.0, ov_hi - ov_lo)), 1),
