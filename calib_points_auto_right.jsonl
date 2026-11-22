@@ -1,0 +1,4 @@
+{"t": "2026-11-22 11:17:32", "px": [155, 266], "size": "large", "shape": "cylinder", "jaw_centre_mm": [286.4, 81.9, -9.9], "z_top_mm": 16.854545454545455, "style": "tilted", "binned": true}
+{"t": "2026-11-22 11:17:47", "px": [227, 218], "size": "large", "shape": "cube", "jaw_centre_mm": [244.1, 138.2, -10.7], "z_top_mm": 16.854545454545455, "style": "vertical_2", "binned": true}
+{"t": "2026-11-22 11:18:17", "px": [175, 164], "size": "small", "shape": "cube", "jaw_centre_mm": [185.8, 81.5, -13.7], "z_top_mm": 1.8545454545454554, "style": "tilted", "binned": true}
+{"t": "2026-11-22 11:19:19", "px": [276, 150], "size": "small", "shape": "dodecahedron", "jaw_centre_mm": [168.1, 172.8, -12.6], "z_top_mm": 1.8545454545454554, "style": "tilted", "binned": true}

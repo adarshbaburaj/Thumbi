@@ -697,7 +697,7 @@ def g1_main():
         for a in names:
             arms[a] = {"mv": _Sim(skill["rest_q_deg"])}
     for a in names:
-        arms[a].update(rest=arms[a]["mv"].q.copy(), job=None, status="idle (rest)", claim=None, at_rest=True)
+        arms[a].update(rest=arms[a]["mv"].q.copy(), job=None, status="idle (rest)", claim=None, at_rest=True, bad_bins=set())
 
     # ---------------------------------------------------------------- perception (background)
     def tip_px(a):
@@ -794,6 +794,8 @@ def g1_main():
             if any(k[0] == a and k[1] == o["tid"] and v[0] is None for k, v in plans.items() if
                    k[2:4] == (round(o["u"] / 4), round(o["v"] / 4))):
                 continue                                 # this arm can't do it from here (planner said so)
+            if _dest(o, rnd) in arms[a]["bad_bins"]:
+                continue                                 # this arm found that bin out of its reach this round
             b = bins.get(_dest(o, rnd))
             if b is None:
                 continue
@@ -940,6 +942,8 @@ def g1_main():
             if not DRY: execute._retreat(mv, plan)
         except ValueError as e:
             rec["result"] = f"cannot plan: {e}"; info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1   # next grasp may be reachable
+            if "bin at" in str(e) and "out of reach" in str(e):   # live 7: right arm wasted 37 s on the left's blue bin
+                arms[a]["bad_bins"].add(dest)
         rec["t_job"] = round(time.time() - t_job, 1)
         rec["style"] = rock.get("style")
         out_ = grasp_brain.outcome_of(rec.get("result"))
