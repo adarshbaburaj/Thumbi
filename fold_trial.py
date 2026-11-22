@@ -1,0 +1,208 @@
+"""Game 2 Round 2 - FIRST FOLD trial with both arms (2026-11-22).
+
+Same architecture as Game 1: top camera finds the cloth (grey on the white table) -> corners -> arm mm (per-arm
+calibration) -> kin.py IK -> execute.Mover (contact guard, torque caps) on both arms in parallel.
+
+Fold 1 = "fold in half along one axis": each arm grabs one corner of one edge and both carry their corners together
+onto the two opposite corners. With our reach (140-420 mm at table level) a 300 mm cloth only works laid as a DIAMOND
+(rotated ~45 deg) centred between the arms ~160 mm in front of the base line (offline search 2026-11-22); the script
+picks the edge + arm assignment with the shortest worst reach for whatever pose it sees.
+
+Gentle cloth pinch: hover 15 mm over the grasp point, step down 2 mm at a time and stop when the arm feels the table
+(shoulder/elbow load +6 % over the hover baseline or tracking error > 2.5 deg), go up 1 mm, close.
+
+  python fold_trial.py --dry      # detect + plan + annotated image only (no motion)
+  python fold_trial.py            # live: SPACE in the window starts, Q stops (arms go home)
+"""
+import json, sys, time, threading
+from pathlib import Path
+import numpy as np
+import cv2
+import kin, execute, perceive, cams, two_arm
+
+HERE = Path(__file__).parent
+DRY = "--dry" in sys.argv
+LO, HI = 120.0, 440.0            # reach at table level (kin check 2026-11-22: vertical 120-320, tilted to 440)
+INSET_MM = 35.0                  # grasp this far in from the corner along the diagonal (jaws on cloth, not the tip)
+HOVER_MM, LIFT_MM, PLACE_MM = 15.0, 70.0, 20.0
+TOUCH_MAX_MM = 14.0              # never go more than this below the nominal table height while feeling for it
+OUT = HERE / "logs" / "fold"
+OUT.mkdir(parents=True, exist_ok=True)
+
+
+def find_cloth(img):
+    """Largest low-saturation, darker-than-table region (grey cloth) -> 4 corners (px, image order) or None."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    table_v = np.percentile(hsv[..., 2], 80)
+    m = ((hsv[..., 1] < 60) & (hsv[..., 2] < table_v - 45)).astype(np.uint8) * 255
+    m[:70, :] = 0                                          # robot bases at the top of the image
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cs:
+        return None, m
+    c = max(cs, key=cv2.contourArea)
+    if cv2.contourArea(c) < 8000:
+        return None, m
+    peri = cv2.arcLength(c, True)
+    for eps in (0.02, 0.03, 0.04, 0.06):
+        ap = cv2.approxPolyDP(c, eps * peri, True)
+        if len(ap) == 4:
+            return ap.reshape(4, 2).astype(float), m
+    return cv2.boxPoints(cv2.minAreaRect(c)).astype(float), m
+
+
+def plan_fold(corners_px, cal):
+    """Corners px -> best fold: (arm_a, P_a, Q_a, arm_b, P_b, Q_b) in each arm's own mm + px, or None."""
+    tz = {a: execute.table_z(cal[a]) for a in cal}
+    mm = {a: [np.array(perceive.to_mm_z(u, v, tz[a] + 2.0, cal[a])) for u, v in corners_px] for a in cal}
+    # order corners around the polygon (angle about the centroid)
+    c0 = corners_px.mean(0)
+    order = np.argsort(np.arctan2(corners_px[:, 1] - c0[1], corners_px[:, 0] - c0[0]))
+    best = None
+    for k in range(4):
+        i1, i2, j1, j2 = order[k], order[(k + 1) % 4], order[(k + 3) % 4], order[(k + 2) % 4]   # edge (i1,i2) -> (j1,j2)
+        for A, B in (("right", "left"), ("left", "right")):
+            def inset(arm, i):
+                p = mm[arm][i]; cen = np.mean(mm[arm], 0)
+                return p + INSET_MM * (cen - p) / np.linalg.norm(cen - p)
+            Pa, Qa, Pb, Qb = inset(A, i1), inset(A, j1), inset(B, i2), inset(B, j2)
+            rs = [np.hypot(*Pa), np.hypot(*Qa), np.hypot(*Pb), np.hypot(*Qb)]
+            if min(rs) < LO or max(rs) > HI:
+                continue
+            if best is None or max(rs) < best[0]:
+                best = (max(rs), dict(a=A, Pa=Pa, Qa=Qa, b=B, Pb=Pb, Qb=Qb, px=(corners_px[i1], corners_px[j1], corners_px[i2], corners_px[j2]),
+                                      reach=np.round(rs).tolist()))
+    return None if best is None else best[1]
+
+
+def ik_down(arm, cal, xy, z_above, seed, close_dir=None):
+    """Tool as vertical as reach allows (tilt outward only when needed); jaws across close_dir."""
+    tz = execute.table_z(cal[arm])
+    p = np.array([xy[0], xy[1], tz + z_above]); u = np.array(xy) / np.linalg.norm(xy)
+    for tilt in (0, 15, 30, 45, 55):
+        t = np.radians(tilt); ax = np.array([u[0] * np.sin(t), u[1] * np.sin(t), -np.cos(t)])
+        s = np.array(seed, float)
+        if close_dir is not None:
+            s[4] = execute.roll_for_close(s, close_dir)
+        q, e = kin.ik(p, s, down=False, axis=ax)
+        if e < 3.0:
+            if close_dir is not None:
+                q2 = q.copy(); q2[4] = execute.roll_for_close(q, close_dir)
+                q, e = kin.ik(p, q2, down=False, axis=ax)
+            if e < 3.0:
+                return q, tilt, ax
+    raise ValueError(f"{arm}: no IK for {np.round(xy)} at +{z_above} mm")
+
+
+def main():
+    cal = {"right": json.loads((HERE / "calib.json").read_text()), "left": json.loads((HERE / "calib_left.json").read_text())}
+    skill = json.loads((HERE / "skill.json").read_text())
+    cam = cams.Cams.start(("top",))
+    img = cam.fresh("top", settle_frames=4)
+    img = cv2.resize(img, (640, int(img.shape[0] * 640 / img.shape[1]))) if img.shape[1] > 640 else img
+    corners, mask = find_cloth(img)
+    vis = img.copy()
+    if corners is None:
+        cv2.imwrite(str(OUT / "fold_nocloth.jpg"), img); print("NO CLOTH FOUND (see logs/fold/fold_nocloth.jpg)"); return
+    cv2.polylines(vis, [corners.astype(np.int32)], True, (0, 255, 255), 2)
+    plan = plan_fold(corners, cal)
+    if plan is None:
+        cv2.imwrite(str(OUT / "fold_plan.jpg"), vis)
+        print("cloth found but NO reachable fold for this pose -> lay it as a diamond (45 deg), centred between the arms,"
+              " ~16 cm in front of the bases"); return
+    for (p, q), col in zip(((plan["px"][0], plan["px"][1]), (plan["px"][2], plan["px"][3])), ((0, 0, 255), (255, 0, 0))):
+        cv2.arrowedLine(vis, tuple(int(x) for x in p), tuple(int(x) for x in q), col, 3, tipLength=0.08)
+    cv2.putText(vis, f"{plan['a']}=red  {plan['b']}=blue  reach {plan['reach']}", (10, 470), 0, 0.5, (0, 0, 0), 2)
+    cv2.imwrite(str(OUT / "fold_plan.jpg"), vis)
+    print(f"FOLD PLAN: {plan['a']} arm carries {np.round(plan['Pa']).tolist()} -> {np.round(plan['Qa']).tolist()} mm, "
+          f"{plan['b']} arm {np.round(plan['Pb']).tolist()} -> {np.round(plan['Qb']).tolist()} mm, reach {plan['reach']}", flush=True)
+    seed = np.array(skill["grasp"]["q_deg"], float)
+    jobs = {}
+    for arm, P, Q in ((plan["a"], plan["Pa"], plan["Qa"]), (plan["b"], plan["Pb"], plan["Qb"])):
+        d = Q - P; close = [-d[1], d[0]]                    # jaws close across the carry direction (pinch the corner)
+        sd = seed.copy(); sd[0] = -np.degrees(np.arctan2(P[1], P[0]))
+        q_hover, tilt_p, ax_p = ik_down(arm, cal, P, HOVER_MM, sd, close)
+        q_up, _, _ = ik_down(arm, cal, P, LIFT_MM, q_hover, close)
+        q_carry, tilt_q, _ = ik_down(arm, cal, Q, LIFT_MM, q_up, close)
+        q_place, _, _ = ik_down(arm, cal, Q, PLACE_MM, q_carry, close)
+        jobs[arm] = dict(P=P, Q=Q, close=close, q_hover=q_hover, q_up=q_up, q_carry=q_carry, q_place=q_place, ax=ax_p, tilt=(tilt_p, tilt_q))
+        print(f"  {arm}: tool tilt at grasp {tilt_p} deg, at place {tilt_q} deg", flush=True)
+    if DRY:
+        print("DRY: plan OK, no motion. Picture: logs/fold/fold_plan.jpg"); return
+
+    import tkinter as tk
+    root = tk.Tk(); root.title("FOLD TRIAL - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=60, height=4); lab.pack()
+    st = {"go": False, "quit": False}
+    root.bind("<Key>", lambda e: st.update(go=True) if e.char == " " else (st.update(quit=True) if e.char.lower() == "q" else None))
+    while not st["go"] and not st["quit"]:
+        lab.configure(text="SPACE = start the fold, Q = quit"); root.update(); time.sleep(0.05)
+    if st["quit"]:
+        return
+    arms = {}
+    for a in ("right", "left"):
+        f = two_arm.connect(a); execute.boost_gripper(f); execute.smooth_servos(f)
+        arms[a] = execute.Mover(f, lambda: st["quit"], name=a)      # Q = both arms freeze where they are
+        arms[a].rest = arms[a].q.copy()
+    bar = threading.Barrier(2)
+    log = {}
+
+    def touch_down(arm, mv, J):
+        """Feel for the table: 2 mm steps below the hover until load/tracking says contact; then up 1 mm."""
+        tz = execute.table_z(cal[arm]); base = None; contact = None
+        mv.bias_limit = execute.MAX_BIAS_NEAR_TABLE
+        for k in range(int((HOVER_MM + TOUCH_MAX_MM) / 2) + 1):
+            z = HOVER_MM - 2.0 * k
+            q, e = kin.ik(np.array([J["P"][0], J["P"][1], tz + z]), mv.q, down=False, axis=J["ax"])
+            mv.move(q, settle_s=0.25)
+            qm = mv.read(); ld = np.abs(mv.load[1:3]); err = np.abs(q - qm)[1:4].max()
+            if base is None:
+                base = ld.copy(); continue
+            if (ld - base).max() > 6.0 or err > 2.5:
+                contact = z; break
+        z_g = (contact if contact is not None else HOVER_MM - TOUCH_MAX_MM) + 1.0
+        q, _ = kin.ik(np.array([J["P"][0], J["P"][1], tz + z_g]), mv.q, down=False, axis=J["ax"])
+        mv.move(q, settle_s=0.3)
+        return contact
+
+    def run(arm):
+        mv, J = arms[arm], jobs[arm]
+        try:
+            mv.gripper(55.0, wait=0.4)
+            mv.move(J["q_up"]); mv.move(J["q_hover"], settle_s=0.4)
+            c = touch_down(arm, mv, J); log[arm] = {"table_contact_mm": c}
+            print(f"  [{arm}] table felt at {c} mm (nominal 0)", flush=True)
+            mv.grasp_ff(execute.GRIP_CLOSED)
+            bar.wait(timeout=60)                       # both corners pinched -> lift together
+            mv.bias_limit = execute.MAX_BIAS
+            mv.move(J["q_up"], settle_s=0.2)
+            bar.wait(timeout=60)
+            mv.move(J["q_carry"], settle_s=0.2)        # same-duration joint moves -> roughly together
+            bar.wait(timeout=60)
+            mv.move(J["q_place"], settle_s=0.3)
+            mv.gripper(55.0, wait=0.4)
+            q_off, _, _ = ik_down(arm, cal, J["Q"], LIFT_MM, J["q_place"], J["close"])
+            mv.move(q_off)
+        finally:
+            try:
+                execute.go_home_safe(mv, mv.rest, cal[arm])
+            except Exception as e:
+                print(f"  [{arm}] home failed: {e}", flush=True)
+    ts = [threading.Thread(target=run, args=(a,), daemon=True) for a in ("right", "left")]
+    for t in ts: t.start()
+    while any(t.is_alive() for t in ts):
+        lab.configure(text="FOLDING ... (Q = freeze both arms)" if not st["quit"] else "FROZEN (Q) - close this window to end"); root.update(); time.sleep(0.05)
+    img2 = cam.fresh("top", settle_frames=3)
+    img2 = cv2.resize(img2, (640, int(img2.shape[0] * 640 / img2.shape[1]))) if img2.shape[1] > 640 else img2
+    tag = time.strftime("%H%M%S")
+    cv2.imwrite(str(OUT / f"fold_after_{tag}.jpg"), img2)
+    json.dump({"plan": {k: (np.round(v, 1).tolist() if isinstance(v, np.ndarray) else v) for k, v in plan.items() if k != "px"}, "log": log},
+              open(OUT / f"fold_{tag}.json", "w"), indent=1, default=str)
+    print(f"FOLD TRIAL DONE: photo logs/fold/fold_after_{tag}.jpg", flush=True)
+    for a in arms:
+        try: arms[a].f.disconnect()
+        except Exception: pass
+
+
+if __name__ == "__main__":
+    main()
