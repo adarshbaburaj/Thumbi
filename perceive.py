@@ -175,6 +175,9 @@ G1_TABLE_MIN_V_REL = 0.55        # ... and brighter than 0.55 x the frame's tabl
 G1_OBJ_AREA = (150, 6000)        # px; bigger = bin, smaller = speck
 G1_BIN_MIN_AREA = 5000           # px of one colour in one blob = a bin (dark red/blue bins at the image edge: ~6200-6400 px; 2 touching objects < 4400)
 VLM_URL = os.environ.get("CHAND_VLM_URL", "http://127.0.0.1:8090")
+# FAST CHECKER (user 2026-11-22): a second, smaller VLM (Qwen3-VL-4B, ~0.25 s/crop) that runs all the time as an
+# independent vote next to the 8B: a shape is only trusted when both agree; a disagreement = pause + re-ask both.
+FAST_URL = os.environ.get("CHAND_VLM_FAST_URL", "http://127.0.0.1:8091")
 SHAPES = ("cube", "cylinder", "dodecahedron", "pentagonal prism")   # rulebook "hexagonal prism" = our pentagonal prism
 POINTS = {("pentagonal prism", "small"): 5, ("pentagonal prism", "large"): 5, ("dodecahedron", "small"): 3,
           ("dodecahedron", "large"): 4, ("cylinder", "small"): 2, ("cylinder", "large"): 3,
@@ -311,6 +314,28 @@ def vlm_yesno(img, question, url=None, timeout=8):
         return r["choices"][0]["message"]["content"].strip().startswith("yes")
     except Exception:
         return None
+
+
+def confirm_shape(crop):
+    """Second opinion during a move: 4 fresh answers (fast 4B x2 wordings, big 8B x2), run in parallel.
+    Returns (majority shape or None, votes). A tie or no answers -> None (keep what we had)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from collections import Counter
+    jobs = [(FAST_URL, "name"), (FAST_URL, "json"), (VLM_URL, "name"), (VLM_URL, "json")]
+    with ThreadPoolExecutor(4) as ex:
+        votes = list(ex.map(lambda j: _ask_shape(crop, j[1], j[0], 8), jobs))
+    c = Counter(v for v in votes if v)
+    if not c:
+        return None, votes
+    top = c.most_common(2)
+    if len(top) > 1 and top[0][1] == top[1][1]:
+        return None, votes
+    return top[0][0], votes
+
+
+def fast_shape(crop):
+    """One fast-model answer (the always-on checker)."""
+    return _ask_shape(crop, "name", FAST_URL, 5)
 
 
 def classify_shapes(crops, url=None, workers=4, timeout=20, vote=False):
@@ -559,6 +584,7 @@ class G1World:
         from concurrent.futures import ThreadPoolExecutor
         self.pool = ThreadPoolExecutor(4)                  # = llama-server --parallel 4
         self.vlm_ok = vlm_up(url)
+        self.fast_ok = vlm_up(FAST_URL)
 
     # ---------------------------------------------------------------- classification (VLM pool)
     def _classify(self, tid, crop, mode="name"):
@@ -584,7 +610,18 @@ class G1World:
                     return                                  # still pending until verified
                 t["pending"] = False
             else:
-                if sh == t["shape"]:
+                fs = _ask_shape(crop, "name", FAST_URL) if self.fast_ok else None    # the fast model's own vote
+                t["shape_fast"] = fs
+                if fs is not None and fs != t["shape"]:
+                    self.stats["fast_disagree"] = self.stats.get("fast_disagree", 0) + 1
+                first = t["shape"]
+                agree = sh == first and fs in (None, first)
+                # 2 of 3 agree and the odd one only said "other" (8B's json wording says "other" for dodecahedrons,
+                # bench 2026-11-22) -> trusted; a DIFFERENT real shape from any voter -> not trusted, ask again
+                two_one = (first == fs and sh == "other") or (sh == fs and first == "other" and fs not in (None, "other"))
+                if two_one and fs not in (None, "other"):
+                    t["shape"] = fs
+                if agree or (two_one and fs not in (None, "other")):
                     t["verified"] = True
                 elif t["asks"] < 3:
                     t.update(shape=None, shape_src="disagree", verified=False)   # re-asked on the next look
@@ -649,7 +686,7 @@ class G1World:
                 if t["shape"] is None and not t["pending"]:   # new, or the two wordings disagreed
                     t["pending"] = True
                     if self.vlm_ok:
-                        self.pool.submit(self._classify, best, _crop_for_vlm(img, d["box"], full=full))
+                        self.pool.submit(self._classify, best, _crop_for_vlm(img, d["box"]))   # 640-px crop: 28/28 vs 21-23/28 hi-res (bench 2026-11-22)
                     else:
                         t["shape"], t["shape_src"], t["pending"] = t["geom"], "geometry", False
             for tid in list(self.tracks):

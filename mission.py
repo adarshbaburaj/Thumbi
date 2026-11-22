@@ -731,6 +731,8 @@ def g1_main():
         t0 = time.time(); sam3_detect.warm_up(cam.fresh("top"), perceive.G1_PROMPT)
         print(f"SAM 3 ready ({time.time() - t0:.0f} s); VLM {'up' if perceive.vlm_up() else 'DOWN (shapes from outline geometry!)'}", flush=True)
     sim_gone = []          # --dry: "binned" objects are still on the real table -> ignore them from then on
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    checker = _TPE(2)                                  # fast-VLM checks of the objects being picked
     world = perceive.G1World(lambda: cam.fresh_full("top", settle_frames=0), vote=rnd > 1,
                              occluded=lambda u, v: near_busy_tip(u, v, 110),
                              ignore=lambda u, v: near_busy_tip(u, v) or any(np.hypot(u - g[0], v - g[1]) < 15 for g in sim_gone))
@@ -749,7 +751,11 @@ def g1_main():
     for a in names:
         if not DRY: arms[a]["mv"].hold = lambda: st["pause"]
     info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None, "style_pick": {}, "styles": {},
-            "handoff": {}}
+            "handoff": {}, "assist": None, "assist_req": None, "assist_since": {}, "cross": {}}
+    ASSIST_WAIT_S = 30.0          # a handover that can't start within this long stops blocking the other arm
+    # ASSIST RULE (user 2026-11-22): an object whose bin is on the other arm's side is handed over; while the giver
+    # crosses the border to put it down, the OTHER arm must be resting at home (only one arm across at a time).
+    # assist_req = giver waiting for the receiver to get home; assist = giver busy with the handover (incl. its way home)
     ZONE = threading.Lock()
     lock = threading.Lock()
 
@@ -812,18 +818,18 @@ def g1_main():
         perp = np.array([-nrm[1], nrm[0]]); perp = perp if perp[1] > 0 else -perp     # along the midline, away from the bases
         into = nrm if b_arm == "left" else -nrm                                       # nrm points right -> left base
         best = None
-        for t in range(80, 420, 15):
-            p = mid + perp * t + into * HANDOFF_IN_PX
+        for t, d_in in [(t, d) for d in (HANDOFF_IN_PX, 70, 95) for t in range(40, 420, 15)]:
+            p = mid + perp * t + into * d_in
             if not (20 <= p[0] <= 620 and perceive.G1_ARM_ZONE_V + 20 <= p[1] <= 460):
                 continue
             ra = np.hypot(*to_mm(a, *p, 30.0)); rb = np.hypot(*to_mm(b_arm, *p, 30.0))
             if not (execute.REACH_MM[0] + 10 <= ra <= 350 and execute.REACH_MM[0] + 10 <= rb <= 350):
                 continue
-            if any(np.hypot(o_["u"] - p[0], o_["v"] - p[1]) < 55 for o_ in objs):
+            if any(np.hypot(o_["u"] - p[0], o_["v"] - p[1]) < 48 for o_ in objs):
                 continue                                                                # keep clear of other objects
             if any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(p[0]), float(p[1])), True) > -40 for bn in bins.values()):
                 continue                                                                # not in / next to a bin
-            c = ra + rb
+            c = ra + rb + 2.0 * (d_in - HANDOFF_IN_PX)              # closest to the border preferred
             if best is None or c < best[0]:
                 best = (c, (float(p[0]), float(p[1])))
         return None if best is None else best[1]
@@ -839,6 +845,8 @@ def g1_main():
 
     def choose(a, objs, bins):
         """Best object for arm a: most points first, then shortest (arm->object + object->bin), own side preferred."""
+        if info["assist_req"] == a:
+            info["assist_req"] = None                    # re-requested below only if this arm still wants a handover
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
         cands = []
         allow_hard = not any(eligible(o) for o in objs)     # hard objects only once nothing else is left
@@ -853,19 +861,38 @@ def g1_main():
             b = bins.get(_dest(o, rnd))
             if b is None:
                 continue
-            handoff = False
-            if len(names) == 2 and side(a, b["u"], b["v"]) < 0:      # that bin is on the OTHER arm's side
+            # BORDER RULES (user 2026-11-22): each object has ONE owner. Own side + own bin: normal. Own side, bin across:
+            # HAND OVER (or, right next to the border, the other arm reaches over for it). Across the border, own bin:
+            # only when it is near the border or the other arm can't reach it (cross pick). Any job that crosses the
+            # border (handover / cross pick) waits until the other arm rests at home (assist rule).
+            handoff = cross = False
+            if len(names) == 2:
                 b_arm = next(n_ for n_ in names if n_ != a)
-                xo, yo = to_mm(b_arm, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
-                if execute.REACH_MM[0] <= np.hypot(xo, yo) <= execute.REACH_MM[1] or arms[b_arm]["claim"] is not None and arms[b_arm]["claim"]["tid"] == o["tid"]:
-                    continue                                       # the other arm can take it itself
-                if side(a, o["u"], o["v"]) < MID_MARGIN_PX:      # live 10: right arm reached into the LEFT arm's area
-                    continue                                       # for an object next to the left base -> never
-                hp = handoff_spot(a, b_arm, objs, bins)
-                if hp is None:
+                reach_b = execute.REACH_MM[0] <= np.hypot(*to_mm(b_arm, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))) <= execute.REACH_MM[1]
+                s_o = side(a, o["u"], o["v"]); own_bin = side(a, b["u"], b["v"]) >= 0
+                if own_bin and s_o < 0:
+                    if reach_b and -s_o >= MID_MARGIN_PX:
+                        continue                               # deep in the other arm's area: it hands it over
+                    cross = True
+                elif not own_bin:
+                    if s_o < 0 or arms[b_arm]["claim"] is not None and arms[b_arm]["claim"]["tid"] == o["tid"]:
+                        continue
+                    if reach_b and s_o < MID_MARGIN_PX:
+                        continue                               # next to the border: the other arm reaches over for it
+                    hp = handoff_spot(a, b_arm, objs, bins)
+                    if hp is None:
+                        continue
+                    bp, handoff = hp, True
+                if (handoff or cross) and not (arms[b_arm]["job"] is None and arms[b_arm]["at_rest"]):
+                    t_req = info["assist_since"].setdefault(o["tid"], time.time())
+                    if arms[a]["job"] is None and time.time() - t_req < ASSIST_WAIT_S:   # never block the other arm forever
+                        if info.get("assist_said") != o["tid"]:
+                            info["assist_said"] = o["tid"]
+                            print(f"  ASSIST: {a} {'hands over' if handoff else 'reaches across for'} {o['id']} -> {b_arm} goes home first", flush=True)
+                        info["assist_req"] = a
                     continue
-                bp, handoff = hp, True
-            else:
+            info["cross"][(a, o["tid"])] = cross
+            if not handoff:
                 bp = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
             if any(np.hypot(o["u"] - c["u"], o["v"] - c["v"]) < CLAIM_PX or np.hypot(bp[0] - c["bu"], bp[1] - c["bv"]) < CLAIM_PX
                    for c in other):          # never both arms at the same spot or over the same bin
@@ -891,6 +918,9 @@ def g1_main():
     def job(a, o, bp, plan=None):
         mv = arms[a]["mv"]
         dest = _dest(o, rnd)
+        giving = info["handoff"].get((a, o["tid"])) is not None or info["cross"].get((a, o["tid"]), False)
+        if giving:
+            info["assist"] = a; info["assist_req"] = None
         zone_pts = [(o["u"], o["v"]), bp]
         zone = needs_zone(a, zone_pts)
         dz = execute.G1_DZ.get(o["size"], 0.0)
@@ -903,6 +933,42 @@ def g1_main():
         rec = {"arm": a, "obj": o["id"], "tid": o["tid"], "colour": o["colour"], "shape": o.get("shape"), "size": o["size"],
                "points": o["points"], "bin": dest, "u": o["u"], "v": o["v"], "t_start": round(t_job - info["t0"], 1),
                "grasp_rank": rock.get("grasp_rank"), "grasp": rock.get("grasp"), "width_mm": round(rock.get("width_mm", 0), 1)}
+        # FAST CHECKER (user 2026-11-22): the small VLM re-checks the shape of THIS object while the arm moves; a
+        # disagreement pauses the arm and 4 fresh answers (4B + 8B) decide. Before the grasp -> abort + re-plan;
+        # holding it -> carry to the right bin if it is on this arm's side, else put it back (handover rule takes it).
+        chk = {"fut": None, "crop": None, "done": False}; res_flags = {"returned": False}
+        if rnd > 1 and getattr(world, "full", None) is not None and not rock.get("handoff"):
+            try:
+                chk["crop"] = perceive._crop_for_vlm(world.frame, o["box"])
+                chk["fut"] = checker.submit(perceive.fast_shape, chk["crop"])
+            except Exception as e_:
+                print("  fast check skipped:", e_, flush=True)
+
+        def shape_check(stage, wait_s):
+            """None = fine / unknown; else the corrected shape (majority of 4 fresh answers)."""
+            if chk["done"] or chk["fut"] is None:
+                return None
+            try:
+                fs = chk["fut"].result(timeout=wait_s)
+            except Exception:
+                return None                                     # not back yet: try again at the next stage
+            chk["done"] = True
+            rec["fast_shape"] = fs
+            if fs is None or fs == o.get("shape"):
+                return None
+            arms[a]["status"] = f"PAUSE: fast VLM says {fs}, big says {o.get('shape')} -> confirming"
+            print(f"  [{a}] {o['id']}: fast checker says {fs} at {stage} -> arm holds, asking both models again", flush=True)
+            new, votes = perceive.confirm_shape(chk["crop"])
+            rec["confirm"] = {"stage": stage, "votes": votes, "result": new}
+            print(f"  [{a}] confirm votes {votes} -> {new}", flush=True)
+            if new is None or new == o.get("shape"):
+                return None
+            with world.lock:                                    # teach the tracker the corrected shape
+                t_ = world.tracks.get(o["tid"])
+                if t_ is not None:
+                    t_.update(shape=new, shape_src="corrected", verified=True, pending=False)
+            return new
+
         try:
             if plan is None:
                 arms[a]["status"] = f"plan {o['id']} -> {dest} bin"
@@ -927,6 +993,10 @@ def g1_main():
                 if DRY:
                     arms[a]["status"] = f"(dry) picking {o['id']} -> {dest} bin"
                     time.sleep(SIM_PICK_S)
+                    new_ = shape_check("carry", 2.0)              # dry: report what the fast checker would do
+                    if new_ is not None:
+                        print(f"  (dry) [{a}] {o['id']}: shape corrected to {new_} -> would reroute / put back", flush=True)
+                        raise _JobAbort(f"(dry) shape corrected to {new_}")
                     res = {"held": True, "at_drop": {"held": True}}
                 else:
                     def step(name):
@@ -941,11 +1011,35 @@ def g1_main():
                                 rec["grasp_frame"] = tag
                             except Exception as e_:
                                 print("  grasp photo failed:", e_, flush=True)
+                        if name == "descend" and shape_check("descend", 0.05) is not None:
+                            raise _JobAbort("shape corrected before the grasp")
+                        if name == "carry":
+                            new = shape_check("carry", 2.0)
+                            if new is not None:
+                                reroute(new)
                         if name == "descend" and rnd == 3:            # did the judge move it while we approached?
                             objs, _ = world.snapshot()
                             t = next((t for t in objs if t["tid"] == o["tid"]), None)
                             if t is not None and np.hypot(t["u"] - o["u"], t["v"] - o["v"]) > OBJ_MOVED_PX:
                                 raise _JobAbort("object moved before the descent")
+                    def reroute(new):
+                        """Holding the object, the shape was wrong: change the carry IN the running plan."""
+                        nd = SHAPE_BIN.get(new); b = world.snapshot()[1].get(nd) if nd else None
+                        q_now = mv.q.copy(); ex_ = execute.LARGE_CLEAR_MM if o["size"] == "large" else 0.0
+                        if b is not None and side(a, b["u"], b["v"]) >= 0 and nd not in arms[a]["bad_bins"]:
+                            bp2 = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
+                            bx2, by2 = drop_target(a, nd, *to_mm(a, *bp2, BIN_PX_Z_MM), rock)
+                            try:
+                                plan.update(execute.plan_bin_carry(cal[a], (bx2, by2), q_now, drop_h=rock.get("drop_h_mm"), extra_clear=ex_),
+                                            bin_xy=[bx2, by2])
+                                rec.update(bin=nd, rerouted=new); o["points"] = perceive.POINTS.get((new, o["size"]), 0)
+                                print(f"  [{a}] REROUTE {o['id']}: really a {new} -> {nd} bin", flush=True)
+                                return
+                            except ValueError as e_:
+                                print(f"  [{a}] reroute to {nd} failed ({e_}) -> putting it back", flush=True)
+                        plan.update(execute.plan_bin_carry(cal[a], (x, y), q_now, drop_h=PLACE_H_MM.get(o["size"], 30.0), extra_clear=ex_))
+                        rec.update(returned=new); res_flags["returned"] = True
+                        print(f"  [{a}] {o['id']} is a {new}: its bin is not on this side -> putting it back down", flush=True)
                     def rebin(p):
                         if rnd != 3: return None                 # bins only move in Round 3
                         _, bins = world.snapshot(); b = bins.get(dest)
@@ -953,12 +1047,16 @@ def g1_main():
                         nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))), BIN_PX_Z_MM)
                         nb = drop_target(a, dest, nb[0], nb[1], {})     # same user drop offset as the plan
                         return nb if np.hypot(nb[0] - p["bin_xy"][0], nb[1] - p["bin_xy"][1]) > BIN_MOVED_MM else None
+                    plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
                     res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
                                              rebin=None if rock.get("handoff") else rebin, ladder=False)
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
-            if rock.get("handoff") and ok:                 # placed for the other arm: not binned, the other arm takes it
+            if res_flags["returned"] and ok:                # wrong shape, its bin across the border: put back down
+                rec.update(result="put back (shape corrected)", grasps=res.get("grasps"))
+                ok = False; res["returned"] = True
+            elif rock.get("handoff") and ok:                 # placed for the other arm: not binned, the other arm takes it
                 rec.update(result="handed over (placed for the other arm)", grasps=res.get("grasps"))
                 print(f"  [{a}] {o['id']}: handed over at px {np.round(bp, 0).tolist()}", flush=True)
                 ok = False; res["handed"] = True
@@ -985,6 +1083,8 @@ def g1_main():
                 if DRY: sim_gone.append((o["u"], o["v"]))
                 if not DRY and res.get("shift_rt") is not None:
                     execute.memory_put(o.get("shape") or "_other", res["shift_rt"], True, arm=a)
+            elif res.get("returned"):
+                pass                                       # the track now carries the corrected shape -> assist rule
             elif res.get("handed"):
                 world.forget(o["tid"])                     # it is a new object at the handoff spot now (other arm's)
                 if DRY: sim_gone.append((o["u"], o["v"]))
@@ -1039,6 +1139,14 @@ def g1_main():
                              note=str(rec.get("result"))[:90], run=time.strftime("%Y%m%d_%H%M"))
         info["log"].append(rec)
         print(f"  [{a}] {rec['obj']} -> {dest}: {rec['result']} ({rec['t_job']} s)", flush=True)
+        if giving:                                     # back over the border to home BEFORE the receiver moves
+            try:
+                if not DRY and not st["quit"]:
+                    arms[a]["status"] = "handover done -> home"; home(a); arms[a]["at_rest"] = True
+            except execute.Contact:
+                pass
+            finally:
+                info["assist"] = None
 
     def run(a, o, bp, plan=None):
         def wrap():
@@ -1101,6 +1209,8 @@ def g1_main():
     # 2026-11-22 test on labelled frames: best question flagged the bad frame but also 3/6 normal frames -> OFF by default
     if os.environ.get("CHAND_WATCH") == "1":
         threading.Thread(target=watchdog, daemon=True).start()
+    if DRY and os.environ.get("CHAND_AUTOSTART") == "1":
+        st["pause"] = False                         # dry runs only: no SPACE needed (nothing moves)
     while st["pause"] and not st["quit"]:
         ui("SPACE = START (timer starts)"); time.sleep(0.05)
     info["t0"] = time.time(); idle_since = None
@@ -1113,11 +1223,22 @@ def g1_main():
                 time.sleep(0.05); continue
             objs, bins = world.snapshot()
             collect_plans()
+            if time.time() - info.get("stat_t", 0) > 10:                 # status line for the log every 10 s
+                info["stat_t"] = time.time()
+                print(f"  [t {time.time() - info['t0']:.0f}s] " + " | ".join(f"{n}: {arms[n]['status']}" for n in names)
+                      + f" | assist {info['assist']} req {info['assist_req']} | objs {[(o_['id'], o_['verified']) for o_ in objs]}", flush=True)
             for a in names:
                 if arms[a]["job"] is not None:
                     choose(a, objs, bins)              # busy: keep its next plans coming
                     continue
+                if info["assist"] not in (None, a) or info["assist_req"] not in (None, a):
+                    if not arms[a]["at_rest"]:
+                        go_rest(a)                     # the other arm is (about to be) across the border: wait at home
+                    arms[a]["status"] = "home: waiting while the other arm hands over"
+                    continue
                 c = choose(a, objs, bins)
+                if c is None and arms[a]["status"].startswith("home: waiting"):
+                    arms[a]["status"] = "idle (rest)" if arms[a]["at_rest"] else "idle"
                 if c is not None:
                     run(a, c[1], c[2], c[3]); idle_since = None
                 elif not arms[a]["at_rest"]:
@@ -1146,6 +1267,14 @@ def g1_main():
                 try: mv.f.disconnect()
                 except Exception: pass
         el = time.time() - (info["t0"] or time.time())
+        try:
+            for o_ in world.snapshot()[0]:
+                print(f"  left on table: {o_['id']} px ({o_['u']},{o_['v']}) shape {o_.get('shape')} ({o_.get('shape_src')}, "
+                      f"verified {o_.get('verified')}, fast {o_.get('shape_fast')}) tries {info['failed'].get(o_['tid'], 0)} "
+                      f"side R {side('right', o_['u'], o_['v']):.0f}", flush=True)
+            print("  world stats:", world.stats, flush=True)
+        except Exception as e_:
+            print("  table dump failed:", e_, flush=True)
         out = HERE / "logs" / time.strftime(f"g1_round{rnd}_%Y%m%d_%H%M%S{'_dry' if DRY else ''}.json")
         json.dump({"round": rnd, "arms": names, "dry": DRY, "elapsed_s": round(el, 1), "done_t": info["done_t"],
                    "binned": info["binned"], "points_if_correct": info["points"], "jobs": info["log"],
