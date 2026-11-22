@@ -620,6 +620,7 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
 G1_BIN_RIM_MM = 100.0      # bin rim above the table (user measured ~10 cm, 2026-11-20)
 G1_DROP_CLEAR_MM = 35.0    # release tip this far above the rim: grasp is ~10 mm above the table, so the object's
                            # bottom hangs ~15 mm below the tip -> ~20 mm over the rim; tallest object (L cylinder) 8 cm
+G1_DROP_INTO_MM = 65.0     # release tip height above the table, INSIDE the bin (rim 100): user 2026-11-22 "go deep"
 G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
 G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
                                         # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
@@ -658,7 +659,7 @@ def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None):
     axes = [np.array([0, 0, -1.0])] + [(np.array([0, 0, -1.0]) * np.cos(a) + out_dir * np.sin(a)) for a in np.deg2rad((25, 45, 60))]
     p_lift = kin.fk_xyz(q_lift)
     zt = tz + G1_TRANSIT_MM
-    zd = tz + G1_BIN_RIM_MM + G1_DROP_CLEAR_MM
+    zd = tz + G1_DROP_INTO_MM               # 2026-11-22: every bin: go DEEP into the bin, then release (was rim + 35)
     if drop_h is not None:                 # user's demo drop height (tip above the table), e.g. INTO the red bin (60 mm):
         zd = tz + float(drop_h)            # reached straight down from the transit pose over the bin
     q_up, e1 = _ik_any([p_lift[0], p_lift[1], max(zt, p_lift[2])], q_lift, axes)
@@ -675,9 +676,17 @@ def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None):
         mid = (kin.fk_xyz(q_up) + kin.fk_xyz(q_over)) / 2; mid[2] = zt + 20
         q_mid, _ = _ik_any(mid, (q_up + q_over) / 2, axes)
         path.append(q_mid)
-    path += [q_over, q_drop]
-    return dict(carry=np.array(path), drop=q_drop, above_bin=q_over, bin_tip=[round(bx), round(by), round(zd)],
-                carry_err=round(err, 1))
+    path += [q_over]
+    # 2026-11-22 (user: "went sideways instead of up and then deep into the bin"): the carry ENDS over the bin at transit
+    # height; the release is reached by a STRAIGHT vertical line down into the bin (and the same line back up)
+    T_over = kin.fk(q_over)
+    down, e4 = line(T_over[:3, 3], np.array([bx, by, zd]), q_over, T_over[:3, 2], step_mm=8)
+    if e4 <= 6 and len(down) > 1:
+        q_drop = down[-1]
+    else:
+        down = np.array([q_over, q_drop])
+    return dict(carry=np.array(path), drop=q_drop, above_bin=q_over, drop_line=np.array(down),
+                bin_tip=[round(bx), round(by), round(zd)], carry_err=round(err, 1))
 
 
 def transit_waypoint(q_now, plan):
@@ -961,11 +970,15 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
                 g1 = plan_bin_carry(plan["calib"], new, mv.q, drop_h=(plan.get("rock") or {}).get("drop_h_mm"))
                 print(f"  bin moved -> re-aim to ({new[0]:.0f},{new[1]:.0f})", flush=True); viz.text("bin moved: re-aim")
                 mv.follow(g1["carry"][2:]); plan = {**plan, **g1, "bin_xy": list(new)}; out["rebinned"] = list(new)
+        if "drop_line" in plan and len(plan["drop_line"]) > 1:
+            step("down into the bin"); mv.follow(plan["drop_line"][1:], peak_deg_s=20)
         mv.move(plan["drop"], settle_s=0.3)
         pos, load, cur = mv.grip_sense()                 # still pushing back over the bin = it really got there
         out["at_drop"] = {"pos": round(pos, 1), "load": load, "cur": cur, "held": bool(pos > GRIP_CLOSED + 2.0 and pushback(load, cur))}
         step("drop");   mv.gripper(g_open, wait=0.5)
         if "above_bin" in plan:
+            if "drop_line" in plan and len(plan["drop_line"]) > 1:
+                mv.follow(plan["drop_line"][::-1][1:], peak_deg_s=25)     # straight back up out of the bin
             mv.move(plan["above_bin"], settle_s=0.2)     # fingers out of the bin before anything else
     else:
         mv.gripper(g_open, wait=0.3)

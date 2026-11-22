@@ -479,7 +479,8 @@ CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other
 MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it) need the shared-zone lock (70 -> 100,
                        # user 2026-11-22: imaginary border; an arm near it also holds the lock while it goes home)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
-BIN_MOVED_MM = 10.0    # re-aim over the bin before release if its newest position differs by more than this (every round, 2026-11-22)
+BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
+                       # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
 OBJ_MOVED_PX = 12      # Round 3: object moved more than this before the descent -> abort and re-plan
 SIM_PICK_S = 6.0
 
@@ -653,7 +654,7 @@ def g1_main():
             return bx, by
         u = np.array([bx, by]) / max(1e-6, np.hypot(bx, by)); t = np.array([-u[1], u[0]])
         p = np.array([bx, by]) + st_["radial_mm"] * u + st_["tangential_mm"] * t
-        rock["drop_h_mm"] = st_["tip_height_mm"]
+        rock["drop_h_mm"] = min(st_["tip_height_mm"], execute.G1_DROP_INTO_MM)     # always deep into the bin
         return float(p[0]), float(p[1])
 
     PLACE_H_MM = {"small": 28.0, "large": 40.0}     # handoff: release the object just above the table (tip height)
@@ -928,8 +929,7 @@ def g1_main():
                             if t is not None and np.hypot(t["u"] - o["u"], t["v"] - o["v"]) > OBJ_MOVED_PX:
                                 raise _JobAbort("object moved before the descent")
                     def rebin(p):
-                        # every round (user 2026-11-22: green cube missed its bin): just before release, re-aim at the
-                        # NEWEST bin position (3D camera model at bin height); jaw centre is from FK = exact
+                        if rnd != 3: return None                 # bins only move in Round 3
                         _, bins = world.snapshot(); b = bins.get(dest)
                         if b is None: return None
                         nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))), BIN_PX_Z_MM)
