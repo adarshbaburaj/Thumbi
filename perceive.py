@@ -214,6 +214,32 @@ def detect_bins(img):
     return out
 
 
+WRIST_HUE = {"red": [(0, 10)], "yellow": [(14, 35)], "green": [(36, 90)], "blue": [(95, 135)]}   # red: NOT 165-180 =
+                                                     # the pink finger grips (H 171-177) seen in every wrist frame
+
+
+def wrist_object(img, colour, prior=(385, 330), min_area=1200):
+    """The target object in a WRIST frame (640x480): blob of its colour nearest `prior` (where a grasped object sits).
+    Returns (cx, cy, area) or None."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    m = np.zeros(H.shape, bool)
+    for lo, hi in WRIST_HUE.get(colour, []):
+        m |= (H >= lo) & (H <= hi)
+    m &= (S > 60) & (V > 15)
+    k = np.ones((7, 7), np.uint8)
+    m = cv2.morphologyEx(cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(m)
+    best = None
+    for i in range(1, n):
+        if st[i, cv2.CC_STAT_AREA] < min_area:
+            continue
+        d = np.hypot(cen[i][0] - prior[0], cen[i][1] - prior[1])
+        if best is None or d < best[0]:
+            best = (d, float(cen[i][0]), float(cen[i][1]), int(st[i, cv2.CC_STAT_AREA]))
+    return None if best is None else best[1:]
+
+
 def _crop_for_vlm(img, box, pad=10, full=None):
     """Contrast-boosted crop around a 640x480 box. full = the same frame at a higher resolution (top cam 1280x960):
     the crop is then cut from it (more real pixels per object instead of upscaled ones)."""
