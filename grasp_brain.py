@@ -39,7 +39,7 @@ STATIC_LESSONS = [
 
 def outcome_of(result):
     r = (result or "").lower()
-    if r.startswith("binned"):
+    if r.startswith("binned") or r.startswith("handed over"):     # a handoff = the grasp worked
         return "binned"
     if "dropped" in r:
         return "dropped"

@@ -656,6 +656,17 @@ def g1_main():
         rock["drop_h_mm"] = st_["tip_height_mm"]
         return float(p[0]), float(p[1])
 
+    PLACE_H_MM = {"small": 28.0, "large": 40.0}     # handoff: release the object just above the table (tip height)
+
+    def target_mm(a, o, bp, rock, dest):
+        """Where to release: the bin (user drop style) or, for a handoff, ON the table at the handoff spot."""
+        if info["handoff"].get((a, o["tid"])) is not None:
+            hx, hy = to_mm(a, *bp, OBJ_TOP_MM.get(o["size"], 30.0))
+            rock["drop_h_mm"] = PLACE_H_MM.get(o["size"], 30.0); rock["handoff"] = True
+            return hx, hy
+        bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
+        return drop_target(a, dest, bx, by, rock)
+
     def plan_key(a, o, bp):
         return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"],
                 info["failed"].get(o["tid"], 0), info["style_pick"].get((a, o["tid"], info["failed"].get(o["tid"], 0))))
@@ -664,9 +675,8 @@ def g1_main():
         k = plan_key(a, o, bp)
         if k in plans or k in plan_futs:
             return k
-        bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
         rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
-        bx, by = drop_target(a, _dest(o, rnd), bx, by, rock)
+        bx, by = target_mm(a, o, bp, rock, _dest(o, rnd))
         rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
         demo = rock.get("demo") is not None                 # demo grasps already carry height + offset: no memory/dz
         args = (k, rock, skill_for(rock), cal[a], (0.0, 0.0) if demo else execute.rt_to_world(rt, np.arctan2(y, x)),
@@ -730,7 +740,8 @@ def g1_main():
     root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True, pause=False))
     for a in names:
         if not DRY: arms[a]["mv"].hold = lambda: st["pause"]
-    info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None, "style_pick": {}, "styles": {}}
+    info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None, "style_pick": {}, "styles": {},
+            "handoff": {}}
     ZONE = threading.Lock()
     lock = threading.Lock()
 
@@ -783,6 +794,41 @@ def g1_main():
                 try: ZONE.release()
                 except RuntimeError: pass
 
+    HANDOFF_IN_PX = 45            # handoff spot: this far INTO the receiving arm's side of the midline
+
+    def handoff_spot(a, b_arm, objs, bins):
+        """Free white-table pixel just across the midline on b_arm's side that BOTH arms reach (user 2026-11-22: the
+        right arm carried a blue object toward the left's blue bin -> give it to the left arm instead)."""
+        if len(names) != 2:
+            return None
+        perp = np.array([-nrm[1], nrm[0]]); perp = perp if perp[1] > 0 else -perp     # along the midline, away from the bases
+        into = nrm if b_arm == "left" else -nrm                                       # nrm points right -> left base
+        best = None
+        for t in range(80, 420, 15):
+            p = mid + perp * t + into * HANDOFF_IN_PX
+            if not (20 <= p[0] <= 620 and perceive.G1_ARM_ZONE_V + 20 <= p[1] <= 460):
+                continue
+            ra = np.hypot(*to_mm(a, *p, 30.0)); rb = np.hypot(*to_mm(b_arm, *p, 30.0))
+            if not (execute.REACH_MM[0] + 10 <= ra <= 350 and execute.REACH_MM[0] + 10 <= rb <= 350):
+                continue
+            if any(np.hypot(o_["u"] - p[0], o_["v"] - p[1]) < 55 for o_ in objs):
+                continue                                                                # keep clear of other objects
+            if any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(p[0]), float(p[1])), True) > -40 for bn in bins.values()):
+                continue                                                                # not in / next to a bin
+            c = ra + rb
+            if best is None or c < best[0]:
+                best = (c, (float(p[0]), float(p[1])))
+        return None if best is None else best[1]
+
+    if len(names) == 2:
+        try:
+            o_, b_ = world.snapshot()
+            hs = {f"{a_}->{b2}": handoff_spot(a_, b2, o_, b_) for a_ in names for b2 in names if b2 != a_}
+            print("handoff spots (px):", {k: (None if v is None else [round(v[0]), round(v[1])]) for k, v in hs.items()},
+                  {k: (None if v is None else [round(float(np.hypot(*to_mm(a_, *v, 30.0)))) for a_ in names]) for k, v in hs.items()}, "mm from (right, left) base", flush=True)
+        except Exception as e_:
+            print("handoff spot check failed:", e_, flush=True)
+
     def choose(a, objs, bins):
         """Best object for arm a: most points first, then shortest (arm->object + object->bin), own side preferred."""
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
@@ -799,12 +845,24 @@ def g1_main():
             b = bins.get(_dest(o, rnd))
             if b is None:
                 continue
-            bp = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
+            handoff = False
+            if len(names) == 2 and side(a, b["u"], b["v"]) < 0:      # that bin is on the OTHER arm's side
+                b_arm = next(n_ for n_ in names if n_ != a)
+                xo, yo = to_mm(b_arm, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
+                if execute.REACH_MM[0] <= np.hypot(xo, yo) <= execute.REACH_MM[1] or arms[b_arm]["claim"] is not None and arms[b_arm]["claim"]["tid"] == o["tid"]:
+                    continue                                       # the other arm can take it itself
+                hp = handoff_spot(a, b_arm, objs, bins)
+                if hp is None:
+                    continue
+                bp, handoff = hp, True
+            else:
+                bp = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
             if any(np.hypot(o["u"] - c["u"], o["v"] - c["v"]) < CLAIM_PX or np.hypot(bp[0] - c["bu"], bp[1] - c["bv"]) < CLAIM_PX
                    for c in other):          # never both arms at the same spot or over the same bin
                 continue
             x, y = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0)); bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
             r = np.hypot(x, y)
+            info["handoff"][(a, o["tid"])] = (bp if handoff else None)
             if not execute.REACH_MM[0] <= r <= execute.REACH_MM[1] or np.hypot(bx, by) > execute.REACH_MM[1] + 60:
                 continue
             cost = r + np.hypot(bx - x, by - y) + (150 if side(a, o["u"], o["v"]) < 0 else 0)
@@ -825,10 +883,9 @@ def g1_main():
         dest = _dest(o, rnd)
         zone_pts = [(o["u"], o["v"]), bp]
         zone = needs_zone(a, zone_pts)
-        bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
         dz = execute.G1_DZ.get(o["size"], 0.0)
         rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
-        bx, by = drop_target(a, dest, bx, by, rock)
+        bx, by = target_mm(a, o, bp, rock, dest)
         sk = skill_for(rock)
         if rock.get("demo") is not None:
             dz = 0.0
@@ -878,11 +935,17 @@ def g1_main():
                         nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))), BIN_PX_Z_MM)
                         nb = drop_target(a, dest, nb[0], nb[1], {})     # same user drop offset as the plan
                         return nb if np.hypot(nb[0] - p["bin_xy"][0], nb[1] - p["bin_xy"][1]) > BIN_MOVED_MM else None
-                    res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay", rebin=rebin, ladder=False)
+                    res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
+                                             rebin=None if rock.get("handoff") else rebin, ladder=False)
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
-            rec.update(result="binned" if ok else ("missed grasp" if not res.get("held") else "dropped on the way"),
+            if rock.get("handoff") and ok:                 # placed for the other arm: not binned, the other arm takes it
+                rec.update(result="handed over (placed for the other arm)", grasps=res.get("grasps"))
+                print(f"  [{a}] {o['id']}: handed over at px {np.round(bp, 0).tolist()}", flush=True)
+                ok = False; res["handed"] = True
+            else:
+              rec.update(result="binned" if ok else ("missed grasp" if not res.get("held") else "dropped on the way"),
                        grasps=res.get("grasps"), rebinned=res.get("rebinned"))
             if not DRY and res.get("held") and plan is not None:
                 # AUTO-CALIBRATION (2026-11-22, no user needed): a grasp that held = the object was between the jaws ->
@@ -904,6 +967,9 @@ def g1_main():
                 if DRY: sim_gone.append((o["u"], o["v"]))
                 if not DRY and res.get("shift_rt") is not None:
                     execute.memory_put(o.get("shape") or "_other", res["shift_rt"], True, arm=a)
+            elif res.get("handed"):
+                world.forget(o["tid"])                     # it is a new object at the handoff spot now (other arm's)
+                if DRY: sim_gone.append((o["u"], o["v"]))
             else:
                 info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
                 if not DRY and info["failed"][o["tid"]] == NUDGE_AFTER:     # last option failed twice: move the object
