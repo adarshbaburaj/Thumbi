@@ -893,3 +893,51 @@ def scene(img, calib):
         bx, by, bw, bh = bin_box
         b = [round(c) for c in to_mm(bx + bw / 2, by + bh / 2, calib)]
     return out, b
+
+
+# ------------------------------------------------------------------------- wrist-camera centring (2026-11-22)
+# User: "live adjusting - don't hardcode it, use the camera". At the pre-grasp pose the wrist camera sees both pink
+# finger grips and the object ahead. The camera sits between the fingers, so "object centred between the grips in the
+# image" = centred between the jaws in the world (along the closing axis). SAM 3 finds the object (works on wrist
+# images: 2026-11-22 test), its colour must match the target's, the pink grips give the closing axis.
+PINK_HSV = ((158, 110, 120), (179, 255, 255))
+
+
+def wrist_fingers(img):
+    """Two pink grip blobs -> [(x, y), (x, y)] sorted left->right, or None."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, *PINK_HSV)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lab, st, c = cv2.connectedComponentsWithStats(m)
+    bl = sorted([(st[i, cv2.CC_STAT_AREA], c[i]) for i in range(1, n) if st[i, cv2.CC_STAT_AREA] > 1500], key=lambda b: -b[0])[:2]
+    if len(bl) < 2:
+        return None, m
+    return sorted([b[1] for b in bl], key=lambda p: p[0]), m
+
+
+def wrist_object(img, colour, fingers, pink_mask):
+    """The target in the wrist image: SAM 'toy block' masks, not the grips, not a bin-sized region, colour = colour.
+    Returns dict(c=(x, y), e_px=offset along the grip axis from the grips' midpoint, w_px=width along that axis, area)
+    or None."""
+    import sam3_detect
+    r = sam3_detect.segment_many(img, {G1_PROMPT: 0.25}) or {}
+    a, b = np.asarray(fingers[0], float), np.asarray(fingers[1], float)
+    lat = (b - a) / max(1e-6, np.linalg.norm(b - a)); mid = (a + b) / 2
+    best = None
+    for d in r.get(G1_PROMPT) or []:
+        mk = d["mask"].astype(bool)
+        area = int(mk.sum())
+        if area < 800 or area > 0.25 * mk.size or (mk & (pink_mask > 0)).sum() > 0.3 * area:
+            continue
+        col, _ = _lab_colour(img, mk)
+        if colour and col not in (colour, None):          # dark blue often reads as no colour -> allowed
+            continue
+        ys, xs = np.nonzero(mk)
+        c = np.array([xs.mean(), ys.mean()])
+        proj = (np.c_[xs, ys] - mid) @ lat
+        cand = {"c": c.round(1).tolist(), "e_px": float(np.median(proj)), "w_px": float(np.percentile(proj, 97) - np.percentile(proj, 3)),
+                "area": area, "score": float(d["score"])}
+        key = abs(cand["e_px"]) + 0.3 * abs(c[1] - mid[1])           # nearest to the gap between the grips
+        if best is None or key < best[0]:
+            best = (key, cand)
+    return None if best is None else best[1]

@@ -664,7 +664,8 @@ def g1_main():
         rock["drop_h_mm"] = min(st_["tip_height_mm"], execute.G1_DROP_INTO_MM)     # always deep into the bin
         return float(p[0]), float(p[1])
 
-    PLACE_H_MM = {"small": 28.0, "large": 40.0}     # handoff: release the object just above the table (tip height)
+    PLACE_H_MM = {"small": 28.0, "large": 40.0}
+    OBJ_W_MM = {"small": 30.0, "large": 45.0}       # object width for the wrist-camera mm/px scale     # handoff: release the object just above the table (tip height)
 
     def target_mm(a, o, bp, rock, dest):
         """Where to release: the bin (user drop style) or, for a handoff, ON the table at the handoff spot."""
@@ -679,7 +680,7 @@ def g1_main():
         return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"],
                 info["failed"].get(o["tid"], 0), info["style_pick"].get((a, o["tid"], info["failed"].get(o["tid"], 0))))
 
-    SEARCH_TANG_MM = (0.0, 12.0, -12.0, 24.0, -24.0, 0.0, 0.0)
+    SEARCH_TANG_MM = (0.0,)       # user: no hard-coded search -> the wrist camera measures the offset (wrist_centre)
 
     def rt_for(a, o):
         """LIVE ADJUST (user 2026-11-22): learned (radial, tangential) grasp shift for this arm + shape, plus a SEARCH
@@ -955,7 +956,7 @@ def g1_main():
         # FAST CHECKER (user 2026-11-22): the small VLM re-checks the shape of THIS object while the arm moves; a
         # disagreement pauses the arm and 4 fresh answers (4B + 8B) decide. Before the grasp -> abort + re-plan;
         # holding it -> carry to the right bin if it is on this arm's side, else put it back (handover rule takes it).
-        chk = {"fut": None, "crop": None, "done": False}; res_flags = {"returned": False}
+        chk = {"fut": None, "crop": None, "done": False}; res_flags = {"returned": False}; servo_shift = np.zeros(2)
         if rnd > 1 and getattr(world, "full", None) is not None and not rock.get("handoff"):
             try:
                 chk["crop"] = perceive._crop_for_vlm(world.frame, o["box"])
@@ -1032,6 +1033,8 @@ def g1_main():
                                 print("  grasp photo failed:", e_, flush=True)
                         if name == "descend" and shape_check("descend", 0.05) is not None:
                             raise _JobAbort("shape corrected before the grasp")
+                        if name == "descend":
+                            wrist_centre()
                         if name == "carry":
                             new = shape_check("carry", 2.0)
                             if new is not None:
@@ -1041,6 +1044,58 @@ def g1_main():
                             t = next((t for t in objs if t["tid"] == o["tid"]), None)
                             if t is not None and np.hypot(t["u"] - o["u"], t["v"] - o["v"]) > OBJ_MOVED_PX:
                                 raise _JobAbort("object moved before the descent")
+                    def wrist_centre():
+                        """LIVE ADJUST with the wrist camera (user 2026-11-22): at the pre-grasp pose, measure where the
+                        object sits between the pink grips (SAM 3 on the wrist image), move the hand across the jaws until
+                        it is centred (<= 3 steps, <= 40 mm in total), then ask Qwen to confirm. Logged in rec['servo']."""
+                        g_o = sk["gripper"]["open"] + 8
+                        log = rec.setdefault("servo", [])
+                        total = np.zeros(2)
+                        try:
+                            if arms[a].get("finger_sign") is None:       # which grip moves when the jaws open = -x side
+                                im1 = cam.fresh(f"{a}_wrist", settle_frames=2); f1, _ = perceive.wrist_fingers(im1)
+                                mv.gripper(g_o + 15, wait=0.3)
+                                im2 = cam.fresh(f"{a}_wrist", settle_frames=2); f2, _ = perceive.wrist_fingers(im2)
+                                mv.gripper(g_o, wait=0.3)
+                                if f1 is not None and f2 is not None:
+                                    dmv = [np.hypot(*(np.subtract(f2[i], f1[i]))) for i in (0, 1)]
+                                    arms[a]["finger_sign"] = 1.0 if dmv[1] >= dmv[0] else -1.0    # +1: right grip moves
+                                    print(f"  [{a}] wrist: moving grip = {'right' if dmv[1] >= dmv[0] else 'left'} in the image ({np.round(dmv, 1).tolist()} px)", flush=True)
+                            sgn = arms[a].get("finger_sign") or 1.0
+                            for it in range(3):
+                                img_w = cam.fresh(f"{a}_wrist", settle_frames=2)
+                                fg, pm = perceive.wrist_fingers(img_w)
+                                if fg is None:
+                                    log.append({"it": it, "note": "grips not seen"}); break
+                                ob = perceive.wrist_object(img_w, o["colour"], fg, pm)
+                                if ob is None:
+                                    log.append({"it": it, "note": "object not seen"}); break
+                                mmpp = float(np.clip(OBJ_W_MM.get(o["size"], 30.0) / max(ob["w_px"], 1.0), 0.05, 0.6))
+                                e_mm = ob["e_px"] * mmpp
+                                log.append({"it": it, "e_px": round(ob["e_px"]), "e_mm": round(e_mm, 1), "mm_per_px": round(mmpp, 3)})
+                                print(f"  [{a}] wrist centring {it}: object {e_mm:+.1f} mm across the jaws", flush=True)
+                                if abs(e_mm) < 4.0:
+                                    break
+                                xh = kin.fk(mv.q)[:3, 0][:2]; xh = xh / max(1e-6, np.linalg.norm(xh))
+                                d = -sgn * e_mm * xh               # image-right grip = moving finger = tool -x
+                                if np.linalg.norm(total + d) > 40.0:
+                                    log.append({"it": it, "note": "correction > 40 mm, stop"}); break
+                                sh = np.asarray(plan.get("shift") or (0.0, 0.0), float) + d
+                                new = execute.plan_pick(rock, sk, cal[a], shift=tuple(sh), tilt_min=plan.get("tilt_min", 0.0),
+                                                        dz=plan.get("dz", 0.0), bin_xy=(bx, by))
+                                plan.update(new); total += d
+                                mv.move(plan["q_pre"], grip=g_o, settle_s=0.4)
+                            img_w = cam.fresh(f"{a}_wrist", settle_frames=1)
+                            ans = perceive.vlm_yesno(img_w, f"Is the {o['colour']} toy block between the two pink gripper fingers, "
+                                                             f"in the middle? Answer yes or no.")
+                            rec["servo_total_mm"] = np.round(total, 1).tolist(); rec["servo_vlm"] = ans
+                            servo_shift[:] = total
+                            print(f"  [{a}] wrist centring done: moved {np.round(total, 1).tolist()} mm; Qwen says centred: {ans}", flush=True)
+                        except execute.Contact:
+                            raise
+                        except Exception as e_:
+                            print(f"  [{a}] wrist centring skipped: {e_}", flush=True)
+
                     def reroute(new):
                         """Holding the object, the shape was wrong: change the carry IN the running plan."""
                         nd = SHAPE_BIN.get(new); b = world.snapshot()[1].get(nd) if nd else None
@@ -1097,7 +1152,8 @@ def g1_main():
                     print("  auto-calib point failed:", e_, flush=True)
             if ok and not DRY and rock.get("demo") is None:
                 try:
-                    execute.memory_put(o.get("shape") or "_other", rt_for(a, o), True, arm=a)   # remember what worked
+                    rt0 = np.asarray(rt_for(a, o), float) + np.asarray(execute.world_to_rt(tuple(servo_shift), np.arctan2(y, x)))
+                    execute.memory_put(o.get("shape") or "_other", tuple(rt0), True, arm=a)   # remember what worked
                 except Exception as e_:
                     print("  shift memory failed:", e_, flush=True)
             if ok:
