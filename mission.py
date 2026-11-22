@@ -817,6 +817,15 @@ def g1_main():
                     def step(name):
                         if st["quit"]: raise KeyboardInterrupt
                         arms[a]["status"] = f"{o['id']} -> {dest} bin: {name}"
+                        if name.startswith("close"):        # 2026-11-22: photo of every grasp (where the object sits vs
+                            try:                            # the fingers), to diagnose misses instead of guessing
+                                gdir = HERE / "logs" / "grasp_frames"; gdir.mkdir(parents=True, exist_ok=True)
+                                tag = f"{time.strftime('%H%M%S')}_{a}_{o['id']}_try{info['failed'].get(o['tid'], 0) + 1}"
+                                cv2.imwrite(str(gdir / f"{tag}_wrist.jpg"), cam.fresh(f"{a}_wrist", settle_frames=1))
+                                cv2.imwrite(str(gdir / f"{tag}_top.jpg"), cam.fresh("top", settle_frames=0))
+                                rec["grasp_frame"] = tag
+                            except Exception as e_:
+                                print("  grasp photo failed:", e_, flush=True)
                         if name == "descend" and rnd == 3:            # did the judge move it while we approached?
                             objs, _ = world.snapshot()
                             t = next((t for t in objs if t["tid"] == o["tid"]), None)
@@ -884,7 +893,13 @@ def g1_main():
     def go_rest(a):
         def wrap():
             try:
-                if not DRY: arms[a]["mv"].move(arms[a]["rest"])
+                if not DRY:
+                    try:
+                        arms[a]["mv"].move(arms[a]["rest"])
+                    except execute.Contact as e:          # never let a guard stop kill the arm thread
+                        print(f"  [{a}] rest move stopped by guard: {e} -> backing off, staying put", flush=True)
+                        try: arms[a]["mv"].back_off()
+                        except execute.Contact: pass
             finally:
                 arms[a]["job"] = None; arms[a]["status"] = "idle (rest)"
         arms[a]["at_rest"] = True; arms[a]["status"] = "going to rest"

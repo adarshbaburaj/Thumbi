@@ -148,7 +148,12 @@ class Mover:
         al = np.abs(self.load)
         # A) loaded AND behind;  B) (live run 2) pressing DOWN on the table costs little torque (lift 24 %), so also:
         #    still >= 3 deg behind while the sag correction is already at its limit = blocked, whatever the load
-        wound = (np.abs(self.bias) >= MAX_BIAS - 0.5) & (np.abs(err) >= 3.0)
+        # B only for joints the command is HOLDING STILL (end of a move / settle): while moving, a heavy joint lags
+        # 10-28 deg behind at low load and the carried sag bias sits at its limit -> live run 3 false freezes
+        q_now = np.asarray(q_cmd_nobias, float)
+        still = np.abs(q_now - getattr(self, "_prev_cmd", q_now)) < 0.15          # deg per tick
+        self._prev_cmd = q_now
+        wound = still & (np.abs(self.bias) >= MAX_BIAS - 0.5) & (np.abs(err) >= 3.0)
         self._blk = np.where(((al >= lim) & (np.abs(err) >= GUARD_ERR_DEG)) | wound, self._blk + 1, 0)
         self._stall = np.where(al >= cap - 5.0, self._stall + 1, 0)
         hit = np.nonzero((self._blk >= GUARD_TICKS) | (self._stall >= GUARD_STALL_TICKS))[0]
@@ -525,8 +530,10 @@ def roll_for_close(seed, close_dir_mm):
     best, best_cost = seed[4], 9.0
     for roll in np.arange(max(lo + 5, -150), min(hi - 5, 150), 2.5):
         q = seed.copy(); q[4] = roll
-        x = kin.fk(q)[:3, 0]; xy = x[:2] / max(1e-6, np.linalg.norm(x[:2]))
-        cost = (1 - abs(float(xy @ n))) + 0.001 * abs(roll - seed[4])
+        x = kin.fk(q)[:3, 0]; h = float(np.linalg.norm(x[:2])); xy = x[:2] / max(1e-6, h)
+        # jaws must close LEVEL: with a tilted tool, rolling tips the jaw line vertical -> one finger on top of the
+        # object, the other at the table (user 2026-11-22, live run 3 left arm). Penalise any vertical component hard.
+        cost = (1 - abs(float(xy @ n))) + 3.0 * (1 - h) + 0.001 * abs(roll - seed[4])
         if cost < best_cost:
             best, best_cost = roll, cost
     return float(best)
@@ -557,9 +564,15 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         off = off + h * (kin.fk(seed)[:3, 0] - kin.fk(q_demo)[:3, 0])
         tip = np.array([x, y, calib["rock_top_z_mm"]]) + off + [0, 0, dz]
     # demo tilt first; near the base that pins the elbow at its limit, so try steeper (more vertical) tilts
-    for blend in [b for b in (0.0, 0.25, 0.5, 0.75) if b >= tilt_min - 1e-9]:   # tilt_min > 0: steeper attack
+    blends = (0.0, 0.25, 0.5, 0.75)
+    if rock.get("close_dir_mm") is not None:     # a chosen jaw angle needs a near-VERTICAL tool (level jaws at any roll)
+        blends = (1.0, 0.85, 0.75, 0.5, 0.25, 0.0)
+    for blend in [b for b in blends if b >= tilt_min - 1e-9]:   # tilt_min > 0: steeper attack
         axis = (1 - blend) * axis0 + blend * np.array([0, 0, -1.0]); axis /= np.linalg.norm(axis)
         q_grasp, e1 = kin.ik(tip, seed, down=False, axis=axis)
+        if rock.get("close_dir_mm") is not None:            # re-pick the roll for THIS tool axis, then re-solve
+            seed2 = q_grasp.copy(); seed2[4] = roll_for_close(q_grasp, rock["close_dir_mm"])
+            q_grasp, e1 = kin.ik(tip, seed2, down=False, axis=axis)
         # straight lines in space (joint interpolation near the base swings the tip in an arc):
         # IK every ~8 mm, each seeded from the previous point, refused if the posture jumps
         descend, e2 = line(tip - APPROACH_MM * axis, tip, q_grasp, axis, backwards=True)
