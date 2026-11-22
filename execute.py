@@ -121,14 +121,37 @@ class Mover:
         self.q = np.array([o[k] for k in J])
         self.grip = float(o["gripper.pos"])
 
+    def _recover(self, why):
+        """USB serial dropout (live 15: the left adapter re-enumerated mid-run -> 'returned no data', then every read
+        'Port is in use!' because the port lock stayed taken). Free the lock, reopen the same /dev path, carry on.
+        The servos keep power and torque on a USB dropout, so the arm just holds its pose meanwhile."""
+        ph = self.f.bus.port_handler
+        try:
+            ph.is_using = False
+            if "no data" in str(why) or "disconnected" in str(why) or "Errno" in str(why):
+                try: ph.closePort()
+                except Exception: pass
+                for _ in range(40):                                  # up to ~4 s for the device to come back
+                    try:
+                        if ph.openPort():
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.1)
+            print(f"  [{self.name}] serial recovered after: {str(why)[:80]}", flush=True)
+        except Exception as e:
+            print(f"  [{self.name}] serial recovery failed: {e}", flush=True)
+
     def _obs(self):
         """get_observation with retries: a single lost status packet on the serial bus must not kill a job."""
-        for i in range(4):
+        for i in range(6):
             try:
                 return self.f.get_observation()
-            except (ConnectionError, RuntimeError) as e:
-                if i == 3:
+            except (ConnectionError, RuntimeError, OSError) as e:
+                if i == 5:
                     raise
+                if i >= 1 or isinstance(e, OSError) or "in use" in str(e):
+                    self._recover(e)
                 time.sleep(0.01)
 
     def _read_load(self):
@@ -138,7 +161,9 @@ class Mover:
                 self.load = np.array([r[j] / 10.0 for j in JOINTS])
                 self.load_peak = np.maximum(self.load_peak, np.abs(self.load))
                 return self.load
-            except (ConnectionError, RuntimeError):
+            except (ConnectionError, RuntimeError, OSError) as e:
+                if isinstance(e, OSError) or "in use" in str(e):
+                    self._recover(e)
                 time.sleep(0.005)
         return self.load                                  # keep the last value; one lost packet must not stop a job
 
@@ -260,9 +285,11 @@ class Mover:
         for i in range(3):
             try:
                 self.f.send_action(act); return
-            except (ConnectionError, RuntimeError):
+            except (ConnectionError, RuntimeError, OSError) as e:
                 if i == 2:
                     raise
+                if isinstance(e, OSError) or "in use" in str(e):
+                    self._recover(e)
                 time.sleep(0.01)
 
     def move(self, q_to, grip=None, settle_s=0.8, tol=0.6):
