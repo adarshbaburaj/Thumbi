@@ -476,6 +476,7 @@ def main():
 # --dry: no motors; plans are computed, and a "pick" just waits SIM_PICK_S and removes the object (logic test).
 SHAPE_BIN = {"cube": "red", "cylinder": "blue", "dodecahedron": "green", "pentagonal prism": "yellow"}
 CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other's object / bin
+LOW_SIDE_MIN_R_MM = 225.0   # low side grasp only plannable this far out (offline IK check 2026-11-22)
 NEAR_BIN_PX = 45       # objects this close to a bin outline: no tilted (side) grasp
 NEAR_TIP_PX = 8        # planned fingertips this close to / inside a bin outline: do not descend
 MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it) need the shared-zone lock (70 -> 100,
@@ -628,10 +629,17 @@ def g1_main():
             _, bins_ = world.snapshot()
             near_bin = any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(o["u"]), float(o["v"])), True) > -NEAR_BIN_PX
                            for bn in bins_.values())
-            allowed = [st for st in grasp_brain.STYLES if not (near_bin and st == "tilted")]   # live 12: a side grasp
+            r_o = float(np.hypot(*to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))))
+            allowed = [st for st in grasp_brain.STYLES if not (near_bin and st in ("tilted", "low_side"))   # live 12: a side grasp
+                       and not (st == "low_side" and r_o < LOW_SIDE_MIN_R_MM)]   # low grasp folds the arm closer in
             info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"],              # next to the green bin
                                                     tried=info["styles"].get(o["tid"], {}), allowed=allowed)   # landed on it
         style = info["style_pick"][key_]
+        if style == "low_side":                                  # low, almost flat approach (execute.plan_pick)
+            rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": -1, "style": style, "grasp": {"style": style},
+                    "size": o["size"], "approach_tilt_deg": 70.0}
+            rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0) / 2)
+            return rock
         if style == "tilted":                                    # user-demo style: tilted tool, no wrist turn, centre
             rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": -1, "style": style, "grasp": {"style": style}, "size": o["size"]}
             rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
@@ -881,13 +889,19 @@ def g1_main():
                 b_arm = next(n_ for n_ in names if n_ != a)
                 reach_b = execute.REACH_MM[0] <= np.hypot(*to_mm(b_arm, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))) <= execute.REACH_MM[1]
                 s_o = side(a, o["u"], o["v"]); own_bin = side(a, b["u"], b["v"]) >= 0
+                # SHADED BAND (user 2026-11-22): |distance to the line| < MID_MARGIN_PX is shared. Objects in the band go
+                # straight to the arm whose bin they need (no handover); the ZONE lock makes an arm wait only while the
+                # OTHER arm is in the band. Handovers only for objects deep in the other arm's area.
                 if own_bin and s_o < 0:
-                    if reach_b and handoff_spot(b_arm, a, objs, bins) is not None:
-                        continue                               # live 14: the owner of that side hands it over
-                    cross = True                               # (far reach across the border missed by ~35 mm)
+                    if -s_o >= MID_MARGIN_PX:
+                        if reach_b and handoff_spot(b_arm, a, objs, bins) is not None:
+                            continue                           # deep on the other side: its owner hands it over
+                        cross = True                           # the other arm can't reach it -> reach across (assist)
                 elif not own_bin:
                     if s_o < 0 or arms[b_arm]["claim"] is not None and arms[b_arm]["claim"]["tid"] == o["tid"]:
                         continue
+                    if s_o < MID_MARGIN_PX and reach_b:
+                        continue                               # in the shaded band: the other arm picks it directly
                     hp = handoff_spot(a, b_arm, objs, bins)
                     if hp is None:
                         continue                               # no free spot: the other arm reaches over for it
@@ -1311,8 +1325,10 @@ def g1_main():
             how = f"-> {dest_} bin NOT SEEN (waits)"
         else:
             bside = "right" if side("right", b_["u"], b_["v"]) >= 0 else "left"
+            band = abs(side("right", o_["u"], o_["v"])) < MID_MARGIN_PX
             how = f"-> {dest_} bin: {own} arm drops it straight in" if bside == own else \
-                  f"-> {dest_} bin on the {bside} side: {own} arm HANDS IT OVER, then {bside} arm bins it"
+                  (f"-> {dest_} bin: in the SHARED BAND, the {bside} arm picks it directly" if band else
+                   f"-> {dest_} bin on the {bside} side: {own} arm HANDS IT OVER, then {bside} arm bins it")
         print(f"  PLAN {o_['id']} ({o_.get('shape')}, {o_['size']}) on the {own} side {how}", flush=True)
     try:
         while not st["quit"]:

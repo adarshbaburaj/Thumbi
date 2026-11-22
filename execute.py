@@ -598,8 +598,23 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         h = float(rock.get("width_mm", 30.0)) / 2
         off = off + h * (kin.fk(seed)[:3, 0] - kin.fk(q_demo)[:3, 0])
         tip = np.array([x, y, calib["rock_top_z_mm"]]) + off + [0, 0, dz]
+    if rock.get("approach_tilt_deg") is not None:
+        # LOW SIDE GRASP (user 2026-11-22: "from down, like a parallel gripper"): tool almost flat, coming outward from
+        # the base, fingertips low at the object's middle, jaws closing level across the approach direction
+        t_ = np.radians(float(rock["approach_tilt_deg"])); u_ = np.array([x, y]) / r
+        axis0 = np.array([u_[0] * np.sin(t_), u_[1] * np.sin(t_), -np.cos(t_)])
+        seed[4] = roll_for_close(seed, [-u_[1], u_[0]])
+        h = float(rock.get("width_mm") or (22.0 if rock.get("size") == "large" else 15.0)) / 2
+        centre = np.array([x, y, table_z(calib) + LOW_GRASP_H_MM.get(rock.get("size"), 12.0)])
+        tip = centre + LOW_DEEP_MM * np.r_[u_, 0.0]
+        for _ in range(2):                              # the object sits h mm toward -x of the fixed-finger face
+            q_, _e = kin.ik(tip, seed, down=False, axis=axis0)
+            tip = centre + LOW_DEEP_MM * np.r_[u_, 0.0] + h * kin.fk(q_)[:3, 0]
+            seed = q_
     # demo tilt first; near the base that pins the elbow at its limit, so try steeper (more vertical) tilts
     blends = (0.0, 0.25, 0.5, 0.75)
+    if rock.get("approach_tilt_deg") is not None:
+        blends = (0.0, 0.1, 0.2)                        # stay low; a steeper tool is the 'tilted' style
     if rock.get("close_dir_mm") is not None:     # a chosen jaw angle needs a near-VERTICAL tool (level jaws at any roll)
         blends = (1.0, 0.85, 0.75, 0.5, 0.25, 0.0)
     for blend in [b for b in blends if b >= tilt_min - 1e-9]:   # tilt_min > 0: steeper attack
@@ -653,6 +668,8 @@ G1_DROP_CLEAR_MM = 35.0    # release tip this far above the rim: grasp is ~10 mm
                            # bottom hangs ~15 mm below the tip -> ~20 mm over the rim; tallest object (L cylinder) 8 cm
 G1_DROP_INTO_MM = 65.0     # release tip height above the table, INSIDE the bin (rim 100): user 2026-11-22 "go deep"
 G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
+LOW_GRASP_H_MM = {"small": 11.0, "large": 18.0}   # low side grasp: fingertip height = about the object's middle
+LOW_DEEP_MM = 6.0                                  # fingertips this far past the object centre (object deep in the jaws)
 G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
                                         # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
 

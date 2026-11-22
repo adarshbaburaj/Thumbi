@@ -22,12 +22,15 @@ STYLES = {
     "vertical_1": "tool straight down, jaws level, wrist turned to the best face pair (grasp predictor #1)",
     "vertical_2": "tool straight down, jaws level, wrist turned to the second-best face pair (predictor #2)",
     "tilted": "tool tilted like the user's demos (~45 deg), jaws level, wrist NOT turned, aim at the object centre",
+    "low_side": "tool almost flat (70 deg from vertical) coming low from the base side, fingertips at the object's middle, "
+                "jaws level across the approach (user 2026-11-22: 'from down, like a parallel gripper')",
 }
 REWARD = {"binned": 1.0, "dropped": 0.4, "missed": 0.0, "contact": -0.5}
 # user knowledge as pseudo-counts (successes, failures), overruled by data as it comes in
 # 2026-11-22 14:30 user: "make sure most of the grasps are sideways" + teleop footage: 9/10 demo grasps tilted 35-55 deg,
 # jaws level, wrist not turned, object deep between the fingertips -> strong side-grasp prior for EVERY shape
-USER_PRIORS = {s_: {"tilted": (4.0, 0.0)} for s_ in ("pentagonal prism", "cylinder", "cube", "dodecahedron", None, "other")}
+USER_PRIORS = {s_: {"tilted": (4.0, 0.0), "low_side": (3.0, 0.0)}
+               for s_ in ("pentagonal prism", "cylinder", "cube", "dodecahedron", None, "other")}
 STATIC_LESSONS = [
     "Keep the jaws LEVEL: rolling the wrist with a tilted tool tips the jaw line vertical (one finger on top, one at the table).",
     "After a miss the object has usually moved: clear the camera view and LOOK AGAIN before the next try.",
