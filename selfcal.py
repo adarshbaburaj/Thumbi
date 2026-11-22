@@ -9,6 +9,9 @@
    spot (also a pick test), next spot.
 3. Fit pixel -> arm mm (affine, leave-one-out error) and write calib.json / calib_left.json (old file kept as
    *_before_selfcal.json). Same meaning as the touch calibration: the pixel of a resting cube <-> its top centre.
+--heights (2026-11-22): after each re-pick the arm also LIFTS the cube straight up and stops at +70/+120/+170 mm;
+the camera finds the held cube each time -> 3D points -> a full projective camera P_mm_to_px (perceive.fit_dlt) is
+written next to the flat A_px_to_mm. Fixes the height error of the flat calibration (~3 cm at drop height).
 Keys: SPACE start / continue, Q stop (puts the cube down and goes to rest).
 """
 import json, sys, time
@@ -25,6 +28,8 @@ N = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else 10
 NEWCAM = "--oldcam" not in sys.argv     # 2026-11-20 rig: new top camera, arms at the top of the image, 4 bins
 CALIB = HERE / {"right": "calib.json", "left": "calib_left.json"}[ARM]
 R_MIN, R_MAX = 185.0, 305.0     # 185: spots at ~150 mm folded the arm into itself (rubbing, inaccurate placements)
+HEIGHTS = "--heights" in sys.argv
+LIFTS_MM = (70.0, 120.0, 170.0)   # cube held this far above where it rested (straight up, same tool orientation)
 KEEP = "--keep" in sys.argv       # start from the points in selfcal_points_<arm>.json with r >= R_MIN (same camera)
 
 
@@ -69,6 +74,27 @@ def _spread(pts, n, skill, calib):
         if len(ok) == n:
             break
     return ok
+
+
+def find_held_cube(img, prior_px, radius=110):
+    """The calibration cube while the arm HOLDS it in the air: the red blob nearest prior_px (the flat calibration's
+    guess, off by up to ~40 px at height). Small blobs (pink tape, specks) and the red bin are ignored."""
+    import cv2
+    m = perceive.red_mask(img)
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    red_bin = perceive.detect_bins(img).get("red")
+    best = None
+    for c in cs:
+        a = cv2.contourArea(c)
+        if a < 150 or a > 6000:
+            continue
+        mo = cv2.moments(c); cx, cy = mo["m10"] / mo["m00"], mo["m01"] / mo["m00"]
+        if red_bin is not None and cv2.pointPolygonTest(red_bin["contour"], (float(cx), float(cy)), False) >= 0:
+            continue
+        d = np.hypot(cx - prior_px[0], cy - prior_px[1])
+        if d < radius and (best is None or d < best[0]):
+            best = (d, cx, cy, a)
+    return None if best is None else (round(best[1], 1), round(best[2], 1), int(best[3]))
 
 
 def find_cube(img):
@@ -208,6 +234,26 @@ def main():
             hand_gripped = not ff["held"]
             print(f"    re-pick: {'OK' if ff['held'] else 'MISSED'} (contact {ff['contact']})", flush=True)
             mv.follow(plan["lift"][1:], peak_deg_s=25)
+            if HEIGHTS and ff["held"] and px is not None:
+                for dz in LIFTS_MM:
+                    tip = np.asarray(plan["tip"], float)
+                    path, e = execute.line(kin.fk_xyz(mv.q), tip + [0, 0, dz], mv.q, plan["axis"], step_mm=8)
+                    if e > 6:
+                        print(f"    lift +{dz:.0f}: no straight line (err {e:.1f}) -> stop lifting here", flush=True)
+                        break
+                    if len(path) > 1:
+                        mv.follow(path[1:], peak_deg_s=20)
+                    time.sleep(0.5)
+                    img_h = cam.fresh("top", settle_frames=4)
+                    hp = find_held_cube(img_h, px)
+                    if hp is None:
+                        print(f"    lift +{dz:.0f} mm: cube NOT seen", flush=True)
+                        continue
+                    pt = {"px": [hp[0], hp[1]], "xyz_mm": [round(float(c[0]), 1), round(float(c[1]), 1), round(calib["rock_top_z_mm"] + dz, 1)],
+                          "hand": False, "held": True, "blob_px": hp[2]}
+                    points.append(pt)
+                    json.dump(points, open(HERE / f"selfcal_points_{ARM}.json", "w"), indent=1)
+                    print(f"    lift +{dz:.0f} mm: held cube at px ({hp[0]}, {hp[1]}) (blob {hp[2]} px; resting px {px})", flush=True)
             if not ff["held"]:
                 mv.gripper(g_open, wait=0.3)
                 wait_space(f"re-pick missed at spot {i + 1}. Put the cube back between the open jaws, press SPACE.")
@@ -220,6 +266,10 @@ def main():
         print("stopped by user", flush=True)
         try: mv.gripper(g_open, wait=0.3)
         except Exception: pass
+    except execute.Contact as e:                       # GUARD: arm blocked -> frozen; back out, then rest
+        print(f"CONTACT STOP: {e} -> backing off, then rest", flush=True)
+        try: mv.back_off()
+        except execute.Contact as e2: print("blocked again:", e2, flush=True)
     finally:
         try:
             mv.hold = None; mv.move(rest)
@@ -229,13 +279,28 @@ def main():
         except Exception: pass
         f.disconnect(); cam.stop()
     if len(points) >= 5:
-        use = [p for p in points if not p.get("hand")]                 # hand-gripped placements are not exact
-        use = use if len(use) >= 8 else points
+        held_pts = [p for p in points if p.get("held")]
+        points_flat = [p for p in points if not p.get("held")]
+        use = [p for p in points_flat if not p.get("hand")]            # hand-gripped placements are not exact
+        use = use if len(use) >= 8 else points_flat
         px = np.array([p["px"] for p in use], float); mm = np.array([p["xyz_mm"][:2] for p in use], float)
         A, err, loo = fit_affine(px, mm)
         old = CALIB.with_name(CALIB.stem + "_before_selfcal.json"); old.write_text(CALIB.read_text())
         calib.update({"A_px_to_mm": A.tolist(), "n": len(points), "fit_err_mm": err.round(1).tolist(), "loo_err_mm": loo.round(1).tolist(),
                       "method": "selfcal (arm places cube, camera finds it)", "t": time.strftime("%Y-%m-%d %H:%M:%S")})
+        if len(held_pts) >= 8:                                         # 3D camera from resting + held points
+            P3 = [p for p in points if not p.get("hand")]
+            X = np.array([p["xyz_mm"] for p in P3], float); U = np.array([p["px"] for p in P3], float)
+            P, rep = perceive.fit_dlt(X, U)
+            loo = []
+            for i in range(len(X)):
+                k = np.arange(len(X)) != i
+                Pi, _ = perceive.fit_dlt(X[k], U[k])
+                loo.append(float(np.linalg.norm(np.array(perceive.to_mm_z(*U[i], X[i, 2], {"P_mm_to_px": Pi.tolist()})) - X[i, :2])))
+            calib.update({"P_mm_to_px": P.tolist(), "P_n": len(X), "P_reproj_px_mean": round(float(rep.mean()), 2),
+                          "P_loo_mm": np.round(loo, 1).tolist(), "P_loo_mm_mean": round(float(np.mean(loo)), 1)})
+            print(f"3D CAMERA: n={len(X)} ({len(held_pts)} held), reprojection {rep.mean():.2f} px, leave-one-out "
+                  f"{np.mean(loo):.1f} mm (max {np.max(loo):.1f})", flush=True)
         CALIB.write_text(json.dumps(calib, indent=1))
         print(f"WROTE {CALIB.name}: n={len(points)} fit mean {err.mean():.1f} mm, leave-one-out mean {loo.mean():.1f} mm (max {loo.max():.1f})", flush=True)
     else:

@@ -51,11 +51,48 @@ def boost_gripper(follower):
 SERVO_ACCEL = {"shoulder_pan": 30, "shoulder_lift": 40, "elbow_flex": 40, "wrist_flex": 60, "wrist_roll": 60}
 
 
-def smooth_servos(follower, accel=None):
+# ---------------------------------------------------------------- GUARD: "force feedback" without a force sensor
+# (user 2026-11-22: "the arm looks like it is about to break apart"). Evidence: on 11-20 the sag integral wound up to
+# its 12 deg limit on shoulder_lift with 4 deg still missing = the arm pushing into something at full torque; all arm
+# servos ran Torque_Limit 1000 (100 %) and the firmware overload trip needs 80 % for ~2 s.
+# Three layers, all from the servos' own telemetry (Present_Load = 0.1 % of max torque, Present_Position):
+#  1. TORQUE_CAP: RAM Torque_Limit per joint (resets at power-off, EEPROM untouched) -> a hard ceiling on force.
+#  2. Contact reflex (Mover._guard, every 20 ms tick, +2.2 ms bus read): a joint that is BOTH loaded
+#     (|load| >= GUARD_LOAD_PCT * tune guard_load_scale) AND behind its command (>= GUARD_ERR_DEG) for GUARD_TICKS
+#     ticks, or sits at its cap (>= TORQUE_CAP - 5 %) for GUARD_STALL_TICKS, is BLOCKED -> the arm freezes at its
+#     measured pose (stops pushing) and raises Contact. The caller backs off along the path it came (Mover.back_off).
+#  3. Anti-windup: the sag integral may not grow on a joint whose load is above BIAS_LOAD_MAX_PCT (gravity sag is
+#     moderate load; pressing into the table is high load).
+# CHAND_GUARD=observe -> never trips, only logs per-move peak loads (to measure the free-motion "gravity map").
+# CHAND_GUARD=off -> no reflex (caps + anti-windup stay). Every move prints its per-joint peak load.
+# Thresholds are FIRST GUESSES (2026-11-22, no free-motion load data yet) -> tighten from the logged peaks.
+TORQUE_CAP = {"shoulder_pan": 700, "shoulder_lift": 900, "elbow_flex": 850, "wrist_flex": 700, "wrist_roll": 600}
+# 2026-11-22 live run 1 (right arm, 25 moves incl. carrying large objects): free-motion peak load pan 16, lift 24,
+# elbow 21, wrist_flex 16, wrist_roll 12 % -> trip at ~2x those (still needs >= GUARD_ERR_DEG behind as well)
+GUARD_LOAD_PCT = np.array([35.0, 45.0, 40.0, 35.0, 30.0])     # per joint (JOINTS order)
+GUARD_ERR_DEG = 6.0
+GUARD_TICKS = 4                    # 80 ms at 50 Hz
+GUARD_STALL_TICKS = 6              # 120 ms at the torque cap
+BIAS_LOAD_MAX_PCT = 30.0           # normal motion peaks at 24 % (live run 1) -> above 30 % the arm is pushing on something
+GUARD_MODE = __import__("os").environ.get("CHAND_GUARD", "on")    # on | observe | off
+
+
+class Contact(RuntimeError):
+    """A joint is blocked (pushing into the table / a bin / an object / the other arm). The arm is already frozen."""
+    def __init__(self, arm, joint, load, err, q):
+        super().__init__(f"{arm}: {joint} blocked (load {load:.0f} %, {err:.1f} deg behind)")
+        self.arm, self.joint, self.load, self.err, self.q = arm, joint, load, err, q
+
+
+def smooth_servos(follower, accel=None, cap=True):
+    """Acceleration ramps (smoothness) + RAM Torque_Limit caps (safety). Call after every connect."""
     b = follower.bus
     for m, a in (accel or SERVO_ACCEL).items():
         b.write("Acceleration", m, int(a))
-    return {m: b.read("Acceleration", m, normalize=False) for m in SERVO_ACCEL}
+    if cap:
+        for m, c in TORQUE_CAP.items():
+            b.write("Torque_Limit", m, int(c))
+    return {m: (b.read("Acceleration", m, normalize=False), b.read("Torque_Limit", m, normalize=False)) for m in SERVO_ACCEL}
 
 
 def pushback(load, cur):
@@ -70,6 +107,11 @@ class Mover:
         self.f = follower
         self.hold = hold                 # callable -> True while paused
         self.bias = np.zeros(5)          # carried between moves
+        self.load = np.zeros(5)          # last Present_Load per arm joint, % of max torque (signed)
+        self.load_peak = np.zeros(5)     # peak |load| in the current move (printed per move)
+        self._blk = np.zeros(5, int)     # consecutive "blocked" ticks per joint
+        self._stall = np.zeros(5, int)
+        self.contacts = []               # log of Contact events
         o = follower.get_observation()
         self.q = np.array([o[k] for k in J])
         self.grip = float(o["gripper.pos"])
@@ -84,9 +126,90 @@ class Mover:
                     raise
                 time.sleep(0.01)
 
-    def read(self):
+    def _read_load(self):
+        for i in range(3):
+            try:
+                r = self.f.bus.sync_read("Present_Load", JOINTS, normalize=False)
+                self.load = np.array([r[j] / 10.0 for j in JOINTS])
+                self.load_peak = np.maximum(self.load_peak, np.abs(self.load))
+                return self.load
+            except (ConnectionError, RuntimeError):
+                time.sleep(0.005)
+        return self.load                                  # keep the last value; one lost packet must not stop a job
+
+    def _guard(self, q_cmd_nobias, q_meas):
+        """Contact reflex (see GUARD notes). q_cmd_nobias: where the arm SHOULD be this tick."""
+        if GUARD_MODE == "off":
+            return
+        err = np.asarray(q_cmd_nobias, float) - q_meas
+        lim = GUARD_LOAD_PCT * tune.get("guard_load_scale")
+        cap = np.array([TORQUE_CAP[j] / 10.0 for j in JOINTS])
+        al = np.abs(self.load)
+        self._blk = np.where((al >= lim) & (np.abs(err) >= GUARD_ERR_DEG), self._blk + 1, 0)
+        self._stall = np.where(al >= cap - 5.0, self._stall + 1, 0)
+        hit = np.nonzero((self._blk >= GUARD_TICKS) | (self._stall >= GUARD_STALL_TICKS))[0]
+        if not len(hit):
+            return
+        j = int(hit[np.argmax(al[hit])])
+        ev = {"t": time.time(), "joint": JOINTS[j], "load": round(float(self.load[j]), 1), "err": round(float(err[j]), 1),
+              "mode": GUARD_MODE}
+        self._blk[:] = 0; self._stall[:] = 0
+        if GUARD_MODE == "observe" and time.time() - getattr(self, "_last_obs_print", 0.0) < 1.0:
+            return                                        # observe mode: at most one line per second
+        self._last_obs_print = time.time()
+        self.contacts.append(ev)
+        print(f"  GUARD [{self.name}] {JOINTS[j]} blocked: load {ev['load']} %, {ev['err']} deg behind "
+              f"({'observe only' if GUARD_MODE == 'observe' else 'FREEZE'})", flush=True)
+        try:
+            viz.text(f"GUARD {self.name}: {JOINTS[j]} blocked (load {ev['load']} %)", "WARN")
+        except Exception:
+            pass
+        self._blk[:] = 0; self._stall[:] = 0
+        if GUARD_MODE == "observe":
+            return
+        self.freeze(q_meas)
+        raise Contact(self.name, JOINTS[j], float(self.load[j]), float(err[j]), q_meas)
+
+    def freeze(self, q_meas=None):
+        """Stop pushing: command the MEASURED pose with no sag bias (the servo then holds where it is)."""
+        q = self.read(guard=False) if q_meas is None else np.asarray(q_meas, float)
+        self.bias[:] = 0.0
+        for _ in range(2):
+            self._send(q, self.grip)
+            time.sleep(1 / HZ)
+        self.q = q.copy()
+
+    def back_off(self, deg=8.0, peak_deg_s=12.0):
+        """After a Contact: retrace the recently MEASURED path backwards (where the arm really was = free space; the
+        commanded path runs ahead INTO the obstacle) until some joint is `deg` away from the frozen pose.
+        Slow, guarded; a second contact is raised to the caller."""
+        q0 = self.q.copy()
+        path = []
+        for _, qm, _ in reversed(list(self.tele)):
+            if path and np.abs(qm - path[-1]).max() < 0.3:
+                continue
+            path.append(np.asarray(qm, float))
+            if np.abs(qm - q0).max() >= deg:
+                break
+        if not path or np.abs(path[-1] - q0).max() < 1.0:
+            return
+        self.tele.clear()
+        self.follow(np.array(path), peak_deg_s=peak_deg_s * 25.0 / max(1.0, tune.get("descend_deg_s")))
+
+    def _bias_step(self, inc):
+        """Sag integral with anti-windup: no growth on a joint that is pushing hard (load > BIAS_LOAD_MAX_PCT)."""
+        grow = np.sign(inc) == np.sign(self.bias)
+        inc = np.where((np.abs(self.load) > BIAS_LOAD_MAX_PCT) & (grow | (self.bias == 0)), 0.0, inc)
+        self.bias = np.clip(self.bias + inc, -MAX_BIAS, MAX_BIAS)
+
+    def peak_report(self):
+        pk = self.load_peak.copy(); self.load_peak[:] = 0
+        return np.round(pk, 0)
+
+    def read(self, guard=True):
         o = self._obs()
         q = np.array([o[k] for k in J])
+        self._read_load()
         viz.joints(self.name, q_meas=q)
         self.tele.append((time.time(), q, getattr(self, "q_cmd", q)))
         return q
@@ -138,22 +261,27 @@ class Mover:
                 time.sleep(0.05); t_next = time.perf_counter()
             s = i / n
             qd = q_from + (q_to - q_from) * _minjerk(s)
+            qm = self.read()
+            self._guard(getattr(self, "q_cmd", qd), qm)      # vs. what was commanded LAST tick (servo had 20 ms)
             if s >= INTEGRATE_FROM:
-                self.bias = np.clip(self.bias + KI * (qd - self.read()), -MAX_BIAS, MAX_BIAS)
+                self._bias_step(KI * (qd - qm))
             self._send(qd + self.bias, grip)
             t_next += 1 / HZ
             time.sleep(max(0.0, t_next - time.perf_counter()))
         # gentle settle: same integrator, same rate, no jumps
         t0 = time.perf_counter()
         while time.perf_counter() - t0 < settle_s:
-            e = q_to - self.read()
+            qm = self.read()
+            self._guard(q_to, qm)
+            e = q_to - qm
             if np.abs(e).max() < tol:
                 break
-            self.bias = np.clip(self.bias + KI * e, -MAX_BIAS, MAX_BIAS)
+            self._bias_step(KI * e)
             self._send(q_to + self.bias, grip)
             time.sleep(1 / HZ)
         e = q_to - self.read()
-        print(f"  move {d:.0f} deg in {T:.1f} s, final err {np.round(e, 1)} bias {np.round(self.bias, 1)}", flush=True)
+        print(f"  move {d:.0f} deg in {T:.1f} s, final err {np.round(e, 1)} bias {np.round(self.bias, 1)} "
+              f"peak load % {self.peak_report()}", flush=True)
         self.q, self.grip = q_to, grip
         return e
 
@@ -182,12 +310,15 @@ class Mover:
             qd = P[k] + (P[k + 1] - P[k]) * min(1.0, a)
             # sag integral ONLY in the last part of the path (user 2026-11-20 13:45: arm shaky; integrating the servo's
             # normal lag while moving built bias that then overshot). Mid-path: just keep sending, no bus read.
+            qm = self.read()                               # guard: position + load every tick (~4.4 ms)
+            self._guard(getattr(self, "q_cmd", qd), qm)
             if i / n >= INTEGRATE_FROM:
-                self.bias = np.clip(self.bias + 0.5 * KI * (qd - self.read()), -MAX_BIAS, MAX_BIAS)
+                self._bias_step(0.5 * KI * (qd - qm))
             self._send(qd + self.bias, grip)
             t_next += 1 / HZ
             time.sleep(max(0.0, t_next - time.perf_counter()))
         self.q, self.grip = P[-1].copy(), grip
+        print(f"  follow {L:.0f} deg in {T:.1f} s, peak load % {self.peak_report()}", flush=True)
 
     def grip_sense(self):
         """Gripper (position deg, load %, current raw). STS3215 Present_Load: bit 10 = direction, low 10 bits =
@@ -253,6 +384,7 @@ class Mover:
         for i in range(1, n + 1):
             while self.hold and self.hold():
                 time.sleep(0.05)
+            self._guard(getattr(self, "q_cmd", q_from), self.read())
             self._send(q_from + (q_to - q_from) * (i / n) + self.bias, grip)
             time.sleep(1 / HZ)
         self.q, self.grip = q_to, grip
@@ -381,6 +513,21 @@ def roll_across(seed, axis_px, calib):
     return float(best)
 
 
+def roll_for_close(seed, close_dir_mm):
+    """Wrist roll that makes the jaws close ALONG close_dir_mm (arm-frame xy direction from the grasp predictor),
+    the nearest such roll to the seed's (the jaws are symmetric in direction: +n and -n are both fine)."""
+    n = np.asarray(close_dir_mm, float)[:2]; n /= max(1e-9, np.linalg.norm(n))
+    lo, hi = np.rad2deg(kin.LIMITS["wrist_roll"])
+    best, best_cost = seed[4], 9.0
+    for roll in np.arange(max(lo + 5, -150), min(hi - 5, 150), 2.5):
+        q = seed.copy(); q[4] = roll
+        x = kin.fk(q)[:3, 0]; xy = x[:2] / max(1e-6, np.linalg.norm(x[:2]))
+        cost = (1 - abs(float(xy @ n))) + 0.001 * abs(roll - seed[4])
+        if cost < best_cost:
+            best, best_cost = roll, cost
+    return float(best)
+
+
 def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy=None):
     """Joint targets for one rock, from the demo's grasp style:
     the demo's tip offset and tool tilt are expressed relative to the rock's direction from the base and
@@ -396,6 +543,15 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
     seed = np.array(skill["grasp"]["q_deg"], float); seed[0] -= np.rad2deg(d_az)   # pan = -azimuth (checked with FK)
     if rock.get("shape") == "long" and rock.get("axis_px"):
         seed[4] = roll_across(seed, rock["axis_px"], calib)
+    if rock.get("close_dir_mm") is not None:          # Game 1: jaws close along the chosen grasp direction
+        q_demo = seed.copy()
+        seed[4] = roll_for_close(seed, rock["close_dir_mm"])
+        # kin's tip = the FIXED finger face; the moving finger is on the tip frame's -x side (MuJoCo check
+        # 2026-11-22), so the object centre sits at tip - (w/2) x. The demo offset assumed the demo roll ->
+        # when the wrist turns, shift the tip so the object stays centred between the jaws.
+        h = float(rock.get("width_mm", 30.0)) / 2
+        off = off + h * (kin.fk(seed)[:3, 0] - kin.fk(q_demo)[:3, 0])
+        tip = np.array([x, y, calib["rock_top_z_mm"]]) + off + [0, 0, dz]
     # demo tilt first; near the base that pins the elbow at its limit, so try steeper (more vertical) tilts
     for blend in [b for b in (0.0, 0.25, 0.5, 0.75) if b >= tilt_min - 1e-9]:   # tilt_min > 0: steeper attack
         axis = (1 - blend) * axis0 + blend * np.array([0, 0, -1.0]); axis /= np.linalg.norm(axis)
@@ -499,6 +655,27 @@ def plan_bin_carry(calib, bin_xy, q_lift):
                 carry_err=round(err, 1))
 
 
+def transit_waypoint(q_now, plan):
+    """Return move OUT of a bin (MuJoCo two-arm sim 2026-11-22: a straight joint move from above one bin to the next
+    approach pose dipped the forearm onto the 100 mm rim and the arm got stuck pushing on it). plan_bin_carry checks
+    the sweep INTO the bin; this checks the sweep OUT. If we start above rim height and the joint sweep to q_pre dips
+    below rim + 15 mm, go first to the point above q_pre at transit height. None = direct move is fine."""
+    try:
+        tz = table_z(plan["calib"])
+    except Exception:
+        return None
+    rim = tz + G1_BIN_RIM_MM
+    if kin.fk_xyz(q_now)[2] < rim:
+        return None                                  # not coming from above a bin
+    q_pre = np.asarray(plan["q_pre"], float)
+    sweep = [q_now + (q_pre - q_now) * t for t in np.linspace(0, 1, 11)]
+    if min(kin.fk_xyz(q)[2] for q in sweep) >= rim + 15:
+        return None
+    p = kin.fk_xyz(q_pre).copy(); p[2] = max(tz + G1_TRANSIT_MM, p[2])
+    q, e = _ik_any(p, q_pre, [kin.fk(q_pre)[:3, 2], np.array([0, 0, -1.0])])
+    return None if e > 8 else q
+
+
 MAX_GRASPS = 4
 
 
@@ -512,7 +689,8 @@ def _retreat(mv, plan):
     mv.follow(plan["descend"][::-1][1:], peak_deg_s=25)
 
 
-def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, place=None, end_pose=None, rebin=None):
+def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, place=None, end_pose=None, rebin=None,
+               ladder=True):
     """Executes a plan. step(name) is called before each phase (the mission uses it for step mode / HUD).
     vis (optional, see Vision) adds the camera checks: aim before closing, hold after lifting.
     Returns dict(held=bool, grip=value, aim=[...], hold=...).
@@ -523,7 +701,11 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     g_open = g["open"] + 8          # a little wider than the demo for slack
     home = mv.q.copy() if end_pose is None or isinstance(end_pose, str) else np.asarray(end_pose, float)   # rest or scan pose
     out = {"aim": []}
-    step("approach"); mv.move(plan["q_pre"], grip=g_open)
+    step("approach")
+    q_tr = transit_waypoint(mv.q, plan)
+    if q_tr is not None:
+        mv.move(q_tr, grip=g_open)                   # leave the bin area high first (see transit_waypoint)
+    mv.move(plan["q_pre"], grip=g_open)
     # (the wrist-camera jacobian self-calibration is no longer needed: depth/side come from Jev's 'where' choice)
     step("descend");  mv.follow(plan["descend"][1:], grip=g_open, peak_deg_s=25); mv.move(plan["q_grasp"], grip=g_open, settle_s=1.2)
     # (user, 04:55: the arms were in a perfect position and the camera servo moved them away -> NO camera
@@ -565,11 +747,13 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         mv.follow(plan["descend"][1:], grip=jaws, peak_deg_s=25); mv.move(plan["q_grasp"], grip=jaws, settle_s=0.8)
 
     ff = close("1 planned")
-    if not ff["held"]:
+    # ladder=False (Game 1, user 2026-11-22): ONE grasp per job; a miss is retried by the mission with the NEXT
+    # suggested grasp point/angle from a fresh look (perceive.grasp_candidates), not by sliding in place
+    if ladder and not ff["held"]:
         slide_deeper(10.0, 45.0); ff = close("2 wider + 10 mm deeper")
-    if not ff["held"]:
+    if ladder and not ff["held"]:
         slide_deeper(10.0, 58.0); ff = close("3 widest + 10 mm deeper")
-    if not ff["held"]:
+    if ladder and not ff["held"]:
         # ------------------------------------------------ troubleshooting (3 simple grasps failed)
         jaws = 58.0
         mv.gripper(jaws, wait=0.25)

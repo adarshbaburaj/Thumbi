@@ -137,7 +137,69 @@ def left_handoff(mv_left, rock_px, skill, spot_px, step=lambda n: None, vis=None
     return execute.pick_place(mv_left, plan, skill, step, vis=vis, place=place)
 
 
-if __name__ == "__main__":   # dry check (no motion): reach of both arms + handoff spot
+LIMITS_FILE = HERE / "limits_measured.json"
+STRETCH_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex"]   # wrist_roll turns freely, gripper has its own
+
+
+def stretch_limits(seconds=180.0):
+    """STRETCH TEST (user 2026-11-22): both followers LIMP (torque forced off, never switched on here); the user moves
+    each joint by hand as far as it physically goes - servo end stop, the table, or the arm's own body, whichever comes
+    first - and we record min/max in LeRobot degrees (same mapping as the calibration files: (raw - mid) * 360/4096).
+    Writes limits_measured.json; kin.py then plans only inside the measured range minus kin.LIMIT_MARGIN_DEG.
+    Read-only on the motors apart from Torque_Enable=0."""
+    import time
+    from lerobot.motors import Motor, MotorNormMode
+    from lerobot.motors.feetech import FeetechMotorsBus
+    calroot = Path.home() / ".cache/huggingface/lerobot/calibration/robots/so_follower"
+    buses, mids = {}, {}
+    for arm, (port, aid) in PORTS.items():
+        cal = json.loads((calroot / f"{aid}.json").read_text())
+        b = FeetechMotorsBus(port, {j: Motor(cal[j]["id"], "sts3215", MotorNormMode.DEGREES) for j in STRETCH_JOINTS})
+        b.connect(handshake=False)
+        for j in STRETCH_JOINTS:
+            b.write("Torque_Enable", j, 0)
+        buses[arm] = b
+        mids[arm] = {j: (cal[j]["range_min"] + cal[j]["range_max"]) / 2 for j in STRETCH_JOINTS}
+        mids[arm]["_cal_half"] = {j: (cal[j]["range_max"] - cal[j]["range_min"]) / 2 * 360 / 4096 for j in STRETCH_JOINTS}
+    lo = {a: {j: 1e9 for j in STRETCH_JOINTS} for a in buses}; hi = {a: {j: -1e9 for j in STRETCH_JOINTS} for a in buses}
+    t0 = time.time(); last = 0
+    print(f"STRETCH TEST {seconds:.0f} s: arms are LIMP - hold them. Move every joint gently to both ends.", flush=True)
+    while time.time() - t0 < seconds:
+        for a, b in buses.items():
+            try:
+                r = b.sync_read("Present_Position", normalize=False)
+            except Exception:
+                continue
+            for j in STRETCH_JOINTS:
+                d = (r[j] - mids[a][j]) * 360 / 4096
+                lo[a][j] = min(lo[a][j], d); hi[a][j] = max(hi[a][j], d)
+        if time.time() - last > 5:
+            last = time.time()
+            print(f"t {time.time() - t0:5.0f} s  " + "  ".join(
+                f"{a}: " + " ".join(f"{j[:5]} {lo[a][j]:+.0f}/{hi[a][j]:+.0f}" for j in STRETCH_JOINTS) for a in buses), flush=True)
+        time.sleep(0.02)
+    for b in buses.values():
+        b.port_handler.closePort()
+    out = {"measured": time.strftime("%Y-%m-%d %H:%M:%S"), "note": "LeRobot degrees; hand stretch test, torque off"}
+    for a in buses:
+        out[a] = {}
+        for j in STRETCH_JOINTS:
+            span, cal_span = hi[a][j] - lo[a][j], 2 * mids[a]["_cal_half"][j]
+            ok = span >= 0.6 * cal_span                       # a joint that was barely moved is not a measurement
+            out[a][j] = {"min": round(lo[a][j], 1), "max": round(hi[a][j], 1), "swept_pct": round(100 * span / cal_span),
+                         "use": bool(ok)}
+            print(f"  {a:5s} {j:14s} {lo[a][j]:+7.1f} .. {hi[a][j]:+7.1f} deg  (calibration +-{mids[a]['_cal_half'][j]:.1f}, "
+                  f"swept {100 * span / cal_span:.0f} %){'' if ok else '  <- NOT SWEPT, ignored'}", flush=True)
+    LIMITS_FILE.write_text(json.dumps(out, indent=1))
+    print("wrote", LIMITS_FILE, flush=True)
+    return out
+
+
+if __name__ == "__main__" and "--limits" in __import__("sys").argv:   # python two_arm.py --limits [seconds]
+    import sys
+    a = sys.argv[sys.argv.index("--limits") + 1:]
+    stretch_limits(float(a[0]) if a else 180.0)
+elif __name__ == "__main__":   # dry check (no motion): reach of both arms + handoff spot
     skill = json.loads((HERE / "skill.json").read_text())
     img = perceive.grab()
     objs, _ = perceive.detect(img)

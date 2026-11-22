@@ -49,6 +49,27 @@ for _j in ET.parse(URDF).getroot().findall("joint"):
         LIMITS[_j.get("name")] = (float(_j.find("limit").get("lower")), float(_j.find("limit").get("upper")))
 
 
+# SOFT LIMITS from the stretch test (two_arm.py --limits, 2026-11-22): plan only inside the range BOTH arms really
+# reach by hand (end stop / table / own body) minus LIMIT_MARGIN_DEG, so no plan drives a servo into its end stop.
+LIMIT_MARGIN_DEG = 5.0
+URDF_LIMITS = dict(LIMITS)
+def _apply_measured_limits():
+    import json as _j
+    f = Path(__file__).with_name("limits_measured.json")
+    if not f.exists():
+        return None
+    m = _j.loads(f.read_text())
+    for jn in JOINTS:
+        rows = [m[a][jn] for a in ("right", "left") if a in m and jn in m[a] and m[a][jn].get("use")]
+        if len(rows) < 2:
+            continue                                   # both arms must have swept it
+        lo = max(r["min"] for r in rows) + LIMIT_MARGIN_DEG; hi = min(r["max"] for r in rows) - LIMIT_MARGIN_DEG
+        u_lo, u_hi = URDF_LIMITS[jn]
+        LIMITS[jn] = (max(u_lo, np.radians(lo)), min(u_hi, np.radians(hi)))
+    return m.get("measured")
+MEASURED_LIMITS = _apply_measured_limits()
+
+
 # precomputed per joint (speed: plan_pick calls fk ~3-4k times; this is ~4x faster than building matrices each call)
 _PRE = []
 for _name, _typ, _To, _axis in CHAIN:

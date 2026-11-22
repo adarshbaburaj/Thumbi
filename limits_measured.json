@@ -1,0 +1,56 @@
+{
+ "measured": "2026-11-22 08:59:44",
+ "note": "LeRobot degrees; hand stretch test, torque off",
+ "right": {
+  "shoulder_pan": {
+   "min": -109.2,
+   "max": 122.6,
+   "swept_pct": 105,
+   "use": true
+  },
+  "shoulder_lift": {
+   "min": -106.8,
+   "max": 79.5,
+   "swept_pct": 89,
+   "use": true
+  },
+  "elbow_flex": {
+   "min": -64.3,
+   "max": 97.9,
+   "swept_pct": 84,
+   "use": true
+  },
+  "wrist_flex": {
+   "min": -103.7,
+   "max": 55.7,
+   "swept_pct": 77,
+   "use": true
+  }
+ },
+ "left": {
+  "shoulder_pan": {
+   "min": -120.4,
+   "max": 118.9,
+   "swept_pct": 111,
+   "use": true
+  },
+  "shoulder_lift": {
+   "min": -106.5,
+   "max": 94.9,
+   "swept_pct": 96,
+   "use": true
+  },
+  "elbow_flex": {
+   "min": -92.9,
+   "max": 98.3,
+   "swept_pct": 98,
+   "use": true
+  },
+  "wrist_flex": {
+   "min": -104.0,
+   "max": -7.2,
+   "swept_pct": 47,
+   "use": false
+  }
+ }
+}

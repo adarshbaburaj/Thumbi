@@ -168,6 +168,10 @@ G1_BIN_SAM_MIN_AREA = 8000                                # px; a toy block can 
 G1_BIN_HUE_DEG = {"red": 25, "yellow": 85, "green": 145, "blue": 280}
 G1_SIZE_SPLIT_PX = 1700          # SAM mask area: small 1000-1430 px, large 2000-2400 px (scatter 2, current camera)
 G1_ARM_ZONE_V = 70               # objects whose centre is above this image row are arm parts
+G1_TABLE_RING_PX = (4, 14)      # ring just outside an object's mask that must be TABLE (white) for the object to be pickable
+G1_TABLE_MIN_FRAC = 0.5          # >= this share of the ring (other objects' pixels left out) must be table-white
+G1_TABLE_MAX_S = 75              # table = low saturation (pink-white table S 30-46; bin floors S 80-250)
+G1_TABLE_MIN_V_REL = 0.55        # ... and brighter than 0.55 x the frame's table brightness (dark red/blue bins V 15-110)
 G1_OBJ_AREA = (150, 6000)        # px; bigger = bin, smaller = speck
 G1_BIN_MIN_AREA = 5000           # px of one colour in one blob = a bin (dark red/blue bins at the image edge: ~6200-6400 px; 2 touching objects < 4400)
 VLM_URL = os.environ.get("CHAND_VLM_URL", "http://127.0.0.1:8090")
@@ -315,10 +319,91 @@ def _bins_from_sam(img, res):
     return out
 
 
-def segment_g1(img, bins=None):
+def table_mask(img, hsv=None):
+    """Pixels that look like the white table: low saturation and not dark (relative to this frame's table)."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV) if hsv is None else hsv
+    S, V = hsv[..., 1], hsv[..., 2]
+    low = S < G1_TABLE_MAX_S
+    ref = float(np.median(V[low])) if low.any() else 160.0
+    return low & (V > G1_TABLE_MIN_V_REL * ref)
+
+
+def on_table(mask, table, others=None):
+    """Share of the ring just outside `mask` that is white table. Pixels of other objects (`others`) are left out of
+    the ring, so objects touching each other on the table still pass; a bin floor/rim is never an object -> fails."""
+    k_in = np.ones((2 * G1_TABLE_RING_PX[0] + 1,) * 2, np.uint8)
+    k_out = np.ones((2 * G1_TABLE_RING_PX[1] + 1,) * 2, np.uint8)
+    m = mask.astype(np.uint8)
+    ring = (cv2.dilate(m, k_out) > 0) & ~(cv2.dilate(m, k_in) > 0)
+    if others is not None:
+        ring &= ~others
+    n = int(ring.sum())
+    return float((ring & table).sum()) / n if n else 0.0
+
+
+GRASP_STEP_DEG = 5
+GRASP_TOL_PX = 2.5          # contour points this close to a jaw line count as touching that jaw
+GRASP_MIN_SEP_DEG = 25      # top-3 grasps must differ by at least this much in angle
+
+
+def grasp_candidates(contour, top=3):
+    """Top-down parallel-jaw grasps from the object's top-view outline (SAM 3 mask contour), no depth needed.
+    For every jaw closing direction n (5 deg steps): the two jaw lines touch the outline at its extremes along n;
+    each touching set spans an interval along the jaw (t). A grasp is STABLE when the two intervals overlap (flat face
+    against flat face, or a corner pressed into the middle of the opposite face) - that is the antipodal condition.
+    score = mean touching length / object length along t, x1 if the intervals overlap else x0.3.
+    Works for any shape: cube -> across two faces; dodecahedron -> parallel faces; standing cylinder -> any angle;
+    pentagonal prism -> a face against the opposite corner.
+    Returns up to `top` grasps, best first, >= GRASP_MIN_SEP_DEG apart:
+    {u, v (jaw centre px), close_dir_px [dx, dy] (jaw closing direction), width_px, contact_px, stable, score, angle_deg}"""
+    pts = np.asarray(contour, float).reshape(-1, 2)
+    if len(pts) < 3:
+        return []
+    # densify the polygon (CHAIN_APPROX_SIMPLE keeps only corners) so contact lengths are measured along faces
+    dense = []
+    for a, b in zip(pts, np.roll(pts, -1, axis=0)):
+        n = max(1, int(np.hypot(*(b - a)) // 2))
+        dense.append(a + (b - a) * np.linspace(0, 1, n, endpoint=False)[:, None])
+    P = np.vstack(dense)
+    cands = []
+    for th in np.arange(0, 180, GRASP_STEP_DEG):
+        n = np.array([np.cos(np.radians(th)), np.sin(np.radians(th))]); t = np.array([-n[1], n[0]])
+        pn, pt = P @ n, P @ t
+        lo, hi = pn.min(), pn.max()
+        A, B = pt[pn <= lo + GRASP_TOL_PX], pt[pn >= hi - GRASP_TOL_PX]
+        la, lb = A.max() - A.min(), B.max() - B.min()
+        ov_lo, ov_hi = max(A.min(), B.min()), min(A.max(), B.max())
+        stable = ov_hi >= ov_lo - 0.5
+        span = max(1.0, pt.max() - pt.min())
+        score = (la + lb) / 2 / span * (1.0 if stable else 0.3)
+        tc = (ov_lo + ov_hi) / 2 if stable else pt.mean()
+        c = n * (lo + hi) / 2 + t * tc
+        cands.append({"u": round(float(c[0]), 1), "v": round(float(c[1]), 1), "close_dir_px": [round(float(n[0]), 4), round(float(n[1]), 4)],
+                      "width_px": round(float(hi - lo), 1), "contact_px": round(float(max(0.0, ov_hi - ov_lo)), 1),
+                      "stable": bool(stable), "score": round(float(score), 3), "angle_deg": int(th)})
+    sc = np.array([g["score"] for g in cands]); wd = np.array([g["width_px"] for g in cands])
+    is_round = bool((sc.max() - sc.min()) < 0.2 * sc.max() and (wd.max() - wd.min()) < 0.15 * wd.max())
+    aspect = round(float(wd.max() / max(1.0, wd.min())), 2)   # outline length / width
+    for g in cands:
+        g["round"] = is_round              # circle-like outline: grasp angle does not matter (use the natural wrist)
+        g["aspect"] = aspect
+    cands.sort(key=lambda g: (-g["score"], g["width_px"]))
+    out = []
+    for g in cands:
+        if all(min(abs(g["angle_deg"] - o["angle_deg"]), 180 - abs(g["angle_deg"] - o["angle_deg"])) >= GRASP_MIN_SEP_DEG for o in out):
+            out.append(g)
+        if len(out) == top:
+            break
+    return out
+
+
+def segment_g1(img, bins=None, keep_out=None, rejected=None):
     """SAM 3 objects for Game 1 WITHOUT shapes: list of {colour, u, v, angle_deg, area_px, size, score, box, contour}.
     One SAM vision pass, two prompts: objects + "plastic bin" (bins from SAM; colour thresholds only fill in a bin SAM
     missed). Objects inside a bin (mask, grown 8 px), cut by the image edge or in the arm zone are dropped.
+    Only objects on WHITE TABLE are kept (on_table >= G1_TABLE_MIN_FRAC): an object in or on a bin is never picked,
+    even when this frame's bin detection missed the bin. keep_out: extra bool mask (e.g. remembered bin outlines from
+    G1World) where nothing is picked. rejected: optional list, gets {u, v, colour, why} for dropped objects (debug).
     Returns (objects, bins)."""
     import sam3_detect
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
@@ -334,9 +419,21 @@ def segment_g1(img, bins=None):
             in_bin |= b["mask"].astype(np.uint8)
         else:
             cv2.drawContours(in_bin, [b["contour"]], -1, 1, -1)
+    if keep_out is not None:
+        in_bin |= keep_out.astype(np.uint8)
     in_bin = cv2.dilate(in_bin, np.ones((17, 17), np.uint8)) > 0
     H, W = img.shape[:2]
+    table = table_mask(img, hsv)
+    objs_px = np.zeros(img.shape[:2], bool)
+    for r in res:
+        if G1_OBJ_AREA[0] <= int(r["mask"].sum()) <= G1_OBJ_AREA[1]:
+            objs_px |= r["mask"].astype(bool)
     cand = []
+
+    def rej(m, x0, y0, x1, y1, why):
+        if rejected is not None:
+            rejected.append({"u": (x0 + x1) // 2, "v": (y0 + y1) // 2, "colour": colour_of(hsv, m), "why": why})
+
     for r in sorted(res, key=lambda r: -r["score"]):
         m = r["mask"]
         a = int(m.sum())
@@ -346,7 +443,10 @@ def segment_g1(img, bins=None):
         if x0 <= 1 or x1 >= W - 2 or y1 >= H - 2:                       # cut by the image edge
             continue
         if (m & in_bin).sum() > 0.3 * a:
-            continue                                                   # in (or on the rim of) a bin
+            rej(m, x0, y0, x1, y1, "in bin"); continue                 # in (or on the rim of) a bin
+        tf = on_table(m, table, objs_px & ~m.astype(bool))
+        if tf < G1_TABLE_MIN_FRAC:
+            rej(m, x0, y0, x1, y1, f"not on white table ({tf:.2f})"); continue
         col = colour_of(hsv, m)
         if col is None:
             continue
@@ -357,7 +457,8 @@ def segment_g1(img, bins=None):
             continue
         cand.append({"colour": col, "u": round(cx), "v": round(cy), "angle_deg": round(ang, 1), "area_px": a,
                      "size": "large" if a > G1_SIZE_SPLIT_PX else "small", "score": round(r["score"], 2),
-                     "box": [x0, y0, x1, y1], "contour": c})
+                     "box": [x0, y0, x1, y1], "contour": c, "table_frac": round(tf, 2),
+                     "grasps": grasp_candidates(c)})
     return cand, bins
 
 
@@ -398,6 +499,9 @@ class G1World:
         import threading
         self.grab, self.vote, self.url, self.occluded, self.ignore = grab, vote, url, occluded, ignore
         self.tracks, self.bins, self.next_id = {}, {}, 0
+        self.bin_memory = {}       # colour -> last seen bin outline (bool mask): never pick there, even when this frame
+                                   # misses the bin (arm over it, dark bin). A new sighting of that colour replaces it.
+        self.rejected = []
         self.lock = threading.Lock()
         self.running = False
         self.stats = {"looks": 0, "look_s": 0.0, "vlm_calls": 0, "vlm_s": 0.0}
@@ -443,10 +547,24 @@ class G1World:
         t0 = time.time()
         full = self.grab() if img is None else img
         img = full if full.shape[1] <= 640 else cv2.resize(full, (640, int(round(full.shape[0] * 640 / full.shape[1]))), interpolation=cv2.INTER_AREA)
-        dets, bins_now = segment_g1(img)
+        with self.lock:
+            mem = list(self.bin_memory.values())
+        keep_out = None
+        for m in mem:
+            if m.shape == img.shape[:2]:
+                keep_out = m.copy() if keep_out is None else (keep_out | m)
+        rejected = []
+        dets, bins_now = segment_g1(img, keep_out=keep_out, rejected=rejected)
         now = time.time()
         with self.lock:
+            self.rejected = rejected
             for c, b in bins_now.items():
+                bm = np.zeros(img.shape[:2], np.uint8)
+                if "mask" in b:
+                    bm = b["mask"].astype(np.uint8)
+                else:
+                    cv2.drawContours(bm, [b["contour"]], -1, 1, -1)
+                self.bin_memory[c] = bm > 0
                 b["seen"] = now
                 old = self.bins.get(c)
                 b["moved_px"] = 0.0 if old is None else float(np.hypot(b["u"] - old["u"], b["v"] - old["v"]))
@@ -475,7 +593,7 @@ class G1World:
                     t = self.tracks[best] = {"tid": best, "shape": None, "shape_src": None, "pending": False, "asks": 0, "verified": False,
                                              "born": now, "moved": None}
                 used.add(best)
-                t.update({k: d[k] for k in ("colour", "u", "v", "angle_deg", "area_px", "size", "score", "box", "contour")},
+                t.update({k: d[k] for k in ("colour", "u", "v", "angle_deg", "area_px", "size", "score", "box", "contour", "grasps")},
                          seen=now, geom=_geom_shape(d["contour"]))
                 if t["shape"] is None and not t["pending"]:   # new, or the two wordings disagreed
                     t["pending"] = True
@@ -588,6 +706,49 @@ def load_calib(path="calib.json"):
 def to_mm(u, v, calib):
     A = np.asarray(calib["A_px_to_mm"])
     return (A @ np.array([u, v, 1.0])).tolist()
+
+
+# ---------------------------------------------------------------- 3D camera model (selfcal --heights, 2026-11-22)
+# The flat calibration (A_px_to_mm) is only right at ONE height (the resting cube's top). The top camera looks down at
+# an angle, so anything higher (a tall object's top, the gripper over a bin at 135-160 mm, a bin rim at 100 mm) shows
+# up shifted. P_mm_to_px is a full projective camera (3x4, DLT) in the ARM's base frame, fitted from the calibration
+# cube at several heights; to_mm_z() intersects a pixel's ray with a horizontal plane at height z (arm frame, mm).
+
+def fit_dlt(xyz, uv):
+    """3x4 projection from >= 6 3D<->pixel pairs (normalised DLT). Returns (P, reprojection errors px)."""
+    X = np.asarray(xyz, float); U = np.asarray(uv, float)
+    mx, sx = X.mean(0), np.sqrt(((X - X.mean(0)) ** 2).sum(1).mean()) / np.sqrt(3)
+    mu, su = U.mean(0), np.sqrt(((U - U.mean(0)) ** 2).sum(1).mean()) / np.sqrt(2)
+    T3 = np.diag([1 / sx] * 3 + [1.0]); T3[:3, 3] = -mx / sx
+    T2 = np.diag([1 / su] * 2 + [1.0]); T2[:2, 2] = -mu / su
+    Xn = (T3 @ np.c_[X, np.ones(len(X))].T).T; Un = (T2 @ np.c_[U, np.ones(len(U))].T).T
+    rows = []
+    for (x, y, z, w), (u, v, _) in zip(Xn, Un):
+        rows.append([x, y, z, w, 0, 0, 0, 0, -u * x, -u * y, -u * z, -u * w])
+        rows.append([0, 0, 0, 0, x, y, z, w, -v * x, -v * y, -v * z, -v * w])
+    Pn = np.linalg.svd(np.array(rows))[2][-1].reshape(3, 4)
+    P = np.linalg.inv(T2) @ Pn @ T3
+    P /= np.linalg.norm(P[2, :3])
+    return P, np.linalg.norm(project(P, X) - U, axis=1)
+
+
+def project(P, xyz):
+    X = np.c_[np.atleast_2d(np.asarray(xyz, float)), np.ones(len(np.atleast_2d(xyz)))]
+    h = (np.asarray(P) @ X.T).T
+    return h[:, :2] / h[:, 2:3]
+
+
+def to_mm_z(u, v, z, calib):
+    """Pixel -> arm (x, y) mm on the horizontal plane at height z (arm frame mm). Uses the 3D model when the arm has
+    one, else the flat calibration (which is only exact at the resting cube's top height)."""
+    P = calib.get("P_mm_to_px")
+    if P is None:
+        return to_mm(u, v, calib)
+    P = np.asarray(P, float)
+    # [u, v, 1] ~ P [x, y, z, 1]  ->  2 linear equations in x, y
+    M = np.array([[P[0, 0] - u * P[2, 0], P[0, 1] - u * P[2, 1]], [P[1, 0] - v * P[2, 0], P[1, 1] - v * P[2, 1]]])
+    b = -np.array([P[0, 2] * z + P[0, 3] - u * (P[2, 2] * z + P[2, 3]), P[1, 2] * z + P[1, 3] - v * (P[2, 2] * z + P[2, 3])])
+    return np.linalg.solve(M, b).tolist()
 
 
 def scene(img, calib):

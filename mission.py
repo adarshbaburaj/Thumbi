@@ -478,7 +478,7 @@ SHAPE_BIN = {"cube": "red", "cylinder": "blue", "dodecahedron": "green", "pentag
 CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other's object / bin
 MID_MARGIN_PX = 70     # jobs within this distance of the midline (or across it) need the shared-zone lock
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
-BIN_MOVED_MM = 25.0    # Round 3: re-aim over the bin if it moved more than this since planning
+BIN_MOVED_MM = 10.0    # re-aim over the bin before release if its newest position differs by more than this (every round, 2026-11-22)
 OBJ_MOVED_PX = 12      # Round 3: object moved more than this before the descent -> abort and re-plan
 SIM_PICK_S = 6.0
 
@@ -539,7 +539,18 @@ def g1_main():
     skill = json.load(open(HERE / "skill.json"))
     cal = {a: two_arm.calib(a) for a in names}
     A_inv = {a: np.linalg.inv(np.vstack([np.asarray(cal[a]["A_px_to_mm"], float), [0, 0, 1]])) for a in names}
-    to_mm = lambda a, u, v: perceive.to_mm(u, v, cal[a])
+    # pixel -> arm mm. With a 3D camera model (selfcal --heights) at the right HEIGHT: an object's pixel is its top
+    # (like the calibration cube), a bin's pixel (SAM mask centre: rim + walls) sits ~mid-wall. Without one: flat.
+    OBJ_TOP_MM = {"small": 30.0, "large": 45.0}
+    BIN_PX_Z_MM = 60.0
+    tz = {a: execute.table_z(cal[a]) for a in names}
+    has3d = {a: "P_mm_to_px" in cal[a] for a in names}
+    print("3D camera model:", {a: (f"yes, LOO {cal[a].get('P_loo_mm_mean')} mm" if has3d[a] else "no (flat calibration)") for a in names}, flush=True)
+
+    def to_mm(a, u, v, z_above_table=None):
+        if z_above_table is None or not has3d[a]:
+            return perceive.to_mm(u, v, cal[a])
+        return perceive.to_mm_z(u, v, tz[a] + z_above_table, cal[a])
     to_px = lambda a, x, y: (A_inv[a] @ [x, y, 1.0])[:2]
     base_px = {a: to_px(a, 0, 0) for a in names}
     if len(names) == 2:                         # midline between the two bases (perpendicular bisector), in px
@@ -556,16 +567,40 @@ def g1_main():
     list(planner.map(time.sleep, [0.2] * 4))          # fork the 4 workers NOW, before CUDA/SAM 3 is initialised
     plans, plan_futs = {}, {}                         # key -> (plan|None, err)
 
+    JAW_MAX_MM = 55.0                                  # widest object the open jaws take (with slack)
+
+    def g_rock(a, o):
+        """Rock for the planner from the grasp predictor (perceive.grasp_candidates): try #k = number of failed tries
+        on this object, so a miss is retried with the next-best grasp angle/point. Falls back to the mask centre."""
+        A2 = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
+        gs = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
+        k = info["failed"].get(o["tid"], 0) % len(gs) if gs else -1      # tries 1-4 -> grasp #1, #2, #3, #1
+        rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k}
+        if k < 0:
+            rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
+            return rock
+        g = gs[k]
+        rock["x_mm"], rock["y_mm"] = to_mm(a, g["u"], g["v"], OBJ_TOP_MM.get(o["size"], 30.0))
+        n = A2 @ np.array(g["close_dir_px"]); rock["width_mm"] = float(np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])))
+        rock["grasp"] = {kk: g[kk] for kk in ("angle_deg", "score", "stable")} | {"round": g.get("round", False)}
+        # (tried 2026-11-22: 'cylinder + aspect < 1.5 = standing' -> standing small 1.46-1.56 vs lying large 1.50:
+        #  the top view cannot tell them apart; across the narrow width is right for both, so no special case)
+        if not rock["grasp"]["round"]:   # round outline (standing cylinder): every angle is equal -> keep the natural
+            rock["close_dir_mm"] = (n / np.linalg.norm(n)).tolist()      # wrist angle, no pointless wrist turn
+        return rock
+
     def plan_key(a, o, bp):
-        return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"])
+        return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"],
+                info["failed"].get(o["tid"], 0))
 
     def request_plan(a, o, bp):
         k = plan_key(a, o, bp)
         if k in plans or k in plan_futs:
             return k
-        x, y = to_mm(a, o["u"], o["v"]); bx, by = to_mm(a, *bp)
+        bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
+        rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
         rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
-        args = (k, {"x_mm": x, "y_mm": y, "shape": o.get("shape"), "id": o["id"]}, skill, cal[a],
+        args = (k, rock, skill, cal[a],
                 execute.rt_to_world(rt, np.arctan2(y, x)), execute.G1_DZ.get(o["size"], 0.0), (bx, by))
         plan_futs[k] = planner.submit(_plan_worker, args)
         return k
@@ -585,7 +620,7 @@ def g1_main():
     if not DRY:
         for a in names:
             f = two_arm.connect(a)           # refuses a port <-> calibration mismatch
-            execute.boost_gripper(f); execute.smooth_servos(f)
+            execute.boost_gripper(f); print(f"{a} servos (accel, torque cap):", execute.smooth_servos(f), flush=True)
             arms[a] = {"mv": Mover(f, None, name=a)}
     else:
         class _Sim:
@@ -646,10 +681,16 @@ def g1_main():
             st["quit"] = True
 
     # ---------------------------------------------------------------- choosing work
-    def eligible(o):
+    MAX_TRIES, HARD_EXTRA = 4, 2     # user 2026-11-22: 4 tries (grasp #1,#2,#3,#1), then the object is HARD: skipped
+                                     # while anything else is left; at the end it gets HARD_EXTRA more tries
+
+    def eligible(o, allow_hard=False):
         if rnd > 1 and not (o["verified"] and o["shape"] in SHAPE_BIN):
             return False
-        return info["failed"].get(o["tid"], 0) < 2 and _dest(o, rnd) is not None
+        n = info["failed"].get(o["tid"], 0)
+        if n >= MAX_TRIES and not allow_hard:
+            return False
+        return n < MAX_TRIES + HARD_EXTRA and _dest(o, rnd) is not None
 
     def needs_zone(a, pts):
         return len(names) == 2 and any(side(a, u, v) < MID_MARGIN_PX for u, v in pts)
@@ -658,8 +699,9 @@ def g1_main():
         """Best object for arm a: most points first, then shortest (arm->object + object->bin), own side preferred."""
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
         cands = []
+        allow_hard = not any(eligible(o) for o in objs)     # hard objects only once nothing else is left
         for o in objs:
-            if not eligible(o) or any(o["tid"] == c["tid"] for c in other):
+            if not eligible(o, allow_hard) or any(o["tid"] == c["tid"] for c in other):
                 continue
             if any(k[0] == a and k[1] == o["tid"] and v[0] is None for k, v in plans.items() if
                    k[2:4] == (round(o["u"] / 4), round(o["v"] / 4))):
@@ -667,11 +709,11 @@ def g1_main():
             b = bins.get(_dest(o, rnd))
             if b is None:
                 continue
-            bp = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v)))
+            bp = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
             if any(np.hypot(o["u"] - c["u"], o["v"] - c["v"]) < CLAIM_PX or np.hypot(bp[0] - c["bu"], bp[1] - c["bv"]) < CLAIM_PX
                    for c in other):          # never both arms at the same spot or over the same bin
                 continue
-            x, y = to_mm(a, o["u"], o["v"]); bx, by = to_mm(a, *bp)
+            x, y = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0)); bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
             r = np.hypot(x, y)
             if not execute.REACH_MM[0] <= r <= execute.REACH_MM[1] or np.hypot(bx, by) > execute.REACH_MM[1] + 60:
                 continue
@@ -693,12 +735,13 @@ def g1_main():
         dest = _dest(o, rnd)
         zone_pts = [(o["u"], o["v"]), bp]
         zone = needs_zone(a, zone_pts)
-        x, y = to_mm(a, o["u"], o["v"]); bx, by = to_mm(a, *bp)
+        bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
         dz = execute.G1_DZ.get(o["size"], 0.0)
-        rock = {"x_mm": x, "y_mm": y, "shape": o.get("shape"), "id": o["id"]}
+        rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
         t_job = time.time()
         rec = {"arm": a, "obj": o["id"], "tid": o["tid"], "colour": o["colour"], "shape": o.get("shape"), "size": o["size"],
-               "points": o["points"], "bin": dest, "u": o["u"], "v": o["v"], "t_start": round(t_job - info["t0"], 1)}
+               "points": o["points"], "bin": dest, "u": o["u"], "v": o["v"], "t_start": round(t_job - info["t0"], 1),
+               "grasp_rank": rock.get("grasp_rank"), "grasp": rock.get("grasp"), "width_mm": round(rock.get("width_mm", 0), 1)}
         try:
             if plan is None:
                 arms[a]["status"] = f"plan {o['id']} -> {dest} bin"
@@ -724,12 +767,13 @@ def g1_main():
                             if t is not None and np.hypot(t["u"] - o["u"], t["v"] - o["v"]) > OBJ_MOVED_PX:
                                 raise _JobAbort("object moved before the descent")
                     def rebin(p):
-                        if rnd != 3: return None
+                        # every round (user 2026-11-22: green cube missed its bin): just before release, re-aim at the
+                        # NEWEST bin position (3D camera model at bin height); jaw centre is from FK = exact
                         _, bins = world.snapshot(); b = bins.get(dest)
                         if b is None: return None
-                        nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v))))
+                        nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))), BIN_PX_Z_MM)
                         return nb if np.hypot(nb[0] - p["bin_xy"][0], nb[1] - p["bin_xy"][1]) > BIN_MOVED_MM else None
-                    res = execute.pick_place(mv, plan, skill, step, vis=None, end_pose="stay", rebin=rebin)
+                    res = execute.pick_place(mv, plan, skill, step, vis=None, end_pose="stay", rebin=rebin, ladder=False)
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
@@ -744,11 +788,23 @@ def g1_main():
                     execute.memory_put(o.get("shape") or "_other", res["shift_rt"], True, arm=a)
             else:
                 info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
+                if info["failed"][o["tid"]] == MAX_TRIES:
+                    print(f"  [{a}] {o['id']}: {MAX_TRIES} tries failed -> HARD, skipped until nothing else is left", flush=True)
+        except execute.Contact as e:                  # GUARD: arm blocked -> it is frozen; back out the way it came
+            rec["result"] = f"contact stop: {e}"
+            arms[a]["status"] = f"CONTACT: {e} -> backing off"
+            info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
+            try:
+                mv.back_off()
+            except execute.Contact as e2:            # blocked again while backing off -> stop everything, call the human
+                rec["result"] += f"; blocked again backing off: {e2}"
+                st["pause"] = True
+                arms[a]["status"] = f"PAUSED: {a} arm blocked twice ({e2.joint}). Free it, then SPACE"
         except _JobAbort as e:
             rec["result"] = f"aborted: {e}"
             if not DRY: execute._retreat(mv, plan)
         except ValueError as e:
-            rec["result"] = f"cannot plan: {e}"; info["failed"][o["tid"]] = 2
+            rec["result"] = f"cannot plan: {e}"; info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1   # next grasp may be reachable
         rec["t_job"] = round(time.time() - t_job, 1)
         info["log"].append(rec)
         print(f"  [{a}] {rec['obj']} -> {dest}: {rec['result']} ({rec['t_job']} s)", flush=True)
