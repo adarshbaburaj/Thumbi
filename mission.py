@@ -777,7 +777,7 @@ def g1_main():
             while not ZONE.acquire(timeout=0.2):
                 if st["quit"]: break
         try:
-            execute.go_home_safe(mv, arms[a]["rest"], cal[a], step=lambda n: arms[a].update(status=n))
+            execute.go_home_safe(mv, arms[a]["rest"], cal[a], step=lambda n: arms[a].update(status=n), park=True)
         finally:
             if near:
                 try: ZONE.release()

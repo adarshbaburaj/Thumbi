@@ -704,7 +704,77 @@ def transit_waypoint(q_now, plan):
 HOME_CLEAR_MM = 160.0     # tip height above the table before folding home (tallest object 80 mm, bin rims 100 mm)
 
 
-def go_home_safe(mv, rest_q, calib, step=lambda n: None):
+FOLD_LIFT_MM = 110.0      # first lift: just above the tallest object (80 mm)
+
+
+PARK_R_MM, PARK_H_MM, PARK_TILT_DEG = 160.0, 180.0, 40.0
+
+
+def park_q(rest_q, calib):
+    """PARK pose for use DURING a round (user 2026-11-22: going home must not spread): the hand pulled back toward the
+    base (r 160 mm, 180 mm over the table) on the rest pose's side, gripper DOWN tilted 40 deg outward - reached from any
+    grasp by a straight retraction with no wrist flip (the folded rest pose has the gripper pointing UP, and flipping
+    to it forces the hand out horizontally = the 'spread'). Full rest only at the end of a round."""
+    tz = table_z(calib)
+    rt = kin.fk_xyz(rest_q); u = rt[:2] / max(1e-6, np.hypot(rt[0], rt[1]))
+    ax = np.r_[u * np.sin(np.radians(PARK_TILT_DEG)), -np.cos(np.radians(PARK_TILT_DEG))]
+    seed = np.array([-np.degrees(np.arctan2(u[1], u[0])), -70.0, 35.0, 90.0, float(rest_q[4])])   # gripper-down posture
+    q, e = kin.ik(np.r_[u * PARK_R_MM, tz + PARK_H_MM], seed, down=False, axis=ax)
+    return q if e < 4 else None
+
+
+def fold_path(q_from, rest_q, calib, n=30):
+    """FOLD HOME (user 2026-11-22: "go home like a straight line bending back, not a sweep that spreads"): short
+    vertical lift to FOLD_LIFT_MM, then the tip moves on a STRAIGHT LINE to the folded rest tip while the tool axis
+    turns gradually (lerp + normalise) - every point solved by IK, seeded from the previous one. Synchronised
+    task-space motion = no elbow swinging out. Returns joint waypoints (N x 5) or None if it can't be done smoothly."""
+    tz = table_z(calib)
+    T0 = kin.fk(q_from); T1 = kin.fk(rest_q)
+    p0, a0 = T0[:3, 3], T0[:3, 2]; p1, a1 = T1[:3, 3], T1[:3, 2]
+    pts, axes = [], []
+    if p0[2] < tz + FOLD_LIFT_MM:
+        for z in np.linspace(p0[2], tz + FOLD_LIFT_MM, 6)[1:]:
+            pts.append(np.r_[p0[:2], z]); axes.append(a0)
+    s_start = np.r_[p0[:2], max(p0[2], tz + FOLD_LIFT_MM)]
+    for t_ in np.linspace(0, 1, n)[1:]:
+        s_ = t_ * t_ * (3 - 2 * t_)                      # smoothstep: the axis turns mostly in the middle
+        pts.append(s_start + (p1 - s_start) * t_)
+        a = a0 * (1 - s_) + a1 * s_; axes.append(a / np.linalg.norm(a))
+    path, q = [], np.asarray(q_from, float).copy()
+    n_lift = len(pts) - (n - 1)
+    for i, (p, a) in enumerate(zip(pts, axes)):
+        qn, e = kin.ik(p, q, down=False, axis=a)
+        if e > 8 or np.abs(qn - q).max() > 25:
+            # the folded rest pose sits just past the soft shoulder limit: once the hand is high and retracted
+            # (past halfway, > 140 mm over the table) the last bit is a short joint move above everything
+            if i - n_lift >= (n - 1) // 2 and kin.fk_xyz(q)[2] > tz + 140:
+                break
+            return None                                  # IK jump / not reachable -> caller falls back
+        path.append(qn); q = qn
+    return np.array(path)
+
+
+def go_home_safe(mv, rest_q, calib, step=lambda n: None, park=False):
+    """Prefer the straight-line FOLD (fold_path); fall back to lift-straight-up + guarded fold below.
+    park=True: straight retraction to park_q (no wrist flip) - used during rounds."""
+    if park:
+        qp = park_q(rest_q, calib)
+        if qp is not None:
+            P = fold_path(mv.q, qp, calib)
+            if P is not None:
+                step("park: straight retraction")
+                mv.follow(P, peak_deg_s=30); mv.move(qp, settle_s=0.2)
+                return
+    P = fold_path(mv.q, rest_q, calib)
+    if P is not None:
+        step("home: fold back (straight line)")
+        mv.follow(P, peak_deg_s=30)
+        mv.move(np.asarray(rest_q, float), settle_s=0.3)
+        return
+    _go_home_lift_first(mv, rest_q, calib, step)
+
+
+def _go_home_lift_first(mv, rest_q, calib, step=lambda n: None):
     """User 2026-11-22: going home knocked things over (one joint move from a low pose sweeps the hand through the
     workspace). Now: straight UP to HOME_CLEAR_MM (same tool axis), check the fold-home sweep stays above
     HOME_CLEAR_MM - 30 mm wherever it is over the table (r > 120 mm), add a high waypoint pulled toward the base if
