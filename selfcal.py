@@ -15,6 +15,7 @@ written next to the flat A_px_to_mm. Fixes the height error of the flat calibrat
 Keys: SPACE start / continue, Q stop (puts the cube down and goes to rest).
 """
 import json, sys, time
+import cv2
 from pathlib import Path
 import numpy as np
 import tkinter as tk
@@ -349,5 +350,140 @@ def main():
         print(f"only {len(points)} points: calibration NOT written", flush=True)
 
 
+# ------------------------------------------------------------------------------------------------ --hover (2026-11-22)
+# HANDS-FREE re-calibration (user: "I'm not moving objects"): no cube needed. The arm hovers its CLOSED gripper,
+# tool straight down, over FREE white-table spots (>= 70 px from every object / bin) at tip 60 mm; the top camera
+# finds the pink finger grips; their pixel -> arm mm with the CURRENT model (at the grips' height) vs the FK jaw centre
+# = the error of the current calibration. A 2D affine correction C (arm mm -> arm mm) is fitted (LOO error reported)
+# and composed into A_px_to_mm + camera_mm only if it clearly helps. Vertical tool -> the finger column has the same
+# xy at every height, so the grips' exact height matters little. Old file kept as *_before_hover.json.
+HOVER_H = 60.0          # tip height over the table (objects are <= 45 mm)
+TRANSIT_H = 110.0         # vertical tool reaches <= ~110 mm over most of the area (150 failed IK)
+PINK_LO, PINK_HI = (150, 90, 110), (179, 255, 255)        # OpenCV HSV, the grip sleeves
+
+
+def _pink_px(img, near, r=110):
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, PINK_LO, PINK_HI)
+    win = np.zeros_like(m); cv2.circle(win, (int(near[0]), int(near[1])), r, 255, -1)
+    m = cv2.morphologyEx(m & win, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab_, stats, cent = cv2.connectedComponentsWithStats(m)
+    blobs = [(stats[i, cv2.CC_STAT_AREA], cent[i]) for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= 60]
+    if not blobs:
+        return None, 0
+    a = np.array([b[0] for b in blobs], float); c = np.array([b[1] for b in blobs])
+    return (a[:, None] * c).sum(0) / a.sum(), int(a.sum())
+
+
+def hover_main():
+    import two_arm
+    skill = json.loads((HERE / "skill.json").read_text())
+    calib = json.loads(CALIB.read_text())
+    tz = execute.table_z(calib)
+    cam = cams.Cams.start(("top",))
+    img0 = cam.fresh("top", settle_frames=3)
+    img0 = cv2.resize(img0, (640, int(img0.shape[0] * 640 / img0.shape[1]))) if img0.shape[1] > 640 else img0
+    objs, bins = perceive.segment_g1(img0)
+    A = np.vstack([np.asarray(calib["A_px_to_mm"], float), [0, 0, 1]]); Ainv = np.linalg.inv(A)
+    px_of = lambda x, y: (Ainv @ [x, y, 1.0])[:2]
+    blockers = [np.array([o["u"], o["v"]]) for o in objs]
+    def free(x, y):
+        p = px_of(x, y)
+        if not (40 <= p[0] <= 600 and 60 <= p[1] <= 450):
+            return False
+        if any(np.hypot(*(p - b)) < 50 for b in blockers):
+            return False
+        return not any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(p[0]), float(p[1])), True) > -30
+                       for bn in bins.values())
+    cand = [s_ for s_ in pick_spots(skill, calib, 120) if free(*s_[:2])]
+    # spread: farthest-point pick of up to N
+    spots = []
+    for s_ in sorted(cand, key=lambda s_: -np.hypot(*s_[:2])):
+        if all(np.hypot(*(np.array(s_[:2]) - t[:2])) > 35 for t in spots):
+            spots.append(np.array(s_[:2], float))
+        if len(spots) >= N:
+            break
+    print(f"{ARM} hover calibration: {len(spots)} free spots {np.round(spots).tolist()} (objects {len(objs)}, bins {list(bins)})", flush=True)
+    if len(spots) < 5:
+        print("fewer than 5 free spots -> not running", flush=True); return
+    f = two_arm.connect(ARM); print("servo ramps:", execute.smooth_servos(f), flush=True)
+    mv = Mover(f, None, name=ARM); rest = mv.q.copy()
+    down = np.array([0, 0, -1.0]); pts = []
+    q = mv.q.copy()
+    try:
+        prev = None
+        for k, (x, y) in enumerate(spots):
+            top = np.array([x, y, tz + TRANSIT_H]); low = np.array([x, y, tz + HOVER_H])
+            q_top, e = kin.ik(top, np.array(skill["grasp"]["q_deg"], float), down=True)   # rest-pose seed diverged
+            if e > 3:
+                print(f"  spot {k}: no IK ({e:.1f} mm), skipped", flush=True); continue
+            if prev is None:
+                mv.move(q_top, grip=GRIP)
+            else:
+                path, e2 = execute.line(prev, top, mv.q, down)
+                if e2 > 4:
+                    print(f"  spot {k}: no straight transit, skipped", flush=True); continue
+                mv.follow(path[1:], grip=GRIP, peak_deg_s=30)
+            path, e3 = execute.line(top, low, mv.q, down)
+            mv.follow(path[1:], grip=GRIP, peak_deg_s=20); mv.move(path[-1], grip=GRIP, settle_s=1.0)
+            T_ = kin.fk(mv.read()); jaw = T_[:3, 3] - 5.0 * T_[:3, 0]          # closed jaws: centre ~5 mm off the face
+            obs = []
+            for _ in range(3):
+                im = cam.fresh("top", settle_frames=1)
+                im = cv2.resize(im, (640, int(im.shape[0] * 640 / im.shape[1]))) if im.shape[1] > 640 else im
+                c, area = _pink_px(im, px_of(*jaw[:2]))
+                if c is not None:
+                    obs.append(c)
+            if len(obs) >= 2:
+                c = np.median(obs, 0)
+                mxy = np.array(perceive.to_mm_z(c[0], c[1], jaw[2] + 15.0, calib))
+                pts.append({"px": c.round(1).tolist(), "fk_xyz": jaw.round(1).tolist(), "model_xy": mxy.round(1).tolist()})
+                print(f"  spot {k}: px {c.round(0).tolist()} model {mxy.round(0).tolist()} fk {jaw[:2].round(0).tolist()} "
+                      f"err {np.hypot(*(mxy - jaw[:2])):.1f} mm", flush=True)
+                cv2.imwrite(str(HERE / "logs" / f"hover_{ARM}_{k}.jpg"), im)
+            else:
+                print(f"  spot {k}: grips not found", flush=True)
+            path, _ = execute.line(low, top, mv.q, down); mv.follow(path[1:], grip=GRIP, peak_deg_s=20)
+            prev = top
+    finally:
+        try:
+            execute.go_home_safe(mv, rest, calib)
+        finally:
+            f.disconnect()
+    (HERE / f"hover_points_{ARM}.json").write_text(json.dumps(pts, indent=1))
+    if len(pts) < 5:
+        print(f"only {len(pts)} points: calibration NOT changed", flush=True); return
+    M = np.array([p["model_xy"] for p in pts]); F = np.array([np.array(p["fk_xyz"][:2]) for p in pts])
+    before = np.hypot(*(M - F).T)
+    def fit(Mi, Fi):
+        X = np.c_[Mi, np.ones(len(Mi))]
+        if len(Mi) >= 6:
+            C, *_ = np.linalg.lstsq(X, Fi, rcond=None); return C.T                       # 2x3 affine
+        mt = Mi.mean(0); ft = Fi.mean(0); return np.c_[np.eye(2), ft - mt]           # translation only
+    loo = []
+    for i in range(len(M)):
+        keep = np.arange(len(M)) != i
+        C = fit(M[keep], F[keep]); loo.append(np.hypot(*(C @ [*M[i], 1] - F[i])))
+    C = fit(M, F)
+    print(f"current model error: mean {before.mean():.1f} max {before.max():.1f} mm | corrected (leave-one-out): "
+          f"mean {np.mean(loo):.1f} max {np.max(loo):.1f} mm | mean shift {np.round((F - M).mean(0), 1).tolist()} mm", flush=True)
+    if np.mean(loo) < before.mean() - 2.0 and np.mean(loo) < 10.0:
+        old = dict(calib)
+        (HERE / CALIB.name.replace(".json", "_before_hover.json")).write_text(json.dumps(old, indent=1))
+        A2 = np.asarray(calib["A_px_to_mm"], float)
+        calib["A_px_to_mm"] = (C[:, :2] @ A2 + np.c_[np.zeros((2, 2)), C[:, 2]]).tolist()
+        if calib.get("camera_mm") is not None:
+            cm = np.asarray(calib["camera_mm"], float); calib["camera_mm"] = [*(C @ [cm[0], cm[1], 1]).round(1).tolist(), cm[2]]
+        calib["hover_fix"] = {"t": time.strftime("%Y-%m-%d %H:%M"), "n": len(pts), "before_mm": round(float(before.mean()), 1),
+                              "loo_mm": round(float(np.mean(loo)), 1), "C": np.round(C, 5).tolist()}
+        CALIB.write_text(json.dumps(calib, indent=1))
+        print(f"WROTE {CALIB.name} (old kept as {CALIB.name.replace('.json', '_before_hover.json')})", flush=True)
+    else:
+        print("correction does not clearly help -> calibration NOT changed", flush=True)
+
+
+GRIP = 2.0
+
+
 if __name__ == "__main__":
-    main()
+    hover_main() if "--hover" in sys.argv else main()
