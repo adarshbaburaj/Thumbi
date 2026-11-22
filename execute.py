@@ -32,7 +32,8 @@ HOLD_LOAD, HOLD_CUR = 10.0, 6   # probe 01:50: holding a 30 mm cube -> load 15.6
 # squeezes harder than 25 % for ~1-2 s and drops to Protective_Torque 20 %. That is the "motor cuts out" the user saw.
 # We raise only the overload threshold + torque cap for the gripper, and keep the over-current and 70 °C
 # temperature protections. The hard squeeze lasts only while carrying (a few s); temperature is watched.
-GRIP_BOOST = {"Max_Torque_Limit": 800, "Torque_Limit": 800, "Overload_Torque": 80, "Protection_Time": 250}
+GRIP_BOOST = {"Max_Torque_Limit": 800, "Torque_Limit": 600, "Overload_Torque": 80, "Protection_Time": 250}   # RAM cap 60 %
+                                                                         # (holding ~31 %), was 80 % (user 2026-11-22)
 GRIP_HOT_C = 55          # above this, squeeze gently
 
 
@@ -67,7 +68,9 @@ SERVO_ACCEL = {"shoulder_pan": 30, "shoulder_lift": 40, "elbow_flex": 40, "wrist
 # CHAND_GUARD=observe -> never trips, only logs per-move peak loads (to measure the free-motion "gravity map").
 # CHAND_GUARD=off -> no reflex (caps + anti-windup stay). Every move prints its per-joint peak load.
 # Thresholds are FIRST GUESSES (2026-11-22, no free-motion load data yet) -> tighten from the logged peaks.
-TORQUE_CAP = {"shoulder_pan": 700, "shoulder_lift": 900, "elbow_flex": 850, "wrist_flex": 700, "wrist_roll": 600}
+# user 2026-11-22 ("don't go 100 % power, a miss drags on the table hard"): free-motion peaks 16/24/21/16/12 % ->
+# caps ~2-3x those (was 70/90/85/70/60 %)
+TORQUE_CAP = {"shoulder_pan": 450, "shoulder_lift": 600, "elbow_flex": 550, "wrist_flex": 450, "wrist_roll": 400}
 # 2026-11-22 live run 1 (right arm, 25 moves incl. carrying large objects): free-motion peak load pan 16, lift 24,
 # elbow 21, wrist_flex 16, wrist_roll 12 % -> trip at ~2x those (still needs >= GUARD_ERR_DEG behind as well)
 GUARD_LOAD_PCT = np.array([35.0, 45.0, 40.0, 35.0, 30.0])     # per joint (JOINTS order)
@@ -618,7 +621,8 @@ G1_BIN_RIM_MM = 100.0      # bin rim above the table (user measured ~10 cm, 2026
 G1_DROP_CLEAR_MM = 35.0    # release tip this far above the rim: grasp is ~10 mm above the table, so the object's
                            # bottom hangs ~15 mm below the tip -> ~20 mm over the rim; tallest object (L cylinder) 8 cm
 G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
-G1_DZ = {"small": 0.0, "large": 5.0}    # grip large objects a bit higher; tune at the rig
+G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
+                                        # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
 
 
 def table_z(calib):
