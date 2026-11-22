@@ -476,6 +476,8 @@ def main():
 # --dry: no motors; plans are computed, and a "pick" just waits SIM_PICK_S and removes the object (logic test).
 SHAPE_BIN = {"cube": "red", "cylinder": "blue", "dodecahedron": "green", "pentagonal prism": "yellow"}
 CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other's object / bin
+NEAR_BIN_PX = 45       # objects this close to a bin outline: no tilted (side) grasp
+NEAR_TIP_PX = 8        # planned fingertips this close to / inside a bin outline: do not descend
 MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it) need the shared-zone lock (70 -> 100,
                        # user 2026-11-22: imaginary border; an arm near it also holds the lock while it goes home)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
@@ -623,7 +625,12 @@ def g1_main():
         n_f = info["failed"].get(o["tid"], 0)
         key_ = (a, o["tid"], n_f)
         if key_ not in info["style_pick"]:
-            info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"], tried=info["styles"].get(o["tid"], {}))
+            _, bins_ = world.snapshot()
+            near_bin = any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(o["u"]), float(o["v"])), True) > -NEAR_BIN_PX
+                           for bn in bins_.values())
+            allowed = [st for st in grasp_brain.STYLES if not (near_bin and st == "tilted")]   # live 12: a side grasp
+            info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"],              # next to the green bin
+                                                    tried=info["styles"].get(o["tid"], {}), allowed=allowed)   # landed on it
         style = info["style_pick"][key_]
         if style == "tilted":                                    # user-demo style: tilted tool, no wrist turn, centre
             rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": -1, "style": style, "grasp": {"style": style}, "size": o["size"]}
@@ -903,6 +910,15 @@ def g1_main():
                 shift = (0.0, 0.0) if rock.get("demo") is not None else execute.rt_to_world(rt, np.arctan2(y, x))
                 plan = execute.plan_pick(rock, sk, cal[a], shift=shift, dz=dz, bin_xy=(bx, by))
             rec["plan_s"] = round(time.time() - t_job, 2)
+            # SAFETY (live 12): never descend with the fingertips onto a bin - project the planned grasp tip into the
+            # top image (inverse flat calibration) and check it against every bin outline (grown NEAR_TIP_PX)
+            tip_ = kin.fk_xyz(plan["q_grasp"]); u_, v_ = to_px(a, tip_[0], tip_[1])
+            _, bins_ = world.snapshot()
+            hit = [c_ for c_, bn in bins_.items()
+                   if cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(u_), float(v_)), True) > -NEAR_TIP_PX]
+            rec["tip_px"] = [round(float(u_)), round(float(v_))]          # planned fingertips in the top image
+            if hit and not DRY:
+                raise ValueError(f"planned fingertips land on the {hit[0]} bin (px {u_:.0f},{v_:.0f}) - not descending")
             if zone:
                 arms[a]["status"] = "waiting for the shared middle area"
                 while not ZONE.acquire(timeout=0.2):
@@ -1056,6 +1072,35 @@ def g1_main():
 
     # ---------------------------------------------------------------- dispatcher
     world.start(min_period=1.0)
+
+    # VLM WATCHDOG (user 2026-11-22: "VLM every 2 s to make sure all is okay"): Qwen looks at the top camera every
+    # WATCH_S and answers one yes/no question (gripper pushing/knocking a bin or block?). Phase 1 = LOG ONLY + photo
+    # (logs/watchdog/), so its accuracy can be checked before it is allowed to pause the arms (CHAND_WATCH_PAUSE=1).
+    WATCH_S = 2.0
+    watch = {"yes": 0, "asked": 0, "last": None}
+    def watchdog():
+        wdir = HERE / "logs" / "watchdog"; wdir.mkdir(parents=True, exist_ok=True)
+        while not st["quit"]:
+            t0_ = time.time()
+            if not st["pause"] and not DRY:
+                try:
+                    img_ = cam.fresh("top", settle_frames=0)
+                    ans = perceive.vlm_yesno(img_, perceive.WATCH_Q)
+                    watch["asked"] += 1; watch["last"] = ans
+                    if ans:
+                        watch["yes"] += 1
+                        tag = time.strftime("%H%M%S")
+                        cv2.imwrite(str(wdir / f"{tag}_yes.jpg"), img_)
+                        print(f"  WATCHDOG {tag}: Qwen says a gripper is pushing/knocking something "
+                              f"(arms: {[arms[x]['status'] for x in names]})", flush=True)
+                        if os.environ.get("CHAND_WATCH_PAUSE") == "1":
+                            st["pause"] = True
+                except Exception as e_:
+                    print("  watchdog error:", e_, flush=True)
+            time.sleep(max(0.1, WATCH_S - (time.time() - t0_)))
+    # 2026-11-22 test on labelled frames: best question flagged the bad frame but also 3/6 normal frames -> OFF by default
+    if os.environ.get("CHAND_WATCH") == "1":
+        threading.Thread(target=watchdog, daemon=True).start()
     while st["pause"] and not st["quit"]:
         ui("SPACE = START (timer starts)"); time.sleep(0.05)
     info["t0"] = time.time(); idle_since = None

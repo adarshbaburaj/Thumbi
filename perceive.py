@@ -292,6 +292,27 @@ def _ask_shape(crop, mode="name", url=None, timeout=20):
         return None
 
 
+WATCH_Q = "Is a robot gripper touching the wall of a plastic bin? Answer yes or no."   # best of 4 wordings tested 2026-11-22
+# (bad frame yes, but 3/6 normal frames also yes -> watchdog OFF by default in mission.py)
+
+
+def vlm_yesno(img, question, url=None, timeout=8):
+    """One grammar-constrained yes/no VLM answer on a full frame (watchdog). Returns True / False / None (server)."""
+    import base64, urllib.request
+    small = cv2.resize(img, (640, int(img.shape[0] * 640 / img.shape[1]))) if img.shape[1] > 640 else img
+    b64 = base64.b64encode(cv2.imencode(".jpg", small)[1].tobytes()).decode()
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}}, {"type": "text", "text": question}]}],
+        "temperature": 0, "max_tokens": 3, "grammar": 'root ::= "yes" | "no"'}
+    try:
+        r = json.load(urllib.request.urlopen(urllib.request.Request(
+            (url or VLM_URL) + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}),
+            timeout=timeout))
+        return r["choices"][0]["message"]["content"].strip().startswith("yes")
+    except Exception:
+        return None
+
+
 def classify_shapes(crops, url=None, workers=4, timeout=20, vote=False):
     """Learned shape per crop (Qwen3-VL-8B via llama-server, --parallel 4). Returns shape names ("other" if unsure,
     None if the server failed). vote=True asks both wordings and returns "unsure" when they disagree (wrong bin =
