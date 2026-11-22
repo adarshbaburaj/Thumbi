@@ -738,10 +738,42 @@ def project(P, xyz):
     return h[:, :2] / h[:, 2:3]
 
 
+def fit_camera_centre(flat_xy, xyz, z0, cam_z=None):
+    """CAMERA-CENTRE model (2026-11-22, 3 unknowns instead of DLT's 11): the flat calibration is exact on the plane
+    z0; a point at height z appears where the ray from the camera centre C through it meets that plane, so
+        X_xy - f = (z - z0) (a - k f),   a = k C_xy,  k = 1 / (C_z - z0)        (linear in a, k)
+    cam_z (arm frame mm) known -> k is known and only C_xy is fitted (much more stable with few points).
+    Returns C = [x, y, z] in the arm frame, mm."""
+    F = np.asarray(flat_xy, float); X = np.asarray(xyz, float)
+    A, b = [], []
+    for f, x in zip(F, X):
+        dz = x[2] - z0
+        if cam_z is None:
+            A += [[dz, 0, -dz * f[0]], [0, dz, -dz * f[1]]]; b += [x[0] - f[0], x[1] - f[1]]
+        else:
+            k = 1.0 / (cam_z - z0)
+            A += [[dz, 0], [0, dz]]; b += [x[0] - f[0] + dz * k * f[0], x[1] - f[1] + dz * k * f[1]]
+    sol = np.linalg.lstsq(np.array(A), np.array(b), rcond=None)[0]
+    if cam_z is None:
+        ax, ay, k = sol
+        return [float(ax / k), float(ay / k), float(z0 + 1 / k)]
+    k = 1.0 / (cam_z - z0)
+    return [float(sol[0] / k), float(sol[1] / k), float(cam_z)]
+
+
+def camera_correct(f_xy, z, C, z0):
+    """Flat-calibration xy (exact at z0) of a point that is really at height z -> its true xy (camera-centre model)."""
+    C = np.asarray(C, float); f = np.asarray(f_xy, float)
+    return (C[:2] + (f - C[:2]) * (C[2] - z) / (C[2] - z0)).tolist()
+
+
 def to_mm_z(u, v, z, calib):
     """Pixel -> arm (x, y) mm on the horizontal plane at height z (arm frame mm). Uses the 3D model when the arm has
-    one, else the flat calibration (which is only exact at the resting cube's top height)."""
+    one (full DLT P_mm_to_px, else the camera-centre model camera_mm), else the flat calibration (which is only exact
+    at the resting cube's top height)."""
     P = calib.get("P_mm_to_px")
+    if calib.get("camera_mm") is not None:          # preferred: 3 parameters, robust with few lifted points
+        return camera_correct(to_mm(u, v, calib), z, calib["camera_mm"], calib["rock_top_z_mm"])
     if P is None:
         return to_mm(u, v, calib)
     P = np.asarray(P, float)

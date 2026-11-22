@@ -544,8 +544,9 @@ def g1_main():
     OBJ_TOP_MM = {"small": 30.0, "large": 45.0}
     BIN_PX_Z_MM = 60.0
     tz = {a: execute.table_z(cal[a]) for a in names}
-    has3d = {a: "P_mm_to_px" in cal[a] for a in names}
-    print("3D camera model:", {a: (f"yes, LOO {cal[a].get('P_loo_mm_mean')} mm" if has3d[a] else "no (flat calibration)") for a in names}, flush=True)
+    has3d = {a: ("camera_mm" in cal[a] or "P_mm_to_px" in cal[a]) for a in names}
+    print("3D camera model:", {a: (f"camera centre {np.round(cal[a]['camera_mm'], 0).tolist()}" if "camera_mm" in cal[a]
+                                   else ("DLT" if has3d[a] else "no (flat calibration)")) for a in names}, flush=True)
 
     def to_mm(a, u, v, z_above_table=None):
         if z_above_table is None or not has3d[a]:
@@ -568,10 +569,47 @@ def g1_main():
     plans, plan_futs = {}, {}                         # key -> (plan|None, err)
 
     JAW_MAX_MM = 55.0                                  # widest object the open jaws take (with slack)
+    # USER DEMOS (2026-11-22, learn_demos.py on thumbi_r1_right_v4): one grasp skill per teleop demo, stored relative to
+    # where OUR perception saw that object, + the user's drop height/offset per bin. An arm with demos grasps like the
+    # user: the 3 most similar demos (shape, size, position) are tries 1-3. Arms without demos keep the predictor.
+    DEMOS = {}
+    for a_ in names:
+        f_ = HERE / f"demo_skills_{a_}.json"
+        if f_.exists():
+            DEMOS[a_] = json.loads(f_.read_text())
+    print("demo grasps:", {a_: len(d_["demos"]) for a_, d_ in DEMOS.items()} or "none", flush=True)
+
+    def demo_rank(a, o):
+        d = DEMOS.get(a)
+        if not d:
+            return []
+        x, y = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
+        def cost(dm):
+            c = np.hypot(x - dm["picked"]["x_mm"], y - dm["picked"]["y_mm"])
+            c += 0 if dm.get("shape") == o.get("shape") else (150 if o.get("shape") else 60)
+            c += 0 if dm.get("size") == o.get("size") else 100
+            return c
+        return sorted(d["demos"], key=cost)[:3]
+
+    def skill_for(rock):
+        dm = rock.get("demo")
+        if dm is None:
+            return skill
+        sk = json.loads(json.dumps(skill))
+        sk["picked"].update(dm["picked"]); sk["grasp"].update(dm["grasp"])
+        sk["gripper"]["open"] = max(15.0, dm["gripper_open"] - 8.0)     # pick_place opens to open + 8 (= the user's)
+        return sk
 
     def g_rock(a, o):
         """Rock for the planner from the grasp predictor (perceive.grasp_candidates): try #k = number of failed tries
         on this object, so a miss is retried with the next-best grasp angle/point. Falls back to the mask centre."""
+        dms = demo_rank(a, o)
+        if dms:                                                   # grasp like the user: k-th most similar demo
+            k = info["failed"].get(o["tid"], 0) % len(dms)
+            rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k, "demo": dms[k],
+                    "grasp": {"demo_episode": dms[k]["episode"], "demo_shape": dms[k].get("shape")}}
+            rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
+            return rock
         A2 = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
         gs = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
         k = info["failed"].get(o["tid"], 0) % len(gs) if gs else -1      # tries 1-4 -> grasp #1, #2, #3, #1
@@ -589,6 +627,17 @@ def g1_main():
             rock["close_dir_mm"] = (n / np.linalg.norm(n)).tolist()      # wrist angle, no pointless wrist turn
         return rock
 
+    def drop_target(a, dest, bx, by, rock):
+        """User's drop style for this bin colour (demo median): tip height + offset from the bin centre (radial =
+        away from this arm's base)."""
+        st_ = (DEMOS.get(a) or {}).get("drop_style", {}).get(dest)
+        if not st_:
+            return bx, by
+        u = np.array([bx, by]) / max(1e-6, np.hypot(bx, by)); t = np.array([-u[1], u[0]])
+        p = np.array([bx, by]) + st_["radial_mm"] * u + st_["tangential_mm"] * t
+        rock["drop_h_mm"] = st_["tip_height_mm"]
+        return float(p[0]), float(p[1])
+
     def plan_key(a, o, bp):
         return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"],
                 info["failed"].get(o["tid"], 0))
@@ -599,9 +648,11 @@ def g1_main():
             return k
         bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
         rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
+        bx, by = drop_target(a, _dest(o, rnd), bx, by, rock)
         rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
-        args = (k, rock, skill, cal[a],
-                execute.rt_to_world(rt, np.arctan2(y, x)), execute.G1_DZ.get(o["size"], 0.0), (bx, by))
+        demo = rock.get("demo") is not None                 # demo grasps already carry height + offset: no memory/dz
+        args = (k, rock, skill_for(rock), cal[a], (0.0, 0.0) if demo else execute.rt_to_world(rt, np.arctan2(y, x)),
+                0.0 if demo else execute.G1_DZ.get(o["size"], 0.0), (bx, by))
         plan_futs[k] = planner.submit(_plan_worker, args)
         return k
 
@@ -738,6 +789,10 @@ def g1_main():
         bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
         dz = execute.G1_DZ.get(o["size"], 0.0)
         rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
+        bx, by = drop_target(a, dest, bx, by, rock)
+        sk = skill_for(rock)
+        if rock.get("demo") is not None:
+            dz = 0.0
         t_job = time.time()
         rec = {"arm": a, "obj": o["id"], "tid": o["tid"], "colour": o["colour"], "shape": o.get("shape"), "size": o["size"],
                "points": o["points"], "bin": dest, "u": o["u"], "v": o["v"], "t_start": round(t_job - info["t0"], 1),
@@ -746,7 +801,8 @@ def g1_main():
             if plan is None:
                 arms[a]["status"] = f"plan {o['id']} -> {dest} bin"
                 rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
-                plan = execute.plan_pick(rock, skill, cal[a], shift=execute.rt_to_world(rt, np.arctan2(y, x)), dz=dz, bin_xy=(bx, by))
+                shift = (0.0, 0.0) if rock.get("demo") is not None else execute.rt_to_world(rt, np.arctan2(y, x))
+                plan = execute.plan_pick(rock, sk, cal[a], shift=shift, dz=dz, bin_xy=(bx, by))
             rec["plan_s"] = round(time.time() - t_job, 2)
             if zone:
                 arms[a]["status"] = "waiting for the shared middle area"
@@ -772,8 +828,9 @@ def g1_main():
                         _, bins = world.snapshot(); b = bins.get(dest)
                         if b is None: return None
                         nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))), BIN_PX_Z_MM)
+                        nb = drop_target(a, dest, nb[0], nb[1], {})     # same user drop offset as the plan
                         return nb if np.hypot(nb[0] - p["bin_xy"][0], nb[1] - p["bin_xy"][1]) > BIN_MOVED_MM else None
-                    res = execute.pick_place(mv, plan, skill, step, vis=None, end_pose="stay", rebin=rebin, ladder=False)
+                    res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay", rebin=rebin, ladder=False)
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)

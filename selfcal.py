@@ -27,9 +27,12 @@ ARM = "left" if "--arm" in sys.argv and sys.argv[sys.argv.index("--arm") + 1] ==
 N = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else 10
 NEWCAM = "--oldcam" not in sys.argv     # 2026-11-20 rig: new top camera, arms at the top of the image, 4 bins
 CALIB = HERE / {"right": "calib.json", "left": "calib_left.json"}[ARM]
-R_MIN, R_MAX = 185.0, 305.0     # 185: spots at ~150 mm folded the arm into itself (rubbing, inaccurate placements)
+R_MIN, R_MAX = 185.0, 360.0     # 185: spots at ~150 mm folded the arm into itself (rubbing, inaccurate placements)
 HEIGHTS = "--heights" in sys.argv
-LIFTS_MM = (70.0, 120.0, 170.0)   # cube held this far above where it rested (straight up, same tool orientation)
+LIFTS_MM = (40.0, 80.0, 120.0)    # cube held this far above where it rested (straight up, same tool orientation);
+                                  # run 1 (+70/120/170) lost the cube out of the top of the image above +70
+HELD_MIN = 15                     # --heights: keep placing until this many lifted points (~5 spots)
+CAM_H = float(sys.argv[sys.argv.index("--cam-height-mm") + 1]) if "--cam-height-mm" in sys.argv else None   # lens above table
 KEEP = "--keep" in sys.argv       # start from the points in selfcal_points_<arm>.json with r >= R_MIN (same camera)
 
 
@@ -179,6 +182,7 @@ def main():
     mv = Mover(f, hold, name=ARM); rest = mv.q.copy()
     points = []
     rest_img = [None]
+    stopped = [False]
     if KEEP and (HERE / f"selfcal_points_{ARM}.json").exists():
         points = [p for p in json.loads((HERE / f"selfcal_points_{ARM}.json").read_text())
                   if np.hypot(*p["xyz_mm"][:2]) >= R_MIN and not p.get("hand")]
@@ -194,8 +198,9 @@ def main():
             mv.gripper(g_open, wait=0.4)
         hand_gripped = True                     # the first grip is by hand: that placement is not exact
         for i, c in enumerate(spots):
-            if len(points) >= N:
-                break
+            n_flat = sum(not p.get("held") for p in points); n_held = sum(bool(p.get("held")) for p in points)
+            if n_flat >= N and (not HEIGHTS or n_held >= HELD_MIN):
+                break                    # (2026-11-22: held points no longer count toward N; --heights needs HELD_MIN)
             if any(np.hypot(c[0] - p["xyz_mm"][0], c[1] - p["xyz_mm"][1]) < 40 for p in points):
                 continue                                   # already have a point here
             # guard (user 13:45: the first run pushed a bin): after 4 placements, fit a provisional px<->mm map and
@@ -263,7 +268,8 @@ def main():
         mv.move(plan["q_lift"]); mv.follow(plan["lift"][::-1][1:], peak_deg_s=20); mv.gripper(g_open, wait=0.4)
         mv.follow(plan["descend"][::-1][1:], peak_deg_s=25)
     except KeyboardInterrupt:
-        print("stopped by user", flush=True)
+        print("stopped by user -> calibration NOT written (points kept in selfcal_points file)", flush=True)
+        stopped[0] = True
         try: mv.gripper(g_open, wait=0.3)
         except Exception: pass
     except execute.Contact as e:                       # GUARD: arm blocked -> frozen; back out, then rest
@@ -278,7 +284,9 @@ def main():
         try: root.destroy()
         except Exception: pass
         f.disconnect(); cam.stop()
-    if len(points) >= 5:
+    if stopped[0]:
+        pass                             # a stopped run never overwrites the calibration (2026-11-22)
+    elif len(points) >= 5:
         held_pts = [p for p in points if p.get("held")]
         points_flat = [p for p in points if not p.get("held")]
         use = [p for p in points_flat if not p.get("hand")]            # hand-gripped placements are not exact
@@ -288,7 +296,41 @@ def main():
         old = CALIB.with_name(CALIB.stem + "_before_selfcal.json"); old.write_text(CALIB.read_text())
         calib.update({"A_px_to_mm": A.tolist(), "n": len(points), "fit_err_mm": err.round(1).tolist(), "loo_err_mm": loo.round(1).tolist(),
                       "method": "selfcal (arm places cube, camera finds it)", "t": time.strftime("%Y-%m-%d %H:%M:%S")})
-        if len(held_pts) >= 8:                                         # 3D camera from resting + held points
+        if len(held_pts) >= 3:                                         # CAMERA-CENTRE model (3 unknowns), both arms
+            z0 = calib["rock_top_z_mm"]; tzz = z0 - calib.get("rock_height_mm", 30.0)
+            cam_z = None if CAM_H is None else tzz + CAM_H
+            Fh = [perceive.to_mm(*p["px"], calib) for p in held_pts]; Xh = [p["xyz_mm"] for p in held_pts]
+            Cc = perceive.fit_camera_centre(Fh, Xh, z0, cam_z)
+            err_c = [float(np.hypot(*(np.array(perceive.camera_correct(f, x[2], Cc, z0)) - x[:2]))) for f, x in zip(Fh, Xh)]
+            err_f = [float(np.hypot(*(np.array(f) - x[:2]))) for f, x in zip(Fh, Xh)]
+            loo_c = []
+            for i in range(len(Xh)):
+                k = [j for j in range(len(Xh)) if j != i]
+                if len(k) >= (1 if cam_z is not None else 2):
+                    Ci = perceive.fit_camera_centre([Fh[j] for j in k], [Xh[j] for j in k], z0, cam_z)
+                    loo_c.append(float(np.hypot(*(np.array(perceive.camera_correct(Fh[i], Xh[i][2], Ci, z0)) - Xh[i][:2]))))
+            print(f"CAMERA CENTRE ({'height given' if cam_z is not None else 'height fitted'}): {np.round(Cc, 0).tolist()} mm "
+                  f"({Cc[2] - tzz:.0f} mm above the table); lifted points: flat error {np.mean(err_f):.0f} mm -> {np.mean(err_c):.1f} mm, "
+                  f"leave-one-out {np.mean(loo_c) if loo_c else float('nan'):.1f} mm (max {max(loo_c) if loo_c else float('nan'):.1f})", flush=True)
+            enough = len(Xh) >= (3 if cam_z is not None else 6)     # 3 lifted points gave an unstable free fit (run 2)
+            ok_c = enough and loo_c and max(loo_c) < 0.6 * np.mean(err_f) and 150 < Cc[2] - tzz < 2500
+            if ok_c:
+                calib.update({"camera_mm": Cc, "camera_fit": {"n": len(Xh), "loo_mm": np.round(loo_c, 1).tolist(),
+                              "flat_err_mm": round(float(np.mean(err_f)), 1), "cam_height_given": CAM_H, "t": time.strftime("%Y-%m-%d %H:%M:%S")}})
+                # the other arm sees the same camera: move C through px space into its frame (plane z0 point), same height
+                other = HERE / {"right": "calib_left.json", "left": "calib.json"}[ARM]
+                oc = json.loads(other.read_text())
+                Ai = np.linalg.inv(np.vstack([np.asarray(calib["A_px_to_mm"], float), [0, 0, 1]]))
+                uv = (Ai @ [Cc[0], Cc[1], 1.0])[:2]
+                oxy = perceive.to_mm(*uv, oc)
+                oz = oc["rock_top_z_mm"] - oc.get("rock_height_mm", 30.0) + (Cc[2] - tzz)
+                oc.update({"camera_mm": [oxy[0], oxy[1], oz], "camera_fit": {"from_arm": ARM, "t": time.strftime("%Y-%m-%d %H:%M:%S")}})
+                other.with_name(other.stem + "_before_camfit.json").write_text(other.read_text())
+                other.write_text(json.dumps(oc, indent=1))
+                print(f"  camera centre also written to {other.name} (its frame: {np.round([oxy[0], oxy[1], oz], 0).tolist()})", flush=True)
+            else:
+                print("  camera centre NOT used (not clearly better than flat, or implausible height)", flush=True)
+        if len(held_pts) >= 12:                                        # full DLT only with plenty of lifted points
             P3 = [p for p in points if not p.get("hand")]
             X = np.array([p["xyz_mm"] for p in P3], float); U = np.array([p["px"] for p in P3], float)
             P, rep = perceive.fit_dlt(X, U)

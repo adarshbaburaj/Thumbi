@@ -1,0 +1,381 @@
+{
+ "arm": "right",
+ "dataset": "/home/thumbi/.cache/huggingface/lerobot/adarshababurj/thumbi_r1_right_v4_20261120_091454",
+ "made": "2026-11-22 10:21",
+ "demos": [
+  {
+   "episode": 0,
+   "shape": "cube",
+   "size": "small",
+   "colour": "green",
+   "picked": {
+    "x_mm": 196.30164262823436,
+    "y_mm": 111.88407023440513
+   },
+   "grasp": {
+    "q_deg": [
+     -47.38,
+     0.26,
+     91.65,
+     -52.66,
+     -99.74
+    ],
+    "tip_mm": [
+     157.7,
+     140.4,
+     -5.5
+    ],
+    "tool_z": [
+     0.5243,
+     0.5699,
+     -0.6327
+    ],
+    "offset_from_rock_top_mm": [
+     -38.6,
+     28.6,
+     -7.4
+    ]
+   },
+   "gripper_open": 34.6,
+   "gripper_held": 20.2
+  },
+  {
+   "episode": 2,
+   "shape": "cylinder",
+   "size": "small",
+   "colour": "red",
+   "picked": {
+    "x_mm": 195.18615559815547,
+    "y_mm": 121.87182200526857
+   },
+   "grasp": {
+    "q_deg": [
+     -45.19,
+     -19.6,
+     70.64,
+     4.75,
+     -97.19
+    ],
+    "tip_mm": [
+     173.2,
+     146.1,
+     -0.6
+    ],
+    "tool_z": [
+     0.3964,
+     0.399,
+     -0.8269
+    ],
+    "offset_from_rock_top_mm": [
+     -22.0,
+     24.2,
+     -2.4
+    ]
+   },
+   "gripper_open": 20.4,
+   "gripper_held": 14.7
+  },
+  {
+   "episode": 3,
+   "shape": "pentagonal prism",
+   "size": "small",
+   "colour": "green",
+   "picked": {
+    "x_mm": 167.3889850673201,
+    "y_mm": 242.76673388386604
+   },
+   "grasp": {
+    "q_deg": [
+     -69.1,
+     22.07,
+     41.54,
+     -25.49,
+     -94.29
+    ],
+    "tip_mm": [
+     134.8,
+     272.7,
+     -5.8
+    ],
+    "tool_z": [
+     0.2807,
+     0.7351,
+     -0.6172
+    ],
+    "offset_from_rock_top_mm": [
+     -32.6,
+     30.0,
+     -7.6
+    ]
+   },
+   "gripper_open": 31.8,
+   "gripper_held": 17.9
+  },
+  {
+   "episode": 4,
+   "shape": "cylinder",
+   "size": "large",
+   "colour": "green",
+   "picked": {
+    "x_mm": 263.64086466383236,
+    "y_mm": 197.0098060688662
+   },
+   "grasp": {
+    "q_deg": [
+     -46.24,
+     21.89,
+     31.08,
+     -16.53,
+     -101.85
+    ],
+    "tip_mm": [
+     249.8,
+     231.2,
+     12.9
+    ],
+    "tool_z": [
+     0.5564,
+     0.5811,
+     -0.594
+    ],
+    "offset_from_rock_top_mm": [
+     -13.8,
+     34.2,
+     11.1
+    ]
+   },
+   "gripper_open": 32.0,
+   "gripper_held": 21.3
+  },
+  {
+   "episode": 5,
+   "shape": "dodecahedron",
+   "size": "small",
+   "colour": "red",
+   "picked": {
+    "x_mm": 175.27105095364175,
+    "y_mm": 106.61630947731871
+   },
+   "grasp": {
+    "q_deg": [
+     -47.3,
+     -7.74,
+     50.68,
+     47.74,
+     -82.95
+    ],
+    "tip_mm": [
+     129.9,
+     110.0,
+     -15.4
+    ],
+    "tool_z": [
+     -0.0081,
+     -0.0087,
+     -0.9999
+    ],
+    "offset_from_rock_top_mm": [
+     -45.4,
+     3.4,
+     -17.2
+    ]
+   },
+   "gripper_open": 27.1,
+   "gripper_held": 19.1
+  },
+  {
+   "episode": 6,
+   "shape": "cylinder",
+   "size": "large",
+   "colour": "green",
+   "picked": {
+    "x_mm": 225.55945373767017,
+    "y_mm": 132.69263668309947
+   },
+   "grasp": {
+    "q_deg": [
+     -41.93,
+     -16.35,
+     70.46,
+     -6.15,
+     -100.26
+    ],
+    "tip_mm": [
+     195.0,
+     150.4,
+     9.1
+    ],
+    "tool_z": [
+     0.4982,
+     0.4476,
+     -0.7426
+    ],
+    "offset_from_rock_top_mm": [
+     -30.6,
+     17.7,
+     7.2
+    ]
+   },
+   "gripper_open": 31.4,
+   "gripper_held": 21.8
+  },
+  {
+   "episode": 7,
+   "shape": "pentagonal prism",
+   "size": "small",
+   "colour": "green",
+   "picked": {
+    "x_mm": 188.72448745205807,
+    "y_mm": 105.4602061428975
+   },
+   "grasp": {
+    "q_deg": [
+     -42.55,
+     -16.09,
+     78.9,
+     -11.43,
+     -110.37
+    ],
+    "tip_mm": [
+     176.9,
+     136.5,
+     -7.7
+    ],
+    "tool_z": [
+     0.4598,
+     0.422,
+     -0.7813
+    ],
+    "offset_from_rock_top_mm": [
+     -11.8,
+     31.0,
+     -9.6
+    ]
+   },
+   "gripper_open": 25.1,
+   "gripper_held": 18.7
+  },
+  {
+   "episode": 8,
+   "shape": "cube",
+   "size": "small",
+   "colour": "green",
+   "picked": {
+    "x_mm": 164.76089711987913,
+    "y_mm": 165.1676088707544
+   },
+   "grasp": {
+    "q_deg": [
+     -61.45,
+     -3.52,
+     67.56,
+     -10.73,
+     -104.75
+    ],
+    "tip_mm": [
+     133.6,
+     189.8,
+     -14.7
+    ],
+    "tool_z": [
+     0.2855,
+     0.5247,
+     -0.802
+    ],
+    "offset_from_rock_top_mm": [
+     -31.1,
+     24.6,
+     -16.6
+    ]
+   },
+   "gripper_open": 32.8,
+   "gripper_held": 17.1
+  },
+  {
+   "episode": 9,
+   "shape": "pentagonal prism",
+   "size": "small",
+   "colour": "red",
+   "picked": {
+    "x_mm": 269.05827656234044,
+    "y_mm": 123.31931712548928
+   },
+   "grasp": {
+    "q_deg": [
+     -30.95,
+     22.86,
+     54.81,
+     -40.26,
+     -102.46
+    ],
+    "tip_mm": [
+     259.2,
+     140.9,
+     -16.5
+    ],
+    "tool_z": [
+     0.6813,
+     0.4085,
+     -0.6075
+    ],
+    "offset_from_rock_top_mm": [
+     -9.9,
+     17.5,
+     -18.3
+    ]
+   },
+   "gripper_open": 27.0,
+   "gripper_held": 20.2
+  },
+  {
+   "episode": 10,
+   "shape": "pentagonal prism",
+   "size": "large",
+   "colour": "red",
+   "picked": {
+    "x_mm": 254.3661304266211,
+    "y_mm": 195.01175761421814
+   },
+   "grasp": {
+    "q_deg": [
+     -44.4,
+     21.63,
+     37.32,
+     -14.95,
+     -108.35
+    ],
+    "tip_mm": [
+     239.8,
+     206.9,
+     -10.7
+    ],
+    "tool_z": [
+     0.514,
+     0.5033,
+     -0.6947
+    ],
+    "offset_from_rock_top_mm": [
+     -14.6,
+     11.9,
+     -12.5
+    ]
+   },
+   "gripper_open": 30.8,
+   "gripper_held": 25.1
+  }
+ ],
+ "drop_style": {
+  "green": {
+   "tip_height_mm": 126.2,
+   "radial_mm": -19.0,
+   "tangential_mm": 18.6,
+   "n": 6
+  },
+  "red": {
+   "tip_height_mm": 59.8,
+   "radial_mm": -11.3,
+   "tangential_mm": -16.8,
+   "n": 4
+  }
+ }
+}

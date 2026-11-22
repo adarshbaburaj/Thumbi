@@ -33,5 +33,15 @@
  ],
  "rock_top_z_mm": 4.33,
  "method": "selfcal (arm places cube, camera finds it)",
- "t": "2026-11-20 13:48:52"
+ "t": "2026-11-20 13:48:52",
+ "camera_mm": [
+  412.40913869522745,
+  -62.84435003970714,
+  499.33
+ ],
+ "camera_fit": {
+  "from_arm": "right",
+  "cam_height_given": 525,
+  "t": "2026-11-22 09:58:31"
+ }
 }

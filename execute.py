@@ -14,7 +14,8 @@ J = [f"{j}.pos" for j in JOINTS]
 HZ = 50
 PEAK_DEG_S = 40.0      # fastest joint's peak speed
 KI = 0.04              # integral gain per tick (≈ 0.5 s time constant at 50 Hz)
-MAX_BIAS = 12.0        # deg
+MAX_BIAS = 6.0         # deg (was 12: live run 2 2026-11-22 wound to 12 on shoulder_lift with the fingers ON the table;
+                       # normal gravity sag needed <= ~5 deg in the logs)
 INTEGRATE_FROM = 0.6   # start integrating once 60 % of the move is done (servo lag early on is not sag)
 
 
@@ -145,7 +146,10 @@ class Mover:
         lim = GUARD_LOAD_PCT * tune.get("guard_load_scale")
         cap = np.array([TORQUE_CAP[j] / 10.0 for j in JOINTS])
         al = np.abs(self.load)
-        self._blk = np.where((al >= lim) & (np.abs(err) >= GUARD_ERR_DEG), self._blk + 1, 0)
+        # A) loaded AND behind;  B) (live run 2) pressing DOWN on the table costs little torque (lift 24 %), so also:
+        #    still >= 3 deg behind while the sag correction is already at its limit = blocked, whatever the load
+        wound = (np.abs(self.bias) >= MAX_BIAS - 0.5) & (np.abs(err) >= 3.0)
+        self._blk = np.where(((al >= lim) & (np.abs(err) >= GUARD_ERR_DEG)) | wound, self._blk + 1, 0)
         self._stall = np.where(al >= cap - 5.0, self._stall + 1, 0)
         hit = np.nonzero((self._blk >= GUARD_TICKS) | (self._stall >= GUARD_STALL_TICKS))[0]
         if not len(hit):
@@ -570,7 +574,7 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         raise ValueError(f"no smooth straight-line grasp (IK/posture error {err:.1f})")
     q_pre, q_lift = descend[0], lift[-1]
     if bin_xy is not None:              # Game 1: carry to a LIVE bin position (any of the 4 bins, they can move)
-        g1 = plan_bin_carry(calib, bin_xy, q_lift)
+        g1 = plan_bin_carry(calib, bin_xy, q_lift, drop_h=rock.get("drop_h_mm"))
         return dict(q_pre=q_pre, q_grasp=q_grasp, q_lift=q_lift, descend=descend, lift=lift, tip=tip.round(1).tolist(),
                     ik_err=round(err, 1), tilt_blend=blend, pre_tip=(tip - APPROACH_MM * axis), axis=axis,
                     az=float(np.arctan2(y, x)), shift=list(shift), rock=rock, calib=calib, tilt_min=tilt_min, dz=dz,
@@ -622,7 +626,7 @@ def _ik_any(p, seed, axes):
     return best
 
 
-def plan_bin_carry(calib, bin_xy, q_lift):
+def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None):
     """Carry for one drop: lift pose -> straight up to transit height -> over the bin at transit height -> down to
     release height (rim + clearance). Tool pointing down, or tilted outward if the bin is too far for vertical.
     Returns dict(carry=Nx5 path, drop=release pose, above_bin=pose to back out to, bin_tip=[x,y,z])."""
@@ -636,6 +640,8 @@ def plan_bin_carry(calib, bin_xy, q_lift):
     p_lift = kin.fk_xyz(q_lift)
     zt = tz + G1_TRANSIT_MM
     zd = tz + G1_BIN_RIM_MM + G1_DROP_CLEAR_MM
+    if drop_h is not None:                 # user's demo drop height (tip above the table), e.g. INTO the red bin (60 mm):
+        zd = tz + float(drop_h)            # reached straight down from the transit pose over the bin
     q_up, e1 = _ik_any([p_lift[0], p_lift[1], max(zt, p_lift[2])], q_lift, axes)
     seed = q_up.copy(); seed[0] = -np.rad2deg(np.arctan2(by, bx)) + (q_lift[0] + np.rad2deg(np.arctan2(p_lift[1], p_lift[0])))
     q_over, e2 = _ik_any([bx, by, max(zt, zd)], seed, axes)
@@ -803,7 +809,7 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         if rebin is not None and "bin_xy" in plan:
             new = rebin(plan)
             if new is not None:                       # the judge moved the bin: re-aim from where we are
-                g1 = plan_bin_carry(plan["calib"], new, mv.q)
+                g1 = plan_bin_carry(plan["calib"], new, mv.q, drop_h=(plan.get("rock") or {}).get("drop_h_mm"))
                 print(f"  bin moved -> re-aim to ({new[0]:.0f},{new[1]:.0f})", flush=True); viz.text("bin moved: re-aim")
                 mv.follow(g1["carry"][2:]); plan = {**plan, **g1, "bin_xy": list(new)}; out["rebinned"] = list(new)
         mv.move(plan["drop"], settle_s=0.3)
