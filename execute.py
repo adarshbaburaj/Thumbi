@@ -16,7 +16,7 @@ PEAK_DEG_S = 40.0      # fastest joint's peak speed
 KI = 0.04              # integral gain per tick (≈ 0.5 s time constant at 50 Hz)
 MAX_BIAS = 12.0        # deg: gravity sag at full reach WITH an object needs ~10 deg (live run 10: the arm ended 10.5 deg low
                        # with the bias stuck at a 6 deg limit -> carried the yellow cube ~5 cm too low and pushed the bin)
-MAX_BIAS_NEAR_TABLE = 6.0   # descend / grasp / close: pressing into the table wound the bias up to 12 (live run 2)
+MAX_BIAS_NEAR_TABLE = 3.0   # descend / grasp / close: pressing into the table wound the bias up to 12 (live run 2)
 INTEGRATE_FROM = 0.6   # start integrating once 60 % of the move is done (servo lag early on is not sag)
 
 
@@ -33,7 +33,7 @@ HOLD_LOAD, HOLD_CUR = 10.0, 6   # probe 01:50: holding a 30 mm cube -> load 15.6
 # squeezes harder than 25 % for ~1-2 s and drops to Protective_Torque 20 %. That is the "motor cuts out" the user saw.
 # We raise only the overload threshold + torque cap for the gripper, and keep the over-current and 70 °C
 # temperature protections. The hard squeeze lasts only while carrying (a few s); temperature is watched.
-GRIP_BOOST = {"Max_Torque_Limit": 800, "Torque_Limit": 600, "Overload_Torque": 80, "Protection_Time": 250}   # RAM cap 60 %
+GRIP_BOOST = {"Max_Torque_Limit": 800, "Torque_Limit": 400, "Overload_Torque": 80, "Protection_Time": 250}   # RAM cap 40 % (user 15:20: too much force; was 60)
                                                                          # (holding ~31 %), was 80 % (user 2026-11-22)
 GRIP_HOT_C = 55          # above this, squeeze gently
 
@@ -71,7 +71,7 @@ SERVO_ACCEL = {"shoulder_pan": 30, "shoulder_lift": 40, "elbow_flex": 40, "wrist
 # Thresholds are FIRST GUESSES (2026-11-22, no free-motion load data yet) -> tighten from the logged peaks.
 # user 2026-11-22 ("don't go 100 % power, a miss drags on the table hard"): free-motion peaks 16/24/21/16/12 % ->
 # caps ~2-3x those (was 70/90/85/70/60 %)
-TORQUE_CAP = {"shoulder_pan": 450, "shoulder_lift": 600, "elbow_flex": 550, "wrist_flex": 450, "wrist_roll": 400}
+TORQUE_CAP = {"shoulder_pan": 450, "shoulder_lift": 500, "elbow_flex": 450, "wrist_flex": 400, "wrist_roll": 400}   # 15:20 user: less force (free-motion peaks <= 25 %)
 # 2026-11-22 live run 1 (right arm, 25 moves incl. carrying large objects): free-motion peak load pan 16, lift 24,
 # elbow 21, wrist_flex 16, wrist_roll 12 % -> trip at ~2x those (still needs >= GUARD_ERR_DEG behind as well)
 GUARD_LOAD_PCT = np.array([35.0, 45.0, 40.0, 35.0, 30.0])     # per joint (JOINTS order)
@@ -383,7 +383,7 @@ class Mover:
         v, _, _ = self.f.bus.packet_handler.read1ByteTxRx(self.f.bus.port_handler, 6, 63)
         return int(v)
 
-    def grasp_ff(self, close_cmd, deg_s=20.0, lag_deg=2.0, load_pct=None, squeeze=8.0, log=None):
+    def grasp_ff(self, close_cmd, deg_s=20.0, lag_deg=2.0, load_pct=None, squeeze=4.0, log=None):   # squeeze 8 -> 4 deg (user: gentler)
         """Force-feedback close: close slowly; contact = the jaw stops following the command (lag) or the
         load rises. On contact, command only `squeeze` deg past the contact point (gentle, no squirting the
         object out), then check the pushback. Returns dict(contact, held, pos, load, trace)."""
