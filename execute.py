@@ -154,6 +154,8 @@ class Mover:
         still = np.abs(q_now - getattr(self, "_prev_cmd", q_now)) < 0.15          # deg per tick
         self._prev_cmd = q_now
         wound = still & (np.abs(self.bias) >= MAX_BIAS - 0.5) & (np.abs(err) >= 3.0)
+        wound[:] = False   # DISABLED 2026-11-22 (live run 4: still false-froze healthy moves at job start, 3-28 deg at
+                           # 14-20 % load). Table pressing is limited by MAX_BIAS 6 + anti-windup > 30 % + load trigger A
         self._blk = np.where(((al >= lim) & (np.abs(err) >= GUARD_ERR_DEG)) | wound, self._blk + 1, 0)
         self._stall = np.where(al >= cap - 5.0, self._stall + 1, 0)
         hit = np.nonzero((self._blk >= GUARD_TICKS) | (self._stall >= GUARD_STALL_TICKS))[0]
@@ -693,6 +695,31 @@ def transit_waypoint(q_now, plan):
     p = kin.fk_xyz(q_pre).copy(); p[2] = max(tz + G1_TRANSIT_MM, p[2])
     q, e = _ik_any(p, q_pre, [kin.fk(q_pre)[:3, 2], np.array([0, 0, -1.0])])
     return None if e > 8 else q
+
+
+def nudge_object(mv, calib, obj_xy, to_xy, push_mm=40.0, step=lambda n: None):
+    """User 2026-11-22: when the last grasp option failed, MOVE the object so the next grasp works better: closed jaws,
+    tool straight down, start ~45 mm behind the object (seen from the push direction) at 45 mm, go down to 12 mm above
+    the table, push push_mm toward to_xy (the arm's easy-reach spot), lift. Slow + guarded; raises ValueError if the
+    straight lines can't be planned."""
+    tz = table_z(calib)
+    o = np.asarray(obj_xy, float); d = np.asarray(to_xy, float) - o
+    n = np.linalg.norm(d)
+    d = d / n if n > 15 else np.array([-o[1], o[0]]) / max(1e-6, np.linalg.norm(o))    # already there: push sideways
+    down = np.array([0, 0, -1.0])
+    a_hi = np.r_[o - 45.0 * d, tz + 45.0]; a_lo = np.r_[o - 45.0 * d, tz + 12.0]; b_lo = np.r_[o + (push_mm - 30.0) * d, tz + 12.0]
+    q_hi, e0 = kin.ik(a_hi, mv.q, down=False, axis=down)
+    if e0 > 5:
+        raise ValueError(f"nudge start unreachable ({e0:.0f} mm)")
+    p1, e1 = line(a_hi, a_lo, q_hi, down, step_mm=6)
+    p2, e2 = line(a_lo, b_lo, p1[-1], down, step_mm=6)
+    p3, e3 = line(b_lo, b_lo + [0, 0, 70.0], p2[-1], down, step_mm=8)
+    if max(e1, e2, e3) > 6:
+        raise ValueError(f"no straight nudge path (err {max(e1, e2, e3):.0f} mm)")
+    step("nudge: above"); mv.move(q_hi, grip=GRIP_CLOSED + 2)
+    step("nudge: down");  mv.follow(p1[1:], grip=GRIP_CLOSED + 2, peak_deg_s=12)
+    step("nudge: push");  mv.follow(p2[1:], grip=GRIP_CLOSED + 2, peak_deg_s=10)
+    step("nudge: lift");  mv.follow(p3[1:], grip=GRIP_CLOSED + 2, peak_deg_s=20)
 
 
 MAX_GRASPS = 4

@@ -577,7 +577,11 @@ def g1_main():
         f_ = HERE / f"demo_skills_{a_}.json"
         if f_.exists():
             DEMOS[a_] = json.loads(f_.read_text())
-    print("demo grasps:", {a_: len(d_["demos"]) for a_, d_ in DEMOS.items()} or "none", flush=True)
+    # user 2026-11-22 (live 4): the left arm's level-jaw predictor grasp was right, the right arm's demo grasps all stopped
+    # short -> demo GRASPS are opt-in (CHAND_DEMO_GRASP=1); the demo DROP style stays on
+    DEMO_GRASP = os.environ.get("CHAND_DEMO_GRASP") == "1"
+    print("demo grasps:", ({a_: len(d_["demos"]) for a_, d_ in DEMOS.items()} or "none") if DEMO_GRASP else "off (predictor)",
+          "| demo drop style:", {a_: sorted(d_.get("drop_style", {})) for a_, d_ in DEMOS.items()}, flush=True)
 
     def demo_rank(a, o):
         d = DEMOS.get(a)
@@ -603,7 +607,7 @@ def g1_main():
     def g_rock(a, o):
         """Rock for the planner from the grasp predictor (perceive.grasp_candidates): try #k = number of failed tries
         on this object, so a miss is retried with the next-best grasp angle/point. Falls back to the mask centre."""
-        dms = demo_rank(a, o)
+        dms = demo_rank(a, o) if DEMO_GRASP else []
         if dms:                                                   # grasp like the user: k-th most similar demo
             k = info["failed"].get(o["tid"], 0) % len(dms)
             rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k, "demo": dms[k],
@@ -612,7 +616,10 @@ def g1_main():
             return rock
         A2 = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
         gs = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
-        k = info["failed"].get(o["tid"], 0) % len(gs) if gs else -1      # tries 1-4 -> grasp #1, #2, #3, #1
+        n_f = info["failed"].get(o["tid"], 0)
+        k = min(n_f // 2, min(len(gs), 2) - 1) if gs else -1   # user: 2 tries per option: #1,#1,#2,#2 (then nudge, #1)
+        if n_f >= 4 and gs:
+            k = 0
         rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k}
         if k < 0:
             rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
@@ -732,8 +739,10 @@ def g1_main():
             st["quit"] = True
 
     # ---------------------------------------------------------------- choosing work
-    MAX_TRIES, HARD_EXTRA = 4, 2     # user 2026-11-22: 4 tries (grasp #1,#2,#3,#1), then the object is HARD: skipped
-                                     # while anything else is left; at the end it gets HARD_EXTRA more tries
+    MAX_TRIES, HARD_EXTRA = 5, 2     # user 2026-11-22: grasp #1 x2, #2 x2, then the arm PUSHES the object to an easier
+                                     # spot and tries #1 once more (5 tries); then HARD: skipped while anything else is
+                                     # left; at the end HARD_EXTRA more tries
+    NUDGE_AFTER = 4
 
     def eligible(o, allow_hard=False):
         if rnd > 1 and not (o["verified"] and o["shape"] in SHAPE_BIN):
@@ -854,6 +863,25 @@ def g1_main():
                     execute.memory_put(o.get("shape") or "_other", res["shift_rt"], True, arm=a)
             else:
                 info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
+                if not DRY and info["failed"][o["tid"]] == NUDGE_AFTER:     # last option failed twice: move the object
+                    try:
+                        r_ = np.hypot(x, y); target = np.array([x, y]) * (240.0 / max(1.0, r_))
+                        execute.nudge_object(mv, cal[a], (x, y), target, step=lambda n: arms[a].update(status=f"{o['id']}: {n}"))
+                        rec["nudged"] = True
+                    except (ValueError, execute.Contact) as e_:
+                        rec["nudge_failed"] = str(e_)
+                        if isinstance(e_, execute.Contact):
+                            try: mv.back_off()
+                            except execute.Contact: pass
+                if not DRY:                                   # MISS: get out of the camera's way, then look again
+                    arms[a]["status"] = f"{o['id']}: missed -> clearing the view, re-looking"
+                    try:
+                        mv.move(arms[a]["rest"])
+                    except execute.Contact:
+                        pass
+                    t_clear = time.time()
+                    while time.time() - t_clear < 3.0 and getattr(world, "frame_t", 0) < t_clear + 0.2:
+                        time.sleep(0.1)                       # a SAM look taken with the arm out of the view
                 if info["failed"][o["tid"]] == MAX_TRIES:
                     print(f"  [{a}] {o['id']}: {MAX_TRIES} tries failed -> HARD, skipped until nothing else is left", flush=True)
         except execute.Contact as e:                  # GUARD: arm blocked -> it is frozen; back out the way it came
