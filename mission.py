@@ -679,13 +679,23 @@ def g1_main():
         return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"],
                 info["failed"].get(o["tid"], 0), info["style_pick"].get((a, o["tid"], info["failed"].get(o["tid"], 0))))
 
+    SEARCH_TANG_MM = (0.0, 12.0, -12.0, 24.0, -24.0, 0.0, 0.0)
+
+    def rt_for(a, o):
+        """LIVE ADJUST (user 2026-11-22): learned (radial, tangential) grasp shift for this arm + shape, plus a SEARCH
+        offset across the jaws for the n-th retry on this object (a missed side grasp = the object sat under one finger:
+        try 12 mm to one side, then the other, then 24). A binned grasp stores its shift -> later grasps start there."""
+        rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
+        n = info["failed"].get(o["tid"], 0)
+        return (float(rt[0]), float(rt[1]) + SEARCH_TANG_MM[min(n, len(SEARCH_TANG_MM) - 1)])
+
     def request_plan(a, o, bp):
         k = plan_key(a, o, bp)
         if k in plans or k in plan_futs:
             return k
         rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
         bx, by = target_mm(a, o, bp, rock, _dest(o, rnd))
-        rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
+        rt = rt_for(a, o)
         demo = rock.get("demo") is not None                 # demo grasps already carry height + offset: no memory/dz
         args = (k, rock, skill_for(rock), cal[a], (0.0, 0.0) if demo else execute.rt_to_world(rt, np.arctan2(y, x)),
                 0.0 if demo else execute.G1_DZ.get(o["size"], 0.0), (bx, by))
@@ -981,7 +991,7 @@ def g1_main():
         try:
             if plan is None:
                 arms[a]["status"] = f"plan {o['id']} -> {dest} bin"
-                rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
+                rt = rt_for(a, o)
                 shift = (0.0, 0.0) if rock.get("demo") is not None else execute.rt_to_world(rt, np.arctan2(y, x))
                 plan = execute.plan_pick(rock, sk, cal[a], shift=shift, dz=dz, bin_xy=(bx, by))
             rec["plan_s"] = round(time.time() - t_job, 2)
@@ -1085,6 +1095,11 @@ def g1_main():
                                              "binned": bool(ok)}) + "\n")
                 except Exception as e_:
                     print("  auto-calib point failed:", e_, flush=True)
+            if ok and not DRY and rock.get("demo") is None:
+                try:
+                    execute.memory_put(o.get("shape") or "_other", rt_for(a, o), True, arm=a)   # remember what worked
+                except Exception as e_:
+                    print("  shift memory failed:", e_, flush=True)
             if ok:
                 with lock:
                     info["binned"].append(o["id"]); info["points"] += o["points"] if rnd > 1 else perceive.POINTS.get((o.get("shape"), o["size"]), 0)
@@ -1223,6 +1238,26 @@ def g1_main():
     while st["pause"] and not st["quit"]:
         ui("SPACE = START (timer starts)"); time.sleep(0.05)
     info["t0"] = time.time(); idle_since = None
+    # PLAN FIRST (user 2026-11-22): know every bin's colour + side before moving, then say where each object goes
+    t_b = time.time()
+    def _ready():
+        o_, b_ = world.snapshot()
+        return len(b_) >= 4 and o_ and all(x["shape"] and (rnd == 1 or x["verified"]) for x in o_)
+    while not st["quit"] and time.time() - t_b < 12.0 and not _ready():
+        ui("looking: all 4 bins + every object's shape ..."); time.sleep(0.2)
+    objs0, bins0 = world.snapshot()
+    print("BINS: " + ", ".join(f"{c_} at px ({b_['u']:.0f},{b_['v']:.0f}) = {'RIGHT' if side('right', b_['u'], b_['v']) >= 0 else 'LEFT'} arm's side"
+                               for c_, b_ in sorted(bins0.items())) + (f"   MISSING: {sorted(set(SHAPE_BIN.values()) - set(bins0))}" if len(bins0) < 4 else ""), flush=True)
+    for o_ in sorted(objs0, key=lambda o_: o_["u"]):
+        dest_ = _dest(o_, rnd); b_ = bins0.get(dest_)
+        own = "right" if side("right", o_["u"], o_["v"]) >= 0 else "left"
+        if b_ is None:
+            how = f"-> {dest_} bin NOT SEEN (waits)"
+        else:
+            bside = "right" if side("right", b_["u"], b_["v"]) >= 0 else "left"
+            how = f"-> {dest_} bin: {own} arm drops it straight in" if bside == own else \
+                  f"-> {dest_} bin on the {bside} side: {own} arm HANDS IT OVER, then {bside} arm bins it"
+        print(f"  PLAN {o_['id']} ({o_.get('shape')}, {o_['size']}) on the {own} side {how}", flush=True)
     try:
         while not st["quit"]:
             ui()

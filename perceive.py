@@ -329,6 +329,8 @@ def confirm_shape(crop):
         return None, votes
     top = c.most_common(2)
     if len(top) > 1 and top[0][1] == top[1][1]:
+        if votes[0] and votes[0] == votes[1]:         # tie: the fast model's two answers decide (more accurate)
+            return votes[0], votes
         return None, votes
     return top[0][0], votes
 
@@ -621,7 +623,14 @@ class G1World:
                 two_one = (first == fs and sh == "other") or (sh == fs and first == "other" and fs not in (None, "other"))
                 if two_one and fs not in (None, "other"):
                     t["shape"] = fs
-                if agree or (two_one and fs not in (None, "other")):
+                # 4B as TIE-BREAKER (live 17 table: 8B says "pentagonal prism" x2 for the small red dodecahedron, the 4B
+                # says dodecahedron x2; bench 2026-11-22: 4B 56/56, 8B 52/56): the 4B asked again with the other
+                # wording; if it says the same real shape twice, it wins
+                if not two_one and fs not in (None, "other") and fs != first and sh == first:
+                    f2 = _ask_shape(crop, "json", FAST_URL)
+                    if f2 == fs:
+                        t["shape"] = fs; t["shape_src"] = "fast x2 over 8B"; two_one = True
+                if agree or (two_one and t["shape"] not in (None, "other")):
                     t["verified"] = True
                 elif t["asks"] < 3:
                     t.update(shape=None, shape_src="disagree", verified=False)   # re-asked on the next look
