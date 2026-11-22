@@ -14,8 +14,9 @@ J = [f"{j}.pos" for j in JOINTS]
 HZ = 50
 PEAK_DEG_S = 40.0      # fastest joint's peak speed
 KI = 0.04              # integral gain per tick (≈ 0.5 s time constant at 50 Hz)
-MAX_BIAS = 6.0         # deg (was 12: live run 2 2026-11-22 wound to 12 on shoulder_lift with the fingers ON the table;
-                       # normal gravity sag needed <= ~5 deg in the logs)
+MAX_BIAS = 12.0        # deg: gravity sag at full reach WITH an object needs ~10 deg (live run 10: the arm ended 10.5 deg low
+                       # with the bias stuck at a 6 deg limit -> carried the yellow cube ~5 cm too low and pushed the bin)
+MAX_BIAS_NEAR_TABLE = 6.0   # descend / grasp / close: pressing into the table wound the bias up to 12 (live run 2)
 INTEGRATE_FROM = 0.6   # start integrating once 60 % of the move is done (servo lag early on is not sag)
 
 
@@ -214,7 +215,9 @@ class Mover:
         """Sag integral with anti-windup: no growth on a joint that is pushing hard (load > BIAS_LOAD_MAX_PCT)."""
         grow = np.sign(inc) == np.sign(self.bias)
         inc = np.where((np.abs(self.load) > BIAS_LOAD_MAX_PCT) & (grow | (self.bias == 0)), 0.0, inc)
-        self.bias = np.clip(self.bias + inc, -MAX_BIAS, MAX_BIAS)
+        lim = getattr(self, "bias_limit", MAX_BIAS)
+        bound = np.maximum(lim, np.abs(self.bias) - 0.2)     # a lower limit eases in at 0.2 deg/tick (no jerk)
+        self.bias = np.clip(self.bias + inc, -bound, bound)
 
     def peak_report(self):
         pk = self.load_peak.copy(); self.load_peak[:] = 0
@@ -876,6 +879,7 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         mv.move(q_tr, grip=g_open)                   # leave the bin area high first (see transit_waypoint)
     mv.move(plan["q_pre"], grip=g_open)
     # (the wrist-camera jacobian self-calibration is no longer needed: depth/side come from Jev's 'where' choice)
+    mv.bias_limit = MAX_BIAS_NEAR_TABLE              # near the table: never wind up into it
     step("descend");  mv.follow(plan["descend"][1:], grip=g_open, peak_deg_s=25); mv.move(plan["q_grasp"], grip=g_open, settle_s=1.2)
     # (user, 04:55: the arms were in a perfect position and the camera servo moved them away -> NO camera
     #  corrections before the first grasps; all troubleshooting starts only after 3 simple grasps failed)
@@ -956,6 +960,7 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
                 print(f"  no steeper approach here: {e}", flush=True)
     gm = ff["pos"]
     held = ff["held"]
+    mv.bias_limit = MAX_BIAS                         # lifting / carrying an object: full sag compensation again
     step("lift");     mv.follow(plan["lift"][1:], peak_deg_s=25)
     pos, load, cur = mv.grip_sense()                   # still pushing back after lifting = did not slip out
     out["lifted"] = {"pos": round(pos, 1), "load": load, "cur": cur}
