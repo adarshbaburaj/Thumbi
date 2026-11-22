@@ -1,14 +1,14 @@
 {
  "A_px_to_mm": [
   [
-   0.07695513220791919,
-   0.9644970304028642,
-   18.448381305954864
+   -0.01432703260058279,
+   0.9578896714724714,
+   28.83461201745799
   ],
   [
-   0.915242595514063,
-   0.01851062699720944,
-   -105.49208459790825
+   0.9183604070044171,
+   0.11421270618514334,
+   -103.13819775148681
   ]
  ],
  "rock_height_mm": 30.0,
@@ -39,8 +39,8 @@
  "method": "selfcal (arm places cube, camera finds it)",
  "t": "2026-11-22 09:54:01",
  "camera_mm": [
-  462.6,
-  284.3,
+  432.110187110601,
+  328.8134753772903,
   496.8545454545455
  ],
  "camera_fit": {
@@ -53,10 +53,5 @@
   ],
   "flat_err_mm": 72.7,
   "t": "2026-11-22 09:58:31"
- },
- "pan_fix": {
-  "t": "2026-11-22 14:19",
-  "deg": -5.7,
-  "why": "live 17: aimed at the red dodecahedron (az 25.5) with +4.7 applied, landed on the green cylinder (az 35.9) -> true pan overshoot +5.7 deg since the mechanical fix; the +4.7 from live 16 had the wrong sign (photo blob was the red cube, not a grip)"
  }
 }
