@@ -848,7 +848,7 @@ def g1_main():
         if info["assist_req"] == a:
             info["assist_req"] = None                    # re-requested below only if this arm still wants a handover
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
-        cands = []
+        cands = []; want_assist = []
         allow_hard = not any(eligible(o) for o in objs)     # hard objects only once nothing else is left
         for o in objs:
             if not eligible(o, allow_hard) or any(o["tid"] == c["tid"] for c in other):
@@ -871,25 +871,22 @@ def g1_main():
                 reach_b = execute.REACH_MM[0] <= np.hypot(*to_mm(b_arm, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))) <= execute.REACH_MM[1]
                 s_o = side(a, o["u"], o["v"]); own_bin = side(a, b["u"], b["v"]) >= 0
                 if own_bin and s_o < 0:
-                    if reach_b and -s_o >= MID_MARGIN_PX:
-                        continue                               # deep in the other arm's area: it hands it over
-                    cross = True
+                    if reach_b and handoff_spot(b_arm, a, objs, bins) is not None:
+                        continue                               # live 14: the owner of that side hands it over
+                    cross = True                               # (far reach across the border missed by ~35 mm)
                 elif not own_bin:
                     if s_o < 0 or arms[b_arm]["claim"] is not None and arms[b_arm]["claim"]["tid"] == o["tid"]:
                         continue
-                    if reach_b and s_o < MID_MARGIN_PX:
-                        continue                               # next to the border: the other arm reaches over for it
                     hp = handoff_spot(a, b_arm, objs, bins)
                     if hp is None:
-                        continue
+                        continue                               # no free spot: the other arm reaches over for it
                     bp, handoff = hp, True
                 if (handoff or cross) and not (arms[b_arm]["job"] is None and arms[b_arm]["at_rest"]):
+                    # live 14 (user): both arms must work in parallel -> a handover is only asked for once this arm
+                    # has nothing on its own side left (decided after the loop)
                     t_req = info["assist_since"].setdefault(o["tid"], time.time())
-                    if arms[a]["job"] is None and time.time() - t_req < ASSIST_WAIT_S:   # never block the other arm forever
-                        if info.get("assist_said") != o["tid"]:
-                            info["assist_said"] = o["tid"]
-                            print(f"  ASSIST: {a} {'hands over' if handoff else 'reaches across for'} {o['id']} -> {b_arm} goes home first", flush=True)
-                        info["assist_req"] = a
+                    if arms[a]["job"] is None and time.time() - t_req < ASSIST_WAIT_S + 240:
+                        want_assist.append((o, handoff))
                     continue
             info["cross"][(a, o["tid"])] = cross
             if not handoff:
@@ -904,6 +901,8 @@ def g1_main():
                 continue
             cost = r + np.hypot(bx - x, by - y) + (150 if side(a, o["u"], o["v"]) < 0 else 0)
             score = (o["points"] if rnd > 1 else (2 if o["size"] == "large" else 1)) * 1000 - cost
+            if handoff or cross:
+                score -= 10000                         # own-side work first; handovers when nothing else is left
             cands.append((score, o, bp))
         cands.sort(key=lambda c: -c[0])
         for score, o, bp in cands[:8]:                  # plans ahead for the 8 best, in the background
@@ -911,7 +910,17 @@ def g1_main():
         for score, o, bp in cands:
             got = plans.get(plan_key(a, o, bp))
             if got is not None and got[0] is not None:
+                if score < -5000 and want_assist:
+                    break                              # a normal-priority handover is waiting: ask for it below
                 return score, o, bp, got[0]
+        normal_left = any(s_ > -5000 for s_, _, _ in cands)
+        if want_assist and not normal_left and arms[a]["job"] is None:
+            o_, ho_ = want_assist[0]
+            if info.get("assist_said") != o_["tid"]:
+                info["assist_said"] = o_["tid"]
+                b_ = next(n_ for n_ in names if n_ != a)
+                print(f"  ASSIST: {a} has only {o_['id']} left ({'handover' if ho_ else 'reach across'}) -> {b_} finishes, then waits at home", flush=True)
+            info["assist_req"] = a
         return None
 
     # ---------------------------------------------------------------- one job (arm thread)
