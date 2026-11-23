@@ -520,6 +520,8 @@ def grasp_zone(img, colour, save=None):
 
 
 LOW_SIDE_MIN_R_MM = 225.0   # low side grasp only plannable this far out (offline IK check 2026-11-22)
+APPROACH_CLEAR_MM = {"tilted": 70.0, "low_side": 100.0}   # corridor length the hand sweeps low, from the arm's side
+JAW_SPAN_MM = 75.0                                        # open jaws incl. fingers, across the approach
 NEAR_BIN_PX = 45       # objects this close to a bin outline: no tilted (side) grasp
 NEAR_TIP_PX = 8        # planned fingertips this close to / inside a bin outline: do not descend
 MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it) need the shared-zone lock (70 -> 100,
@@ -655,6 +657,46 @@ def g1_main():
         sk["gripper"]["open"] = max(15.0, dm["gripper_open"] - 8.0)     # pick_place opens to open + 8 (= the user's)
         return sk
 
+    def mm_to_px(a, xy):
+        """Arm mm (table height) -> top-image px: inverse of the flat calibration (+ the auto correction)."""
+        c_ = cal[a]; p_ = np.array([xy[0], xy[1], 1.0])
+        if c_.get("auto_corr") is not None:
+            C_ = np.vstack([np.asarray(c_["auto_corr"], float), [0, 0, 1]]); p_ = np.linalg.solve(C_, p_)
+        A_ = np.vstack([np.asarray(c_["A_px_to_mm"], float), [0, 0, 1]])
+        return np.linalg.solve(A_, p_)[:2]
+
+    def footprint_mm(a, o, style, close_dir=None):
+        """Where the gripper goes for this grasp style (arm mm, table height): polygons."""
+        x_, y_ = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
+        c_ = np.array([x_, y_]); u_ = c_ / max(1e-6, np.linalg.norm(c_)); t_ = np.array([-u_[1], u_[0]])
+        def rect(cen, ax, half_len, half_wid):
+            n_ = np.array([-ax[1], ax[0]])
+            return [cen + sx * half_len * ax + sy * half_wid * n_ for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        if style in ("tilted", "low_side"):          # comes in low from the arm's side: a corridor towards the base
+            L_ = APPROACH_CLEAR_MM[style]
+            return [rect(c_ - u_ * (L_ / 2 - 8), u_, L_ / 2, JAW_SPAN_MM / 2)]
+        n_ = np.asarray(close_dir if close_dir is not None else t_, float); n_ /= max(1e-6, np.linalg.norm(n_))
+        h_ = OBJ_W_MM.get(o["size"], 30.0) / 2 + 12.0  # the two fingertips land beside the object
+        return [rect(c_ + s_ * h_ * n_, n_, 11.0, 14.0) for s_ in (-1, 1)]
+
+    def approach_clear(a, o, style, close_dir=None):
+        """(clear?, what it would hit): the style's footprint vs every OTHER object and bin in the top view."""
+        objs_, bins_ = world.snapshot()
+        fp = np.zeros((480, 640), np.uint8)
+        for poly in footprint_mm(a, o, style, close_dir):
+            cv2.fillPoly(fp, [np.round([mm_to_px(a, q) for q in poly]).astype(np.int32)], 1)
+        for o2 in objs_:
+            if o2.get("tid") == o.get("tid") or o2.get("contour") is None:
+                continue
+            m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(o2["contour"], np.int32)], -1, 1, -1)
+            if (cv2.dilate(m2, np.ones((7, 7), np.uint8)) & fp).sum() > 15:
+                return False, o2.get("id", "object")
+        for cb, bn in bins_.items():
+            m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(bn["contour"], np.int32)], -1, 1, -1)
+            if (m2 & fp).sum() > 15:
+                return False, f"{cb} bin"
+        return True, None
+
     def g_rock(a, o):
         """Rock for the planner from the grasp predictor (perceive.grasp_candidates): try #k = number of failed tries
         on this object, so a miss is retried with the next-best grasp angle/point. Falls back to the mask centre."""
@@ -673,7 +715,24 @@ def g1_main():
             near_bin = any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(o["u"]), float(o["v"])), True) > -NEAR_BIN_PX
                            for bn in bins_.values())
             r_o = float(np.hypot(*to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))))
-            allowed = [st for st in grasp_brain.STYLES if not (near_bin and st in ("tilted", "low_side"))   # live 12: a side grasp
+            # CLEARANCE (user 2026-11-23: "a lower-angle grasp might hit other objects"): drop every style whose
+            # gripper footprint in the top view overlaps another object or a bin; none clear -> a failed try
+            A2_ = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
+            gs_ = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2_ @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
+            def cd_(k):
+                if len(gs_) > k:
+                    n_ = A2_ @ np.array(gs_[k]["close_dir_px"]); return n_ / max(1e-6, np.linalg.norm(n_))
+                return None
+            blocked = {}
+            for st in grasp_brain.STYLES:
+                ok_, hit_ = approach_clear(a, o, st, cd_(1 if st == "vertical_2" else 0) if st.startswith("vertical") else None)
+                if not ok_:
+                    blocked[st] = hit_
+            if blocked:
+                print(f"  [{a}] {o['id']}: styles blocked {blocked}", flush=True)
+            if len(blocked) == len(grasp_brain.STYLES):
+                raise ValueError(f"crowded: every grasp style would hit something {blocked}")
+            allowed = [st for st in grasp_brain.STYLES if st not in blocked and not (near_bin and st in ("tilted", "low_side"))   # live 12: a side grasp
                        and not (st == "low_side" and r_o < LOW_SIDE_MIN_R_MM)]   # low grasp folds the arm closer in
             info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"],              # next to the green bin
                                                     tried=info["styles"].get(o["tid"], {}), allowed=allowed)   # landed on it
