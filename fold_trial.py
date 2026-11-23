@@ -22,7 +22,12 @@ import kin, execute, perceive, cams, two_arm
 
 HERE = Path(__file__).parent
 DRY = "--dry" in sys.argv
-FROM_FAR = "--from-near" not in sys.argv   # default: grab the FAR corners (user: easier), fold toward the bases
+SCOOP = "--side-pinch" not in sys.argv    # default (user 2026-11-23): FIXED jaw = spatula slid under the NEAR edge, moving jaw closes on top
+FROM_FAR = (not SCOOP) and "--from-near" not in sys.argv   # side pinch: grab the FAR corners (user: easier)
+SCOOP_IN_MM = 40.0               # along the near edge, this far in from the side corner
+SCOOP_BEFORE_MM, SCOOP_PAST_MM = 15.0, 22.0   # fixed fingertip starts this far before the edge (bare table), slides this far under it
+SCOOP_TILTS = (30, 25, 35, 20)   # tool tilted OUTWARD; 5-DOF arm can only tilt radially (IK check: 25 deg ok from r 170, 35 from 190)
+SCOOP_STEP_MM = 2.0
 GRASP_TEST = "--grasp-test" in sys.argv   # pinch, lift 40 mm, photo, put back, release: no fold
 TEST_LIFT_MM = 40.0
 LO, HI = 120.0, 440.0            # reach at table level (kin check 2026-11-22: vertical 120-320, tilted to 440)
@@ -109,6 +114,25 @@ def px_of(arm, cal, xy, z_above=0.0):
     return best[1], best[2]
 
 
+def ik_scoop(arm, cal, xy, z_above, tilt, seed):
+    """Tool tilted OUTWARD by `tilt`, jaw line in the radial plane with the FIXED finger (kin tip) lowest/inward and the
+    moving finger above/outward -> the fixed jaw works as a spatula sliding outward along the table."""
+    tz = execute.table_z(cal[arm]); u = np.asarray(xy, float) / np.linalg.norm(xy); th = np.radians(tilt)
+    ax = np.array([u[0] * np.sin(th), u[1] * np.sin(th), -np.cos(th)])
+    xt = np.array([-u[0] * np.cos(th), -u[1] * np.cos(th), -np.sin(th)])
+    p = np.array([xy[0], xy[1], tz + z_above]); q = np.array(seed, float)
+    q, e = kin.ik(p, q, down=False, axis=ax)
+    for _ in range(3):
+        best = (-9.0, q[4])
+        for r in np.arange(-150.0, 150.0, 2.0):
+            qq = q.copy(); qq[4] = r; c = float(kin.fk(qq)[:3, 0] @ xt)
+            if c > best[0]:
+                best = (c, r)
+        q[4] = best[1]; q, e = kin.ik(p, q, down=False, axis=ax)
+    al = float(kin.fk(q)[:3, 0] @ xt)
+    return (q, ax) if (e < 3.0 and al > 0.95) else (None, ax)
+
+
 def roll_signed(seed, x_dir):
     """Wrist roll putting the tool x axis (fixed finger -> away from the moving one) along +x_dir, jaws level."""
     n = np.asarray(x_dir, float)[:2]; n /= max(1e-9, np.linalg.norm(n))
@@ -170,6 +194,53 @@ def main():
           f"{plan['b']} arm {np.round(plan['Pb']).tolist()} -> {np.round(plan['Qb']).tolist()} mm, reach {plan['reach']}", flush=True)
     seed = np.array(skill["grasp"]["q_deg"], float)
     jobs = {}
+
+    def walk_edge(arm, inside, d):
+        """From a point inside the cloth walk along unit d (1 mm steps) until the cloth mask ends -> edge point (mm)."""
+        for k in range(120):
+            pt = inside + k * d; u, v = px_of(arm, cal, pt, 2.0)
+            if not (0 <= v < mask.shape[0] and 0 <= u < mask.shape[1]) or mask[v, u] == 0:
+                return pt
+        return None
+
+    def scoop_job(arm, C, T, m, sn, seed):
+        g_fit = C - SCOOP_IN_MM * sn                        # on the near edge, SCOOP_IN_MM in from the side corner
+        E = walk_edge(arm, g_fit + 40.0 * m, -m)            # the REAL near edge there
+        if E is None:
+            raise ValueError(f"{arm}: near edge not found in the cloth mask")
+        u = E / np.linalg.norm(E)
+        S, F = E - SCOOP_BEFORE_MM * u, E + SCOOP_PAST_MM * u
+        L = float((T - C) @ m)
+        Pl = E + (L - 15.0) * m                             # the held strip lands just inside the far edge
+        sd = seed.copy(); sd[0] = -np.degrees(np.arctan2(S[1], S[0]))
+        for t in SCOOP_TILTS:
+            q_hover, ax = ik_scoop(arm, cal, S, HOVER_MM, t, sd)
+            if q_hover is None: continue
+            # the slide runs at table height: every step from S to F must be reachable there too
+            q_chk, ok = q_hover, True
+            for f in np.linspace(0, 1, 6):
+                q_chk, _ = ik_scoop(arm, cal, S + f * (F - S), 1.0, t, q_chk)
+                if q_chk is None:
+                    ok = False; break
+            if not ok:
+                print(f"  {arm}: tilt {t}: slide start r {np.hypot(*S):.0f} not reachable at table height", flush=True)
+                continue
+            q_end, _ = ik_scoop(arm, cal, F, 1.0, t, q_hover)
+            q_up, _ = ik_scoop(arm, cal, F, LIFT_MM, t, q_end if q_end is not None else q_hover)
+            q_carry, _ = ik_scoop(arm, cal, Pl, LIFT_MM, t, q_up if q_up is not None else q_hover)
+            q_place, _ = ik_scoop(arm, cal, Pl, PLACE_MM, t, q_carry if q_carry is not None else q_hover)
+            if any(x is None for x in (q_end, q_up, q_carry, q_place)):
+                continue
+            for pt, col in ((S, (0, 255, 0)), (F, (255, 0, 255)), (Pl, (0, 160, 255))):
+                cv2.circle(vis, px_of(arm, cal, pt, 2.0), 6, col, -1)
+            cv2.line(vis, px_of(arm, cal, S, 2.0), px_of(arm, cal, F, 2.0), (255, 0, 255), 2)
+            cv2.imwrite(str(OUT / "fold_plan.jpg"), vis)
+            print(f"  {arm}: SCOOP tilt {t} deg, fixed fingertip slides r {np.hypot(*S):.0f} -> {np.hypot(*F):.0f} mm "
+                  f"under the near edge (r {np.hypot(*E):.0f}), lays it at r {np.hypot(*Pl):.0f}", flush=True)
+            return dict(scoop=True, P=S, F=F, Q=Pl, u=u, tilt=t, ax=ax, q_hover=q_hover, q_up=q_up, q_carry=q_carry,
+                        q_place=q_place, close=None, sink=0.0)
+        raise ValueError(f"{arm}: no scoop pose: near edge at r {np.hypot(*E):.0f} mm is too close to the base "
+                         f"(needs >= ~185 mm) -> slide the cloth ~{max(0, 185 - np.hypot(*E)):.0f} mm away from the arms")
     for arm, P, Q in ((plan["a"], plan["Pa"], plan["Qa"]), (plan["b"], plan["Pb"], plan["Qb"])):
         # SIDE-EDGE PINCH (2026-11-23): flat cloth slips out of jaws closing on its top. Fixed finger (kin tip) goes
         # EDGE_OUT_MM outside the side edge, EDGE_IN_MM along it from the corner; the moving finger lies on the cloth
@@ -177,6 +248,9 @@ def main():
         C, T, cen = plan["raw"][arm]
         m = (T - C) / np.linalg.norm(T - C)                 # fold direction (carried corner -> target corner)
         sn = np.array([-m[1], m[0]]); sn = sn if sn @ (C - cen) > 0 else -sn   # side edge outward normal
+        if SCOOP:
+            jobs[arm] = scoop_job(arm, C, T, m, sn, seed)
+            continue
         # the 4-corner fit is +-15 mm off on a crumpled edge: find the REAL edge in the cloth mask at this spot, walking
         # outward from 40 mm inside until the mask ends
         def real_edge(on_fit):                              # walk outward from 40 mm inside until the cloth mask ends
@@ -271,7 +345,8 @@ def main():
             z -= 2.0
         if z is None:                                      # blocked: stay where it is, report, no grasp at a bad height
             return "blocked"
-        z_g = max(contact - PINCH_SINK_MM, TOUCH_FLOOR_MM) if contact is not None else TOUCH_FLOOR_MM
+        z_g = max(contact - J.get("sink", PINCH_SINK_MM), TOUCH_FLOOR_MM) if contact is not None else TOUCH_FLOOR_MM
+        J["z_touch"] = z_g
         q, _ = kin.ik(np.array([J["P"][0], J["P"][1], tz + z_g]), mv.q, down=False, axis=J["ax"])
         mv.move(q, settle_s=0.3)
         return contact
@@ -285,7 +360,23 @@ def main():
             if c == "blocked":                         # something in the way: both arms abort (barrier) and go home
                 bar.abort(); mv.move(J["q_up"]); return
             print(f"  [{arm}] table felt at {c} mm (nominal 0)", flush=True)
-            g = mv.grasp_ff(execute.GRIP_CLOSED)
+            if J.get("scoop"):
+                # slide the fixed jaw outward along the table under the edge; the moving jaw closes gradually on the way
+                tz = execute.table_z(cal[arm]); n = int(np.ceil(np.linalg.norm(J["F"] - J["P"]) / SCOOP_STEP_MM))
+                for k in range(1, n + 1):
+                    f = k / n; xy = J["P"] + f * (J["F"] - J["P"])
+                    q, e = kin.ik(np.array([xy[0], xy[1], tz + J["z_touch"]]), mv.q, down=False, axis=J["ax"])
+                    if e > 3.0:
+                        print(f"  [{arm}] slide step {k}: no IK ({e:.0f} mm) -> stop sliding here", flush=True); break
+                    g_cmd = 55.0 if f < 0.5 else 55.0 - (f - 0.5) / 0.5 * 25.0       # 55 -> 30 over the second half
+                    mv.move(q, grip=g_cmd, settle_s=0.08)
+                    lag = float(np.abs(q - mv.read())[1:4].max())
+                    if lag > 6.0:
+                        print(f"  [{arm}] slide stopped at {f*100:.0f}%: pushing something (lag {lag:.1f} deg)", flush=True)
+                        break
+                print(f"  [{arm}] scoop slide done: {np.linalg.norm(xy - J['P']):.0f} mm", flush=True)
+                J["P"] = xy                                   # grasp-test lift/put-back happen here
+            g = mv.grasp_ff(execute.GRIP_CLOSED, deg_s=12.0) if J.get("scoop") else mv.grasp_ff(execute.GRIP_CLOSED)
             log[arm]["grip"] = {k: (round(float(v), 2) if isinstance(v, (int, float, np.floating)) else v)
                                 for k, v in g.items() if k != "trace"}
             print(f"  [{arm}] pinch: contact {g.get('contact')}  jaw pos {g.get('pos')}  held {g.get('held')}", flush=True)
@@ -317,8 +408,12 @@ def main():
             bar.wait(timeout=60)
             mv.move(J["q_place"], settle_s=0.3)
             mv.gripper(55.0, wait=0.4)
-            q_off, _, _ = ik_down(arm, cal, J["Q"], LIFT_MM, J["q_place"], J["close"])
-            mv.move(q_off)
+            if J.get("scoop"):
+                q_off, _ = ik_scoop(arm, cal, J["Q"], LIFT_MM, J["tilt"], J["q_place"])
+            else:
+                q_off, _, _ = ik_down(arm, cal, J["Q"], LIFT_MM, J["q_place"], J["close"])
+            if q_off is not None:
+                mv.move(q_off)
         finally:
             try:
                 execute.go_home_safe(mv, mv.rest, cal[arm])
