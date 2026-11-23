@@ -30,6 +30,10 @@ ap.add_argument("--bowl-h", type=float, default=80.0, help="bowl rim height abov
 ap.add_argument("--arm", choices=("right", "left"), default=None, help="pouring arm (default: nearer the container)")
 ap.add_argument("--tilt", type=float, default=75.0, help="pour tilt, deg")
 ap.add_argument("--hold-s", type=float, default=2.0, help="seconds held tipped over the bowl")
+ap.add_argument("--cup-h", type=float, default=150.0, help="upright container height, mm (rulebook 150)")
+ap.add_argument("--cup-d", type=float, default=None, help="upright container diameter, mm (default: measured from the camera)")
+ap.add_argument("--pose", choices=("auto", "upright", "lying"), default="auto", help="override the camera's upright/lying call")
+ap.add_argument("--roll", type=float, default=100.0, help="upright pour: wrist roll, deg (tips the cup sideways)")
 A = ap.parse_args()
 
 BOWL_PROMPT = {"bowl": 0.30}
@@ -38,6 +42,11 @@ BOWL_MIN_PX, CUP_AREA_PX = 8000, (1200, 15000)
 UPRIGHT_ASPECT = 1.3            # top view of an upright cylinder is a circle; a lying one is ~2:1
 POUR_IN_MM = 55.0               # pour point this far inside the rim, towards the bowl centre
 CLEAR_MM = 45.0                 # the held object's lowest point stays this far above the rim
+SIDE_TILT_DEG = 70.0            # upright cup: tool this far from vertical (execute low-side grasp)
+GRIP_FRAC = 0.35                # grip the cup at this share of its height
+JAW_MAX_MM = 55.0               # widest object the open jaws take (mission.JAW_MAX_MM)
+JAW_OPEN_FOR_CUP = 40.0         # gripper % before closing on a cup (pick_place opens to open + 8)
+POUR_MARGIN_MM = 25.0           # cup mouth at least this far inside the bowl rim when tipped
 HANG_MM = {"lying": 35.0, "upright": 120.0}   # how far the object hangs below the fixed fingertip when held
 OBJ_TOP_MM = {"lying": 45.0, "upright": 150.0}
 
@@ -88,8 +97,127 @@ def bowl_geometry(bowl, cal, tz, rim_h):
     return centre, rad, pts
 
 
+cal_all = {}
+
+
+def px_of(xy, z, c_, TZ):
+    best_ = None
+    for step in (16, 4, 1):
+        us = range(0, 640, step) if best_ is None else range(best_[1] - 2 * step, best_[1] + 2 * step + 1, step)
+        vs = range(0, 480, step) if best_ is None else range(best_[2] - 2 * step, best_[2] + 2 * step + 1, step)
+        for u in us:
+            for v in vs:
+                dd = np.hypot(*(np.array(perceive.to_mm_z(u, v, TZ + z, c_)) - xy))
+                if best_ is None or dd < best_[0]:
+                    best_ = (dd, u, v)
+    return best_[1], best_[2]
+
+
+def plan_upright(img, vis, bowl, cup, cal, tz, skill):
+    """COMPETITION CASE: upright cup. Low side grasp (tool ~70 deg from vertical, coming in from the arm's side, jaws
+    level around the cup body at GRIP_FRAC of its height), carry keeping the SAME tool tilt (so the cup stays upright),
+    pour by WRIST ROLL (rolls about the near-horizontal tool axis -> the cup tips sideways), then back."""
+    H = A.cup_h
+    r_of = {a: float(np.hypot(*perceive.to_mm_z(cup["u"], cup["v"], tz[a] + H, cal[a]))) for a in cal}
+    arm = A.arm or min(r_of, key=r_of.get)
+    c_, TZ = cal[arm], tz[arm]
+    # the camera sees the TOP rim: its centre and size at height H
+    (uc, vc), rad_px = cv2.minEnclosingCircle(cup["contour"])
+    cxy = np.array(perceive.to_mm_z(uc, vc, TZ + H, c_))
+    D = A.cup_d or float(np.linalg.norm(np.array(perceive.to_mm_z(uc + rad_px, vc, TZ + H, c_)) - cxy) * 2)
+    grip_h = min(max(20.0, GRIP_FRAC * H), H - 20.0)
+    rock = {"shape": "cylinder", "id": "pour_cup", "size": "large", "style": "low_side", "grasp": {"style": "low_side"},
+            "x_mm": float(cxy[0]), "y_mm": float(cxy[1]), "approach_tilt_deg": SIDE_TILT_DEG, "width_mm": D, "grip_h_mm": grip_h}
+    print(f"cup: centre {np.round(cxy).tolist()} mm (r {np.hypot(*cxy):.0f}), diameter {D:.0f} mm, height {H:.0f}, grip at {grip_h:.0f} mm", flush=True)
+    if D > JAW_MAX_MM:
+        print(f"WARNING: cup {D:.0f} mm is wider than the open jaws (~{JAW_MAX_MM:.0f} mm): grip where it is narrower or "
+              f"use wider fingers", flush=True)
+    sk = json.loads(json.dumps(skill)); sk["gripper"]["open"] = max(sk["gripper"]["open"], JAW_OPEN_FOR_CUP)
+    try:
+        plan = execute.plan_pick(rock, sk, c_)
+    except ValueError as e:
+        print(f"STOP: no side grasp: {e}"); cv2.imwrite(str(OUT / "pour_plan.jpg"), vis); return None
+    Tg = kin.fk(plan["q_grasp"]); tip0 = Tg[:3, 3]; Rg = Tg[:3, :3]
+    cup_c = np.array([cxy[0], cxy[1], TZ])                       # bottom centre
+    mouth_t = Rg.T @ (cup_c + [0, 0, H] - tip0)                  # cup mouth and bottom in the tool frame (rigid grasp)
+    bottom_t = Rg.T @ (cup_c - tip0)
+    tool_off = tip0 - cup_c                                      # tip relative to the cup bottom centre (world, at grasp az)
+    az0 = np.arctan2(cxy[1], cxy[0])
+    centre, rad, rim = bowl_geometry(bowl, c_, TZ, A.bowl_h)
+
+    def tool_axis(xy):
+        u = np.asarray(xy) / np.linalg.norm(xy); t = np.radians(SIDE_TILT_DEG)
+        return np.array([u[0] * np.sin(t), u[1] * np.sin(t), -np.cos(t)])
+
+    def tip_for(cup_xy, z_bottom):                               # where the tip goes to put the cup bottom at cup_xy, z
+        d = np.arctan2(cup_xy[1], cup_xy[0]) - az0; c, s_ = np.cos(d), np.sin(d)
+        o = np.array([c * tool_off[0] - s_ * tool_off[1], s_ * tool_off[0] + c * tool_off[1], tool_off[2]])
+        return np.array([cup_xy[0], cup_xy[1], TZ + z_bottom]) + o
+
+    def ik_line(p0, p1, seed, n):                                # straight line, tool tilt kept (cup stays upright)
+        out, q_ = [], np.array(seed, float)
+        for f_ in np.linspace(0, 1, n)[1:]:
+            p_ = p0 + f_ * (p1 - p0)
+            q_, e_ = kin.ik(p_, q_, down=False, axis=tool_axis(p_[:2]))
+            if e_ > 4.0 or np.abs(q_ - (out[-1] if out else seed)).max() > 25:
+                return None
+            out.append(q_.copy())
+        return np.array(out)
+
+    z_b = A.bowl_h + CLEAR_MM                                    # cup bottom this high while carrying / pouring
+    p_lift = kin.fk_xyz(plan["q_lift"])
+    cands = []
+    for p_ in rim[:: max(1, len(rim) // 60)]:                    # cup centre outside-to-inside along the rim
+        for k in (-0.6, -0.3, 0.0, 0.3):                         # (in cup diameters: just outside .. just inside)
+            spot = p_ + (p_ - centre) / np.linalg.norm(p_ - centre) * (-k * D)
+            cands.append(spot)
+    cands.sort(key=lambda p_: np.hypot(*p_))
+    best = None
+    for spot in cands[:120]:
+        tip = tip_for(spot, z_b)
+        q_o, e = kin.ik(tip, plan["q_lift"], down=False, axis=tool_axis(spot))
+        if e > 4.0:
+            continue
+        for sgn in (1, -1):
+            q_p = q_o.copy(); q_p[4] += sgn * A.roll
+            lo, hi = np.rad2deg(kin.LIMITS["wrist_roll"])
+            if not lo + 3 <= q_p[4] <= hi - 3:
+                continue
+            Tp = kin.fk(q_p); mouth = Tp[:3, 3] + Tp[:3, :3] @ mouth_t; bot = Tp[:3, 3] + Tp[:3, :3] @ bottom_t
+            dc = float(np.linalg.norm(mouth[:2] - centre))
+            if dc > rad - POUR_MARGIN_MM or mouth[2] - TZ < A.bowl_h + 5 or bot[2] - TZ < A.bowl_h + 5:
+                continue
+            if best is None or dc < best[0]:
+                best = (dc, spot, q_o, sgn, q_p, mouth)
+        if best is not None and best[0] < rad * 0.6:
+            break
+    if best is None:
+        cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
+        print(f"STOP: no reachable spot by the bowl where a {A.roll:.0f} deg roll tips the cup mouth over the bowl"); return None
+    dc, spot, q_o, sgn, q_p, mouth = best
+    top = np.array([p_lift[0], p_lift[1], tip_for(spot, z_b)[2]])
+    rise = ik_line(p_lift, top, plan["q_lift"], 8)
+    across = ik_line(top, tip_for(spot, z_b), rise[-1], 14) if rise is not None else None
+    if rise is None or across is None:
+        cv2.imwrite(str(OUT / "pour_plan.jpg"), vis); print("STOP: no straight up-then-level carry keeping the cup upright"); return None
+    q_over = across[-1].copy()
+    path = np.array([q_over + (q_p - q_over) * f_ for f_ in np.linspace(0, 1, 14)])
+    cv2.circle(vis, px_of(spot, A.bowl_h, c_, TZ), 8, (0, 165, 255), -1)
+    cv2.circle(vis, px_of(mouth[:2], A.bowl_h, c_, TZ), 6, (255, 0, 255), -1)
+    cv2.circle(vis, (int(uc), int(vc)), int(rad_px), (0, 255, 0), 2)
+    cv2.putText(vis, f"{arm} arm: side grasp at {grip_h:.0f} mm, roll {sgn * A.roll:+.0f} deg", (10, 470), 0, 0.5, (0, 0, 0), 2)
+    cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
+    print(f"POUR PLAN (upright): {arm} arm side-grasps the cup at {grip_h:.0f} mm; carries it upright (bottom {z_b:.0f} mm) "
+          f"to {np.round(spot).tolist()}; rolls {sgn * A.roll:+.0f} deg -> mouth {dc:.0f} mm from the bowl centre "
+          f"(bowl radius {rad:.0f}), {mouth[2] - TZ:.0f} mm high", flush=True)
+    return dict(arm=arm, plan=plan, skill=sk, rise=rise, across=across, q_over=q_over, pour_path=path, put_back="backout",
+                log={"arm": arm, "pose": "upright", "cup_xy": cxy.tolist(), "cup_d": D, "grip_h": grip_h,
+                     "spot": spot.tolist(), "roll": sgn * A.roll}, what=f"wrist roll {sgn * A.roll:+.0f} deg")
+
+
 def main():
     cal = {"right": json.loads((HERE / "calib.json").read_text()), "left": json.loads((HERE / "calib_left.json").read_text())}
+    cal_all.update(cal)
     skill = json.loads((HERE / "skill.json").read_text())
     cam = cams.Cams.start(("top",)); atexit.register(cam.stop)
     img = cam.fresh("top", settle_frames=4)
@@ -102,10 +230,15 @@ def main():
     if cup is None:
         cv2.imwrite(str(OUT / "pour_plan.jpg"), vis); print(f"STOP: {why} (picture logs/pour/pour_plan.jpg)"); return
     cv2.drawContours(vis, [cup["contour"]], -1, (0, 0, 255), 2)
+    if A.pose != "auto":
+        cup["pose"] = A.pose
     print(f"container: '{cup['prompt']}' score {cup['score']} at px ({cup['u']:.0f},{cup['v']:.0f}), aspect {cup['aspect']} -> {cup['pose'].upper()}", flush=True)
+    tz = {a: execute.table_z(cal[a]) for a in cal}
     if cup["pose"] == "upright":
-        cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
-        print("STOP: upright container = the competition case; its side grasp + roll pour is not built yet"); return
+        J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
+        if J is None:
+            return
+        return run_live(J, cam)
 
     # which arm pours: the nearer one (both cals map the same pixel)
     tz = {a: execute.table_z(cal[a]) for a in cal}
@@ -199,9 +332,17 @@ def main():
           f"{np.round(centre).tolist()} radius {rad:.0f} mm; pours at {np.round(pour_xy).tolist()} tip {z_over:.0f} mm over "
           f"the table; wrist flex {sgn * A.tilt:+.0f} deg -> tip at {np.round(p_tip[:2]).tolist()} {p_tip[2] - TZ:.0f} mm", flush=True)
     print(f"  {other} arm: stays at rest (bowl holding comes next: the rules need it for full credit)", flush=True)
+    path = np.array([q_over + (q_tip - q_over) * f_ for f_ in np.linspace(0, 1, 12)])
+    J = dict(arm=arm, plan=plan, skill=skill, rise=rise, across=across, q_over=q_over, pour_path=path,
+             put_back="lift", log={"arm": arm, "pose": "lying", "src": src.tolist(), "pour_xy": pour_xy.tolist(),
+                                   "z_over": z_over, "tilt": sgn * A.tilt}, what=f"wrist flex {sgn * A.tilt:+.0f} deg")
+    return run_live(J, cam)
+
+
+def run_live(J, cam):
+    arm, plan, skill = J["arm"], J["plan"], J["skill"]
     if A.dry:
         print("DRY: plan OK, no motion. Picture: logs/pour/pour_plan.jpg"); return
-
     import tkinter as tk
     root = tk.Tk(); root.title("POUR TRIAL - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=60, height=4); lab.pack()
     st = {"go": False, "quit": False, "end": False}
@@ -215,24 +356,29 @@ def main():
         return
     f = two_arm.connect(arm); execute.boost_gripper(f); execute.smooth_servos(f)
     mv = execute.Mover(f, lambda: st["quit"], name=arm)
-    log = {"arm": arm, "plan": {"src": src.tolist(), "pour_xy": pour_xy.tolist(), "z_over": z_over, "tilt": sgn * A.tilt}}
+    rests = json.loads((HERE / "rest_poses.json").read_text()) if (HERE / "rest_poses.json").exists() else {}
+    rest_q = np.array(rests.get(arm, mv.q), float)
+    log = J["log"]
+    rise, across, q_over, path = J["rise"], J["across"], J["q_over"], J["pour_path"]
 
     def pour(mv_, plan_):
-        """Called by pick_place after a good lift: over the bowl, tip, hold, level, back, put down, open."""
+        """Called by pick_place after a good lift: over the bowl, tip, hold, level, back, put down, open, back off."""
         q_l = mv_.q.copy()
         print("  up to pour height, then level over the rim", flush=True)
         mv_.follow(np.vstack([q_l, rise]), peak_deg_s=20)            # straight up above the pick spot
         mv_.follow(np.vstack([rise[-1], across]), peak_deg_s=20)     # level line at pour height over the rim
         mv_.move(q_over, settle_s=0.3)
-        path = np.array([q_over + (q_tip - q_over) * s for s in np.linspace(0, 1, 12)])
-        print(f"  POUR: tipping {sgn * A.tilt:+.0f} deg", flush=True); mv_.follow(path, peak_deg_s=30)
+        print(f"  POUR: {J['what']}", flush=True); mv_.follow(path, peak_deg_s=30)
         time.sleep(A.hold_s)
         print("  level again", flush=True); mv_.follow(path[::-1], peak_deg_s=30)
         mv_.follow(np.vstack([q_over, across[::-1], rise[::-1]]), peak_deg_s=20); mv_.move(q_l, settle_s=0.2)
         print("  put it back", flush=True); mv_.follow(plan_["lift"][::-1][1:], peak_deg_s=15)
         mv_.move(plan_["q_grasp"], settle_s=0.3)
         mv_.gripper(skill["gripper"]["open"] + 8, wait=0.5)
-        mv_.follow(plan_["lift"][1:], peak_deg_s=25)
+        if J["put_back"] == "backout":                        # side grasp: slide the jaws back out the way they came
+            mv_.follow(plan_["descend"][::-1][1:], peak_deg_s=20)
+        else:
+            mv_.follow(plan_["lift"][1:], peak_deg_s=25)
         log["poured"] = True
 
     res = {}
@@ -241,6 +387,17 @@ def main():
             res.update(execute.pick_place(mv, plan, skill, step=lambda s_: print(f"  [{arm}] {s_}", flush=True), place=pour))
         except Exception as ex:
             res["error"] = repr(ex); print(f"  [{arm}] stopped: {ex}", flush=True)
+        finally:
+            # 2026-11-23: after a miss pick_place left the arm down next to the object -> always end at rest
+            if not st["quit"] and np.abs(mv.q - rest_q).max() > 5:
+                try:
+                    if J["put_back"] == "backout" and not log.get("poured"):
+                        mv.gripper(skill["gripper"]["open"] + 8, wait=0.3)
+                        mv.follow(plan["descend"][::-1], peak_deg_s=20)   # side grasp: back out first
+                    up = mv.q.copy(); up[1] = max(up[1] - 15, rest_q[1]); mv.move(up, settle_s=0.2)
+                    execute.go_home_safe(mv, rest_q, cal_all[arm])
+                except Exception as ex:
+                    print(f"  [{arm}] home failed: {ex}", flush=True)
     t = threading.Thread(target=run, daemon=True); t.start()
     while t.is_alive() and not st["end"]:
         try:
