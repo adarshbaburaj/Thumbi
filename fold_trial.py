@@ -22,6 +22,8 @@ import kin, execute, perceive, cams, two_arm
 
 HERE = Path(__file__).parent
 DRY = "--dry" in sys.argv
+GRASP_TEST = "--grasp-test" in sys.argv   # pinch, lift 40 mm, photo, put back, release: no fold
+TEST_LIFT_MM = 40.0
 LO, HI = 120.0, 440.0            # reach at table level (kin check 2026-11-22: vertical 120-320, tilted to 440)
 INSET_MM = 35.0                  # grasp this far in from the corner along the diagonal (jaws on cloth, not the tip)
 HOVER_MM, LIFT_MM, PLACE_MM = 15.0, 70.0, 20.0
@@ -38,7 +40,14 @@ def find_cloth(img):
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     table_v = np.percentile(hsv[..., 2], 80)
     # very dark = cloth whatever the saturation (dark grey reads S 50-90, noisy at low V); mid-dark needs low S
-    m = ((hsv[..., 2] < 90) | ((hsv[..., 1] < 60) & (hsv[..., 2] < table_v - 45))).astype(np.uint8) * 255
+    dark = (hsv[..., 2] < 90)
+    dark[:70, :] = False
+    if dark.sum() > 8000:                                  # a really dark cloth: darkness alone (shadows/bins are lighter)
+        # adaptive: cloth V 28-46 vs arm shadows 56-90 (2026-11-23) -> keep only up to the cloth's own median + 15
+        thr = float(np.median(hsv[..., 2][dark])) + 15.0
+        m = ((hsv[..., 2] < thr) & dark).astype(np.uint8) * 255
+    else:
+        m = ((hsv[..., 1] < 60) & (hsv[..., 2] < table_v - 45)).astype(np.uint8) * 255
     m[:70, :] = 0                                          # robot bases at the top of the image
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     # wide opening: cuts thin necks, e.g. the arm-base shadow joined to the cloth (2026-11-23: corner jumped to the base)
@@ -195,8 +204,31 @@ def main():
             mv.move(J["q_up"]); mv.move(J["q_hover"], settle_s=0.4)
             c = touch_down(arm, mv, J); log[arm] = {"table_contact_mm": c}
             print(f"  [{arm}] table felt at {c} mm (nominal 0)", flush=True)
-            mv.grasp_ff(execute.GRIP_CLOSED)
+            g = mv.grasp_ff(execute.GRIP_CLOSED)
+            log[arm]["grip"] = {k: (round(float(v), 2) if isinstance(v, (int, float, np.floating)) else v)
+                                for k, v in g.items() if k != "trace"}
+            print(f"  [{arm}] pinch: contact {g.get('contact')}  jaw pos {g.get('pos')}  held {g.get('held')}", flush=True)
             bar.wait(timeout=60)                       # both corners pinched -> lift together
+            if GRASP_TEST:
+                mv.bias_limit = execute.MAX_BIAS
+                q_t, _ = kin.ik(np.array([J["P"][0], J["P"][1], execute.table_z(cal[arm]) + TEST_LIFT_MM]), mv.q, down=False, axis=J["ax"])
+                mv.move(q_t, settle_s=0.4)
+                bar.wait(timeout=60)
+                if arm == plan["a"]:                   # one photo with both corners up
+                    im = cam.fresh("top", settle_frames=3)
+                    cv2.imwrite(str(OUT / f"grasp_test_{time.strftime('%H%M%S')}.jpg"), im)
+                    print("  GRASP TEST photo saved (both corners should be in the air)", flush=True)
+                time.sleep(1.5)
+                pos, load, _ = mv.grip_sense()
+                log[arm]["after_lift"] = {"jaw_pos": round(float(pos), 2), "jaw_load": float(load)}
+                print(f"  [{arm}] after lift: jaw pos {pos:.1f} (empty jaws close to ~0.9)", flush=True)
+                bar.wait(timeout=60)
+                mv.bias_limit = 0.0
+                q_dn, _ = kin.ik(np.array([J["P"][0], J["P"][1], execute.table_z(cal[arm]) + 8.0]), mv.q, down=False, axis=J["ax"])
+                mv.move(q_dn, settle_s=0.3)                # lay the corner back 8 mm over the table, then open
+                mv.gripper(55.0, wait=0.4)
+                mv.move(J["q_up"], settle_s=0.2)
+                return
             mv.bias_limit = execute.MAX_BIAS
             mv.move(J["q_up"], settle_s=0.2)
             bar.wait(timeout=60)
