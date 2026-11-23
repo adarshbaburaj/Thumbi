@@ -77,7 +77,7 @@ def main():
         xy = np.array(perceive.to_mm_z(o["u"], o["v"], TZ + H, cal))
         r = float(np.hypot(*xy))
         if execute.REACH_MM[0] <= r <= execute.REACH_MM[1]:
-            cubes.append({**o, "xy": xy, "H": H, "r": r})
+            cubes.append({**o, "xy": xy, "H": H, "r": r, "id": f"{o['colour']}_{o['size']}_{len(cubes)}"})
     if not cubes:
         print("STOP: no cubes within the builder's reach"); return
     cubes.sort(key=lambda c: (-c["H"], c["r"]))
