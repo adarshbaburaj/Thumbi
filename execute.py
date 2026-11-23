@@ -868,8 +868,10 @@ def _go_home_lift_first(mv, rest_q, calib, step=lambda n: None):
     step("home: fold"); mv.move(rest_q)
 
 
-FEEL_START_MM, FEEL_STEP_MM, FEEL_MAX_BELOW_MM = 15.0, 2.0, 4.0
+FEEL_START_MM, FEEL_STEP_MM, FEEL_MAX_BELOW_MM = 15.0, 2.0, 0.0   # 0: never below the planned height (selfcal 23 Nov:
+                                                                  # the held cube slid up in the jaws, the arm felt nothing)
 FEEL_LOAD_PCT, FEEL_LAG_DEG = 6.0, 1.2
+FEEL_GRIP_POS, FEEL_GRIP_LOAD = 0.4, 5.0   # ...or the GRIPPER notices: the object pushed in the jaws moves/loads them
 
 
 def place_by_feel(mv, plan, say=lambda m: None):
@@ -893,18 +895,22 @@ def place_by_feel(mv, plan, say=lambda m: None):
             mv.move(q, settle_s=0.3)
             qm = mv.read(); ld = np.mean([mv._read_load()[1:4].copy() for _ in range(5)], axis=0)
             lag = float(np.abs(q - qm)[1:4].max())
+            gs = [mv.grip_sense()[:2] for _ in range(3)]
+            gp, gl = float(np.mean([g_[0] for g_ in gs])), float(np.mean([abs(g_[1]) for g_ in gs]))
             if len(hist) < 3:
-                hist.append((ld, lag)); z -= FEEL_STEP_MM; continue
+                hist.append((ld, lag, gp, gl)); z -= FEEL_STEP_MM; continue
             base = np.mean([h[0] for h in hist], axis=0); noise = float(np.std([h[0] for h in hist], axis=0).max())
             lag0 = float(np.mean([h[1] for h in hist]))
-            dl = float(np.abs(ld - base).max()); dlag = lag - lag0
-            hit = dl > max(FEEL_LOAD_PCT, 3 * noise) or dlag > FEEL_LAG_DEG
+            gp0 = float(np.mean([h[2] for h in hist])); gl0 = float(np.mean([h[3] for h in hist]))
+            dl = float(np.abs(ld - base).max()); dlag = lag - lag0; dgp = abs(gp - gp0); dgl = abs(gl - gl0)
+            hit = (dl > max(FEEL_LOAD_PCT, 3 * noise) or dlag > FEEL_LAG_DEG
+                   or dgp > FEEL_GRIP_POS or dgl > FEEL_GRIP_LOAD)
             hits = hits + 1 if hit else 0
-            say(f"feel {z:+.0f} mm: load {dl:.1f}% lag +{dlag:.1f} deg{' <- touch' if hit else ''}")
+            say(f"feel {z:+.0f} mm: load {dl:.1f}% lag +{dlag:.1f} deg grip pos {dgp:.2f} load {dgl:.1f}{' <- touch' if hit else ''}")
             if hits >= 2:
                 contact = z + FEEL_STEP_MM; break
             if not hit:
-                hist = hist[1:] + [(ld, lag)]
+                hist = hist[1:] + [(ld, lag, gp, gl)]
             z -= FEEL_STEP_MM
         z_end = (contact if contact is not None else max(z, -FEEL_MAX_BELOW_MM)) + 1.0
         q, e = kin.ik(tip + [0, 0, z_end], mv.q, down=False, axis=ax)

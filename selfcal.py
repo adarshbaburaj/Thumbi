@@ -367,7 +367,7 @@ def main():
             print(f"3D CAMERA: n={len(X)} ({len(held_pts)} held), reprojection {rep.mean():.2f} px, leave-one-out "
                   f"{np.mean(loo):.1f} mm (max {np.max(loo):.1f})", flush=True)
         CALIB.write_text(json.dumps(calib, indent=1))
-        print(f"WROTE {CALIB.name}: n={len(points)} fit mean {err.mean():.1f} mm, leave-one-out mean {loo.mean():.1f} mm (max {loo.max():.1f})", flush=True)
+        print(f"WROTE {CALIB.name}: n={len(points)} fit mean {np.mean(err):.1f} mm, leave-one-out mean {np.mean(loo):.1f} mm (max {np.max(loo):.1f})", flush=True)
     else:
         print(f"only {len(points)} points: calibration NOT written", flush=True)
 
