@@ -1031,6 +1031,13 @@ def g1_main():
             if handoff or cross:
                 score -= 10000                         # own-side work first; handovers when nothing else is left
             cands.append((score, o, bp))
+        if not cands:                                    # say WHY an arm stands idle (live 2026-11-23: the right arm
+            live_ = {o_["tid"]: o_["id"] for o_ in objs}  # rested 4 min: objects/bin out of its reach, nothing printed)
+            fails = sorted({(k[1], str(v[1])[:80]) for k, v in plans.items() if k[0] == a and v[0] is None and k[1] in live_})
+            if fails and info.setdefault("idle_why", {}).get(a) != fails:
+                info["idle_why"][a] = fails
+                print(f"  [{a}] IDLE - cannot plan: " + "; ".join(f"{live_[t]}: {e}" for t, e in fails), flush=True)
+                viz.text(f"{a} idle: " + "; ".join(f"{live_[t]}: {e}" for t, e in fails)[:200])
         cands.sort(key=lambda c: -c[0])
         for score, o, bp in cands[:8]:                  # plans ahead for the 8 best, in the background
             request_plan(a, o, bp)
