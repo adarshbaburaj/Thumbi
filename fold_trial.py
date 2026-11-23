@@ -253,17 +253,24 @@ def main():
             mv.move(q, settle_s=0.4)
             qm = mv.read(); ld = load5(); err = float(np.abs(q - qm)[1:4].max())
             if len(hist) < 3:
-                hist.append(ld); z -= 2.0; continue
-            base = np.mean(hist, axis=0); noise = np.std(hist, axis=0).max()
+                hist.append((ld, err)); z -= 2.0; continue
+            base = np.mean([h[0] for h in hist], axis=0); noise = np.std([h[0] for h in hist], axis=0).max()
+            lag0 = float(np.mean([h[1] for h in hist]))
+            if lag0 > 8.0:                                   # blocked before the cloth: something is in the way -> stop here
+                print(f"  [{arm}] BLOCKED in free air (lag {lag0:.1f} deg): not going lower", flush=True)
+                contact = None; z = None; break
             dl = float(np.abs(ld - base).max()); thr = max(TOUCH_LOAD, 3.0 * noise)
-            hit = dl > thr or err > TOUCH_ERR_DEG
+            dlag = err - lag0                                # lag vs this pose's own free-air lag (was absolute: false touch at +22)
+            hit = dl > thr or dlag > TOUCH_ERR_DEG
             hits = hits + 1 if hit else 0
-            print(f"  [{arm}] feel z {z:+.0f} mm: load change {dl:.1f}% (limit {thr:.1f})  lag {err:.1f} deg{'  <- touch' if hit else ''}", flush=True)
+            print(f"  [{arm}] feel z {z:+.0f} mm: load change {dl:.1f}% (limit {thr:.1f})  lag +{dlag:.1f} deg{'  <- touch' if hit else ''}", flush=True)
             if hits >= 2:
                 contact = z + 2.0; break                  # the first of the two touching steps
             if not hit:
-                hist = hist[1:] + [ld]                    # free air: keep the reference fresh
+                hist = hist[1:] + [(ld, err)]             # free air: keep the reference fresh
             z -= 2.0
+        if z is None:                                      # blocked: stay where it is, report, no grasp at a bad height
+            return "blocked"
         z_g = max(contact - PINCH_SINK_MM, TOUCH_FLOOR_MM) if contact is not None else TOUCH_FLOOR_MM
         q, _ = kin.ik(np.array([J["P"][0], J["P"][1], tz + z_g]), mv.q, down=False, axis=J["ax"])
         mv.move(q, settle_s=0.3)
@@ -275,6 +282,8 @@ def main():
             mv.gripper(55.0, wait=0.4)
             mv.move(J["q_up"]); mv.move(J["q_hover"], settle_s=0.4)
             c = touch_down(arm, mv, J); log[arm] = {"table_contact_mm": c}
+            if c == "blocked":                         # something in the way: both arms abort (barrier) and go home
+                bar.abort(); mv.move(J["q_up"]); return
             print(f"  [{arm}] table felt at {c} mm (nominal 0)", flush=True)
             g = mv.grasp_ff(execute.GRIP_CLOSED)
             log[arm]["grip"] = {k: (round(float(v), 2) if isinstance(v, (int, float, np.floating)) else v)
