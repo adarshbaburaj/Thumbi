@@ -25,7 +25,10 @@ DRY = "--dry" in sys.argv
 LO, HI = 120.0, 440.0            # reach at table level (kin check 2026-11-22: vertical 120-320, tilted to 440)
 INSET_MM = 35.0                  # grasp this far in from the corner along the diagonal (jaws on cloth, not the tip)
 HOVER_MM, LIFT_MM, PLACE_MM = 15.0, 70.0, 20.0
-TOUCH_MAX_MM = 14.0              # never go more than this below the nominal table height while feeling for it
+TOUCH_FLOOR_MM = 1.0             # NEVER command the fingertips below table + this (user 2026-11-23: "its pressing on the table, dont do that")
+TOUCH_LOAD = 3.0                 # contact = any of lift/elbow/wrist_flex load changes this much (% of max) from the hover reading
+TOUCH_ERR_DEG = 1.5              # ... or a joint lags its goal this much (the arm is being held up by something)
+REST_FILE = HERE / "rest_poses.json"   # real folded rest per arm, saved whenever an arm starts folded
 OUT = HERE / "logs" / "fold"
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -34,10 +37,12 @@ def find_cloth(img):
     """Largest low-saturation, darker-than-table region (grey cloth) -> 4 corners (px, image order) or None."""
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     table_v = np.percentile(hsv[..., 2], 80)
-    m = ((hsv[..., 1] < 60) & (hsv[..., 2] < table_v - 45)).astype(np.uint8) * 255
+    # very dark = cloth whatever the saturation (dark grey reads S 50-90, noisy at low V); mid-dark needs low S
+    m = ((hsv[..., 2] < 90) | ((hsv[..., 1] < 60) & (hsv[..., 2] < table_v - 45))).astype(np.uint8) * 255
     m[:70, :] = 0                                          # robot bases at the top of the image
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    # wide opening: cuts thin necks, e.g. the arm-base shadow joined to the cloth (2026-11-23: corner jumped to the base)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
     cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not cs:
         return None, m
@@ -135,33 +140,50 @@ def main():
     import tkinter as tk
     root = tk.Tk(); root.title("FOLD TRIAL - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=60, height=4); lab.pack()
     st = {"go": False, "quit": False}
+    root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True))   # closing the window = Q (freeze), never a crash
     root.bind("<Key>", lambda e: st.update(go=True) if e.char == " " else (st.update(quit=True) if e.char.lower() == "q" else None))
     while not st["go"] and not st["quit"]:
-        lab.configure(text="SPACE = start the fold, Q = quit"); root.update(); time.sleep(0.05)
+        try: lab.configure(text="SPACE = start the fold, Q = quit"); root.update()
+        except tk.TclError: st["quit"] = True
+        time.sleep(0.05)
     if st["quit"]:
         return
     arms = {}
     for a in ("right", "left"):
         f = two_arm.connect(a); execute.boost_gripper(f); execute.smooth_servos(f)
         arms[a] = execute.Mover(f, lambda: st["quit"], name=a)      # Q = both arms freeze where they are
-        arms[a].rest = arms[a].q.copy()
+        q0 = arms[a].q.copy()
+        rests = json.loads(REST_FILE.read_text()) if REST_FILE.exists() else {}
+        if q0[1] < -85 and q0[2] > 80:                 # starts folded = the real rest -> remember it
+            rests[a] = np.round(q0, 2).tolist(); REST_FILE.write_text(json.dumps(rests, indent=1))
+            arms[a].rest = q0
+        elif a in rests:
+            arms[a].rest = np.array(rests[a], float)
+        else:                                           # unknown rest: finish lifted where it started, never down at the cloth
+            arms[a].rest = q0
+            print(f"  [{a}] no saved rest pose: it will finish at its start pose", flush=True)
     bar = threading.Barrier(2)
     log = {}
 
     def touch_down(arm, mv, J):
         """Feel for the table: 2 mm steps below the hover until load/tracking says contact; then up 1 mm."""
         tz = execute.table_z(cal[arm]); base = None; contact = None
-        mv.bias_limit = execute.MAX_BIAS_NEAR_TABLE
-        for k in range(int((HOVER_MM + TOUCH_MAX_MM) / 2) + 1):
-            z = HOVER_MM - 2.0 * k
+        mv.bias_limit = 0.0                               # no sag bias near the table: it pushes the tip down
+        def load3():                                      # mean of 3 reads (one read is noisy); either sign of change counts
+            return np.mean([mv._read_load()[1:4].copy() for _ in range(3)], axis=0)
+        for k in range(int((HOVER_MM - TOUCH_FLOOR_MM) / 2) + 1):
+            z = max(HOVER_MM - 2.0 * k, TOUCH_FLOOR_MM)
             q, e = kin.ik(np.array([J["P"][0], J["P"][1], tz + z]), mv.q, down=False, axis=J["ax"])
             mv.move(q, settle_s=0.25)
-            qm = mv.read(); ld = np.abs(mv.load[1:3]); err = np.abs(q - qm)[1:4].max()
+            qm = mv.read(); ld = load3(); err = np.abs(q - qm)[1:4].max()
             if base is None:
                 base = ld.copy(); continue
-            if (ld - base).max() > 6.0 or err > 2.5:
+            dl = np.abs(ld - base).max()
+            print(f"  [{arm}] feel z {z:+.0f} mm: load change {dl:.1f}%  lag {err:.1f} deg", flush=True)
+            if dl > TOUCH_LOAD or err > TOUCH_ERR_DEG:
                 contact = z; break
-        z_g = (contact if contact is not None else HOVER_MM - TOUCH_MAX_MM) + 1.0
+        # contact: back off 2 mm so the jaws close on the cloth, not the table; none felt: stay at the floor
+        z_g = max(contact + 2.0, TOUCH_FLOOR_MM + 1.0) if contact is not None else TOUCH_FLOOR_MM + 1.0
         q, _ = kin.ik(np.array([J["P"][0], J["P"][1], tz + z_g]), mv.q, down=False, axis=J["ax"])
         mv.move(q, settle_s=0.3)
         return contact
@@ -192,7 +214,12 @@ def main():
     ts = [threading.Thread(target=run, args=(a,), daemon=True) for a in ("right", "left")]
     for t in ts: t.start()
     while any(t.is_alive() for t in ts):
-        lab.configure(text="FOLDING ... (Q = freeze both arms)" if not st["quit"] else "FROZEN (Q) - close this window to end"); root.update(); time.sleep(0.05)
+        try:
+            lab.configure(text="FOLDING ... (Q = freeze both arms)" if not st["quit"] else "FROZEN (Q) - arms holding; Ctrl-C the program to end")
+            root.update()
+        except tk.TclError:
+            st["quit"] = True                          # window gone -> freeze, keep the arm threads alive (no crash)
+        time.sleep(0.05)
     img2 = cam.fresh("top", settle_frames=3)
     img2 = cv2.resize(img2, (640, int(img2.shape[0] * 640 / img2.shape[1]))) if img2.shape[1] > 640 else img2
     tag = time.strftime("%H%M%S")
