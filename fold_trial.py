@@ -14,7 +14,7 @@ Gentle cloth pinch: hover 15 mm over the grasp point, step down 2 mm at a time a
   python fold_trial.py --dry      # detect + plan + annotated image only (no motion)
   python fold_trial.py            # live: SPACE in the window starts, Q stops (arms go home)
 """
-import json, sys, time, threading
+import atexit, json, sys, time, threading
 from pathlib import Path
 import numpy as np
 import cv2
@@ -99,6 +99,7 @@ def main():
     cal = {"right": json.loads((HERE / "calib.json").read_text()), "left": json.loads((HERE / "calib_left.json").read_text())}
     skill = json.loads((HERE / "skill.json").read_text())
     cam = cams.Cams.start(("top",))
+    atexit.register(cam.stop)      # stop the camera threads before Python exits (else "exception not rethrown" core dump)
     img = cam.fresh("top", settle_frames=4)
     img = cv2.resize(img, (640, int(img.shape[0] * 640 / img.shape[1]))) if img.shape[1] > 640 else img
     corners, mask = find_cloth(img)
