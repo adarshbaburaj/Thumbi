@@ -172,12 +172,27 @@ def main():
     rests = json.loads((HERE / "rest_poses.json").read_text()) if (HERE / "rest_poses.json").exists() else {}
     rest = np.array(rests.get(A.arm, mv.q), float)
     log = {"arm": A.arm, "tower": tower.tolist(), "tilt": A.tilt, "blocks": []}
-    state = {"h": 0.0, "n": 0, "tower": tower.copy()}
+    state = {"h": 0.0, "n": 0, "tower": tower.copy(), "tower_px": tp}
 
     def say(m):
         print("  " + m, flush=True); st["msg"] = m
 
+    def refresh(c):
+        """Fresh top-camera position of this cube (same colour + size, nearest to where it was): the user may have
+        spread the cubes after the plan, and picking moves the others a little."""
+        _, objs_, _ = look()
+        same = [o for o in objs_ if o["colour"] == c["colour"] and o["size"] == c["size"]
+                and np.hypot(o["u"] - state["tower_px"][0], o["v"] - state["tower_px"][1]) > 45]
+        if not same:
+            return False
+        o = min(same, key=lambda o: np.hypot(o["u"] - c["u"], o["v"] - c["v"]))
+        c.update(u=o["u"], v=o["v"], contour=o.get("contour"), xy=np.array(perceive.to_mm_z(o["u"], o["v"], TZ + c["H"], cal)))
+        c["r"] = float(np.hypot(*c["xy"]))
+        return True
+
     def place_one(c):
+        if not refresh(c):
+            say(f"the {c['colour']} {c['size']} cube is not on the table any more: skipped"); return False
         H = c["H"]
         rock = {"x_mm": float(c["xy"][0]), "y_mm": float(c["xy"][1]), "size": c["size"], "shape": "cube", "id": c["id"],
                 "approach_tilt_deg": A.tilt, "grip_h_mm": GRIP_FRAC * H, "width_mm": H}
