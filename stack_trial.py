@@ -83,6 +83,7 @@ def main():
     if not cubes:
         print("STOP: no cubes within the builder's reach"); return
     cubes.sort(key=lambda c: (-c["H"], c["r"]))
+    pool = list(cubes)                                       # every reachable cube (swap-in for boxed-in ones)
     cubes = cubes[:A.max_blocks]
     # ACCESS ORDER: the tilted grasp sweeps a corridor from the builder's side; pick, at each step, the largest cube
     # whose corridor is clear of the cubes still on the table (taking cubes away frees the others)
@@ -149,6 +150,161 @@ def main():
     if best[2] < len(cubes):
         print(f"  reach: {best[2]} of {len(cubes)} blocks fit at this spot (straight-down placing tops out ~120 mm)", flush=True)
         cubes = cubes[:best[2]]; top_h = sum(c["H"] for c in cubes)
+    # ---- SPREAD (user 2026-11-23: "if it's too close, have a function to spread it out") -------------------------
+    # A top grasp needs room for BOTH fingertips beside the cube (pads ~W/2 + 12 mm out, 22 x 28 mm, like the mission's
+    # vertical footprint). If every grasp direction has a neighbour (object, bin or the tower) under a pad, the cube is
+    # PUSHED (execute.nudge_object: closed jaws, tool straight down, 12 mm over the table) ~50 mm to the reachable
+    # direction that gives it the most room. Checks run in a 1 mm table raster in the builder's arm frame:
+    #   pusher start (45 mm behind the cube) free, the cube's path free (after the first 15 mm), end inside reach and
+    #   the top-camera view, never toward the tower / bins, and the room must grow by >= 8 mm, else no push.
+    GX0, GY0, GW, GH = -150, -450, 700, 900
+    A2 = np.asarray(cal["A_px_to_mm"], float)[:, :2]
+    SPREAD_D_MM, SPREAD_MAX, TOWER_KEEP_MM = 50.0, 2, 40.0
+
+    def to_g(xy):
+        return np.round(np.asarray(xy, float).reshape(-1, 2) - [GX0, GY0]).astype(np.int32)
+
+    def dt_at(dt, xy):
+        g = to_g(xy)[0]
+        return float(dt[np.clip(g[1], 0, GH - 1), np.clip(g[0], 0, GW - 1)])
+
+    def obj_mm_poly(o):
+        """Object outline in arm mm at its top height (or None: then a disc of 0.6 x size)."""
+        cnt = np.asarray(o["contour"], float).reshape(-1, 2) if o.get("contour") is not None else None
+        if cnt is None or len(cnt) < 3:
+            return None
+        cnt = cnt[:: max(1, len(cnt) // 60)]
+        Ho = SIZE_MM.get(o.get("size"), 30.0)
+        return np.array([perceive.to_mm_z(u, v, TZ + Ho, cal) for u, v in cnt])
+
+    def is_self(c, o):
+        return c is not None and np.hypot(o["u"] - c["u"], o["v"] - c["v"]) < 4
+
+    def obstacles(c, objs_, bins_, tower_xy, moved=None):
+        """1 mm raster (arm frame, table) of everything except cube c: other objects (outline at their top height),
+        bins, and a disc around the tower spot. moved: {index in objs_: (dx, dy) mm} = simulate a pushed neighbour."""
+        m = np.zeros((GH, GW), np.uint8)
+        for i_, o in enumerate(objs_):
+            if is_self(c, o):
+                continue                                           # the cube itself
+            sh = np.asarray((moved or {}).get(i_, (0.0, 0.0)), float)
+            poly = obj_mm_poly(o)
+            if poly is None:
+                Ho = SIZE_MM.get(o.get("size"), 30.0)
+                cv2.circle(m, tuple(int(x) for x in to_g(np.array(perceive.to_mm_z(o["u"], o["v"], TZ + Ho, cal)) + sh)[0]),
+                           int(Ho * 0.6), 1, -1)
+            else:
+                cv2.fillPoly(m, [to_g(poly + sh)], 1)
+        for b in bins_.values():
+            cnt = np.asarray(b["contour"], float).reshape(-1, 2); cnt = cnt[:: max(1, len(cnt) // 60)]
+            cv2.fillPoly(m, [to_g([perceive.to_mm_z(u, v, TZ + 60.0, cal) for u, v in cnt])], 1)
+        cv2.circle(m, tuple(int(x) for x in to_g(tower_xy)[0]), int(TOWER_KEEP_MM), 1, -1)
+        return m
+
+    def clear_grasps(c, obst, dbg=None):
+        """(all grasp-predictor candidates, those whose two fingertip pads land on free table (dilated 4 mm))."""
+        if c.get("contour") is None:
+            return [], []
+        gs = perceive.grasp_candidates(c["contour"])
+        ob = cv2.dilate(obst, np.ones((9, 9), np.uint8))
+        ok = []
+        for g in gs:
+            n_ = A2 @ np.array(g["close_dir_px"]); n_ /= max(1e-6, np.linalg.norm(n_)); t_ = np.array([-n_[1], n_[0]])
+            cen = np.array(perceive.to_mm_z(g["u"], g["v"], TZ + c["H"], cal))
+            fp = np.zeros_like(obst)
+            for s_ in (-1, 1):
+                pc = cen + s_ * (c["H"] / 2 + 12.0) * n_
+                poly = [pc + a_ * 11.0 * n_ + b_ * 14.0 * t_ for a_, b_ in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+                cv2.fillPoly(fp, [to_g(poly)], 1)
+            if int((fp & ob).sum()) <= 15:
+                ok.append(g)
+            if dbg is not None:
+                dbg.append(fp)
+        return gs, ok
+
+    def spread_options(c, obst, why=None):
+        """All safe pushes of object c (dict with xy, H), most room at the end first. The pusher reaches o + (push_mm
+        - 30) d and the object's near face sits W/2 (+ ~5 mm finger) behind -> push_mm = D + 30 - W/2 - 5 moves it ~D."""
+        dt = cv2.distanceTransform((obst == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        o = np.asarray(c["xy"], float); W = c["H"]; room0 = dt_at(dt, o)
+        need_path = 0.62 * W + 3.0                                 # cube corner + margin (it may turn while pushed)
+        seed = np.array(skill["grasp"]["q_deg"], float); down = np.array([0, 0, -1.0])
+        opts = []
+        for ang in np.radians(np.arange(0, 360, 15)):
+            d = np.array([np.cos(ang), np.sin(ang)]); end = o + SPREAD_D_MM * d; s = o - 45.0 * d
+            bad = None
+            r_max = max(execute.REACH_MM[1] - 15, min(np.hypot(*o) + 5, execute.REACH_MM[1] - 2))   # edge cube: sideways OK
+            if not (execute.REACH_MM[0] + 10 <= np.hypot(*end) <= r_max):
+                bad = "end out of reach"
+            elif not (40 <= px_fast(end)[0] <= 600 and 40 <= px_fast(end)[1] <= 440):
+                bad = "end out of view"
+            elif dt_at(dt, s) < 18.0:                              # room for the closed jaws behind the object
+                bad = "no room behind"
+            elif min(dt_at(dt, o + t * d) for t in np.arange(15.0, SPREAD_D_MM + 1, 5.0)) < need_path:
+                bad = "path blocked"
+            if bad:
+                if why is not None:
+                    why[bad] = why.get(bad, 0) + 1
+                continue
+            sd = seed.copy(); sd[0] = -np.degrees(np.arctan2(s[1], s[0]))
+            _, e1 = kin.ik(np.r_[s, TZ + 45.0], sd, down=False, axis=down)
+            _, e2 = kin.ik(np.r_[end, TZ + 12.0], sd, down=False, axis=down)
+            if max(e1, e2) > 5.0:                                  # e.g. at the reach edge: the pusher can't get behind
+                if why is not None:
+                    why["pusher IK"] = why.get("pusher IK", 0) + 1
+                continue
+            opts.append({"d": d, "end": end, "push_mm": SPREAD_D_MM + 30.0 - W / 2 - 5.0, "room0": room0,
+                         "room": min(dt_at(dt, end), 80.0)})
+        return sorted(opts, key=lambda p_: -p_["room"])
+
+    def spread_plan(c, objs_, bins_, tower_xy):
+        """How to give cube c room for the fingers: push c itself (most room, must grow >= 8 mm), else push the
+        NEIGHBOUR that blocks it (nearest first; the push must give c a clear grasp in the simulated scene).
+        Returns {..., "who": object dict pushed, "self": bool} or None."""
+        obst = obstacles(c, objs_, bins_, tower_xy)
+        why = {}; own = spread_options(c, obst, why)
+        print(f"    spread {c['colour']} {c['size']}: own pushes {len(own)} (best room {own[0]['room']:.0f} vs now {own[0]['room0']:.0f})"
+              if own else f"    spread {c['colour']} {c['size']}: no own push {why}", flush=True)
+        if own and own[0]["room"] >= own[0]["room0"] + 8.0:
+            return {**own[0], "who": c, "self": True}
+        nbs = []
+        for i_, o in enumerate(objs_):
+            if is_self(c, o):
+                continue
+            Ho = SIZE_MM.get(o.get("size"), 30.0)
+            xy = np.array(perceive.to_mm_z(o["u"], o["v"], TZ + Ho, cal))
+            dd = float(np.linalg.norm(xy - c["xy"]))
+            if dd < c["H"] / 2 + 23.0 + Ho * 0.75 + 6.0 and np.linalg.norm(xy - tower_xy) > TOWER_KEEP_MM + 25:
+                nbs.append((dd, i_, {**o, "xy": xy, "H": Ho}))
+        for dd, i_, nb in sorted(nbs, key=lambda t_: t_[0]):
+            why = {}; op_ = spread_options(nb, obstacles(nb, objs_, bins_, tower_xy), why)
+            print(f"    neighbour {nb['colour']} {nb['size']} ({dd:.0f} mm, r {np.hypot(*nb['xy']):.0f}): {len(op_)} pushes {why}", flush=True)
+            for p_ in op_[:8]:
+                moved = {i_: p_["end"] - nb["xy"]}
+                if clear_grasps(c, obstacles(c, objs_, bins_, tower_xy, moved))[1]:
+                    return {**p_, "who": nb, "self": False}
+        return None
+
+    if TOP:                                                  # a cube with no room for the fingers that can't be spread
+        boxed = []                                           # (itself or a neighbour) is swapped for a free cube
+        for c in list(cubes):
+            gs_, ok_ = clear_grasps(c, obstacles(c, objs, bins, tower))
+            if gs_ and not ok_ and spread_plan(c, objs, bins, tower) is None:
+                boxed.append(c)
+        for c in boxed:
+            spare = [c2 for c2 in pool if c2 not in cubes and c2 not in boxed and c2["H"] <= c["H"]
+                     and clear_grasps(c2, obstacles(c2, objs, bins, tower))[1]]
+            i_ = cubes.index(c)
+            if spare:
+                s2 = max(spare, key=lambda c2: (c2["H"], -c2["r"]))
+                print(f"  swap: {c['colour']} {c['size']} is boxed in (no room for the fingers, no safe push) -> "
+                      f"{s2['colour']} {s2['size']} instead", flush=True)
+                cubes[i_] = s2
+            else:
+                print(f"  note: {c['colour']} {c['size']} is boxed in and there is no free spare cube -> best grasp anyway", flush=True)
+        cubes.sort(key=lambda c: -c["H"])                     # never a large cube on a small one (stable sort keeps access order)
+        top_h = sum(c["H"] for c in cubes)
+
     vis = img.copy()
 
     def px(xy, z):
@@ -166,6 +322,27 @@ def main():
     cv2.circle(vis, tp, 22, (255, 0, 255), 3)
     for i, c in enumerate(cubes):
         cv2.putText(vis, str(i + 1), (int(c["u"]) - 6, int(c["v"]) + 6), 0, 0.7, (0, 0, 0), 2)
+    if TOP:                                                  # crowding check on the planned cubes (as they lie now)
+        for i, c in enumerate(cubes):
+            dbg_ = []; ob_ = obstacles(c, objs, bins, tower)
+            gs_, ok_ = clear_grasps(c, ob_, dbg_)
+            pic = cv2.cvtColor(ob_ * 120, cv2.COLOR_GRAY2BGR)         # debug map (arm frame, 1 mm/px): grey = obstacles
+            for k_, fp_ in enumerate(dbg_):
+                pic[fp_ > 0] = ((0, 200, 0) if gs_[k_] in ok_ else (0, 0, 255))
+            cv2.imwrite(str(OUT / f"spread_map_{i + 1}.png"), pic)
+            if ok_ or not gs_:
+                print(f"  cube {i + 1} {c['colour']} {c['size']}: room for the fingers ({len(ok_)}/{len(gs_)} grasps clear)", flush=True)
+                continue
+            sp = spread_plan(c, objs, bins, tower)
+            if sp is None:
+                print(f"  cube {i + 1} {c['colour']} {c['size']}: TOO CLOSE, no safe push of it or a neighbour (will try the best grasp)", flush=True)
+                continue
+            w_ = sp["who"]
+            print(f"  cube {i + 1} {c['colour']} {c['size']}: TOO CLOSE -> spread: push "
+                  f"{'it' if sp['self'] else 'the neighbour ' + w_['colour'] + ' ' + w_['size']} toward "
+                  f"{np.round(sp['end']).tolist()} mm (push {sp['push_mm']:.0f} mm)", flush=True)
+            a_ = tuple(int(x) for x in px_fast(w_["xy"])); b_ = tuple(int(x) for x in px_fast(sp["end"]))
+            cv2.arrowedLine(vis, a_, b_, (255, 0, 255), 2, tipLength=0.3)
     cv2.putText(vis, f"{A.arm} builds {len(cubes)} cubes ({top_h:.0f} mm), tilt {A.tilt:.0f}", (10, 470), 0, 0.55, (0, 0, 0), 2)
     cv2.imwrite(str(OUT / "stack_plan.jpg"), vis)
     print(f"STACK PLAN: {A.arm} arm, tower at {np.round(tower).tolist()} mm (r {np.hypot(*tower):.0f}, px {tp}); "
@@ -189,7 +366,7 @@ def main():
     rests = json.loads((HERE / "rest_poses.json").read_text()) if (HERE / "rest_poses.json").exists() else {}
     rest = np.array(rests.get(A.arm, mv.q), float)
     log = {"arm": A.arm, "tower": tower.tolist(), "tilt": A.tilt, "blocks": []}
-    state = {"h": 0.0, "n": 0, "tower": tower.copy(), "tower_px": tp}
+    state = {"h": 0.0, "n": 0, "tower": tower.copy(), "tower_px": tp, "objs": objs, "bins": bins}
 
     def say(m):
         print("  " + m, flush=True); st["msg"] = m
@@ -197,8 +374,9 @@ def main():
     def refresh(c):
         """Fresh top-camera position of this cube (same colour + size, nearest to where it was): the user may have
         spread the cubes after the plan, and picking moves the others a little."""
-        _, objs_, _ = look()
-        same = [o for o in objs_ if o["colour"] == c["colour"] and o["size"] == c["size"]
+        _, objs_, bins_ = look()
+        state["objs"], state["bins"] = objs_, bins_
+        same =[o for o in objs_ if o["colour"] == c["colour"] and o["size"] == c["size"]
                 and np.hypot(o["u"] - state["tower_px"][0], o["v"] - state["tower_px"][1]) > 45]
         if not same:
             return False
@@ -212,8 +390,30 @@ def main():
             say(f"the {c['colour']} {c['size']} cube is not on the table any more: skipped"); return False
         H = c["H"]
         if TOP:                                              # straight down, jaws across two opposite faces
-            gs = perceive.grasp_candidates(c["contour"]) if c.get("contour") is not None else []
-            A2 = np.asarray(cal["A_px_to_mm"], float)[:, :2]
+            for k_sp in range(SPREAD_MAX + 1):               # too close to a neighbour -> SPREAD (push it out) first
+                obst = obstacles(c, state["objs"], state["bins"], state["tower"])
+                gs, ok_ = clear_grasps(c, obst)
+                if ok_ or not gs:
+                    gs = ok_ or gs; break
+                sp = spread_plan(c, state["objs"], state["bins"], state["tower"]) if k_sp < SPREAD_MAX else None
+                if sp is None:
+                    say(f"cube {state['n'] + 1}: {c['colour']} {c['size']} too close to a neighbour, no safe push -> best grasp anyway")
+                    break
+                w_ = sp["who"]; what = "it" if sp["self"] else f"the {w_['colour']} {w_['size']} neighbour"
+                say(f"cube {state['n'] + 1}: {c['colour']} {c['size']} too close -> pushing {what} out of the way")
+                try:
+                    execute.nudge_object(mv, cal, w_["xy"], sp["end"], push_mm=sp["push_mm"], step=lambda n_: print("    " + n_, flush=True))
+                except ValueError as ex:
+                    say(f"push not possible ({ex}) -> best grasp anyway"); break
+                execute.go_home_safe(mv, rest, cal, park=True)                   # out of the view for the re-look
+                new_px = [float(x) for x in px_fast(sp["end"])]                 # where the pushed object should be now
+                for c2 in cubes:                                                 # a pushed neighbour may be a later block
+                    if np.hypot(c2["u"] - w_["u"], c2["v"] - w_["v"]) < 4:
+                        c2["u"], c2["v"] = new_px
+                if not refresh(c):
+                    say(f"the {c['colour']} {c['size']} cube is gone after the push: skipped"); return False
+                log.setdefault("spreads", []).append({"for": c["id"], "pushed": "self" if sp["self"] else f"{w_['colour']}_{w_['size']}",
+                                                      "end_mm": np.round(sp["end"], 1).tolist()})
             rock = {"x_mm": float(c["xy"][0]), "y_mm": float(c["xy"][1]), "size": c["size"], "shape": "cube", "id": c["id"],
                     "width_mm": H}
             if gs:
