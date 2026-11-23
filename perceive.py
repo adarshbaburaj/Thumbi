@@ -967,3 +967,42 @@ def wrist_object(img, colour, fingers, pink_mask):
                               "w_px": float(np.percentile(proj, 97) - np.percentile(proj, 3)), "area": int(mk.sum()),
                               "score": 0.0, "src": "colour"})
     return None if best is None else best[1]
+
+
+# ---- GRASP ZONE (moved from mission.py 2026-11-23 so stack_trial uses the same check)
+ZONE_E = 0.08                   # |offset across the jaws| / grip gap
+ZONE_F = (-0.40, 0.10)          # offset along the fingers / grip gap (negative = towards the camera side of the tips)
+ZONE_W_MIN = 0.30               # object width across the jaws / grip gap (smaller = too far = fingertips too high)
+ZONE_NUDGE_MAX = 0.25           # only off ACROSS by up to this much -> nudge sideways at the grasp height and re-check
+ZONE_NUDGES = 2                 # (wrist centring is done from above: at the grasp height objects read ~5-7 mm off)
+
+
+def grasp_zone(img, colour, save=None):
+    """Is the object's centre on the gripper's dot (midpoint between the pink grips) in the wrist image?"""
+    fing, pm = wrist_fingers(img)
+    if fing is None:
+        return {"ok": True, "why": "grips not visible -> not judged"}
+    o = wrist_object(img, colour, fing, pm)
+    a_, b_ = np.asarray(fing[0], float), np.asarray(fing[1], float); gap = float(np.linalg.norm(b_ - a_))
+    lat = (b_ - a_) / gap; fwd = np.array([-lat[1], lat[0]]); mid = (a_ + b_) / 2
+    vis = img.copy() if save is not None else None
+    if vis is not None:
+        cv2.circle(vis, tuple(int(v) for v in mid), 8, (0, 255, 255), -1)          # the gripper's dot
+        box = [mid + lat * ZONE_E * gap * sx + fwd * (ZONE_F[0] if sy < 0 else ZONE_F[1]) * gap for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        cv2.polylines(vis, [np.array(box, np.int32)], True, (0, 255, 255), 2)
+    if o is None:
+        r = {"ok": False, "why": "object not in the wrist view"}
+    else:
+        d = np.array(o["c"]) - mid; e = float(d @ lat) / gap; f = float(d @ fwd) / gap; w = o["w_px"] / gap
+        bad = []
+        if abs(e) > ZONE_E: bad.append(f"{e:+.2f} gap across")
+        if not ZONE_F[0] <= f <= ZONE_F[1]: bad.append(f"{f:+.2f} gap along")
+        if w < ZONE_W_MIN: bad.append(f"looks small ({w:.2f}): fingertips too high")
+        r = {"ok": not bad, "e": round(e, 3), "f": round(f, 3), "w": round(w, 3),
+             "across_only": bool(bad) and abs(e) <= ZONE_NUDGE_MAX and ZONE_F[0] <= f <= ZONE_F[1] and w >= ZONE_W_MIN,
+             "why": ("ON the dot" if not bad else "off the dot: " + ", ".join(bad))}
+        if vis is not None:
+            cv2.circle(vis, tuple(int(v) for v in o["c"]), 8, (0, 255, 0) if not bad else (0, 0, 255), -1)
+    if vis is not None:
+        cv2.putText(vis, r["why"][:60], (10, 30), 0, 0.7, (0, 255, 255), 2); cv2.imwrite(str(save), vis)
+    return r

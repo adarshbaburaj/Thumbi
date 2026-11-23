@@ -62,7 +62,7 @@ def main():
     global AZ_PREF
     AZ_PREF = -25.0 if A.arm == "right" else 25.0
     skill = json.loads((HERE / "skill.json").read_text())
-    cam = cams.Cams.start(("top",)); atexit.register(cam.stop)
+    cam = cams.Cams.start(("top",) if A.dry else ("top", f"{A.arm}_wrist")); atexit.register(cam.stop)
 
     def look():
         img = cam.fresh("top", settle_frames=3)
@@ -202,11 +202,24 @@ def main():
         say(f"cube {state['n'] + 1}: picking the {c['colour']} {c['size']} cube (tilt {tilt_used:.0f})")
         mv.move(plan["q_pre"], grip=g_open)
         mv.follow(plan["descend"][1:], grip=g_open, peak_deg_s=20); mv.move(plan["q_grasp"], grip=g_open, settle_s=0.6)
+        # the user's DOT check (perceive.grasp_zone): close only when the cube's centre is between the fingertips
+        z_ = perceive.grasp_zone(cam.fresh(f"{A.arm}_wrist", settle_frames=1), c["colour"],
+                                 OUT / f"zone_{time.strftime('%H%M%S')}_{c['id']}.jpg")
+        say(f"cube {state['n'] + 1}: grasp zone {z_['why']}")
+        if not z_["ok"]:
+            mv.follow(plan["descend"][::-1][1:], grip=g_open, peak_deg_s=20)      # back out the way it came, re-look
+            return False
         ff = mv.grasp_ff(execute.GRIP_CLOSED)
+        say(f"cube {state['n'] + 1}: closed: contact {ff.get('contact')} jaw {ff.get('pos')}")
         if ff["pos"] < execute.GRIP_CLOSED + 2.0:
             say("missed (jaws closed on air)"); mv.gripper(g_open, wait=0.3); mv.follow(plan["lift"][1:], peak_deg_s=25)
             return False
         mv.follow(plan["lift"][1:], peak_deg_s=20)
+        pos, load, cur = mv.grip_sense()                       # still holding after the lift? (run 2: lost it, carried air)
+        if not (pos > execute.GRIP_CLOSED + 2.0 and execute.pushback(load, cur)):
+            say(f"cube {state['n'] + 1}: NOT held after the lift (jaw {pos:.1f}, load {load}) -> retry")
+            mv.gripper(g_open, wait=0.3)
+            return False
         # cube centre in the tool frame (rigid grasp) -> the tip that puts it on the tower top
         Tg = kin.fk(plan["q_grasp"]); cen_g = np.array([c["xy"][0], c["xy"][1], TZ + H / 2])
         off_t = Tg[:3, :3].T @ (cen_g - Tg[:3, 3])
