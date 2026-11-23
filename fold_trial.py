@@ -22,14 +22,16 @@ import kin, execute, perceive, cams, two_arm
 
 HERE = Path(__file__).parent
 DRY = "--dry" in sys.argv
+FROM_FAR = "--from-near" not in sys.argv   # default: grab the FAR corners (user: easier), fold toward the bases
 GRASP_TEST = "--grasp-test" in sys.argv   # pinch, lift 40 mm, photo, put back, release: no fold
 TEST_LIFT_MM = 40.0
 LO, HI = 120.0, 440.0            # reach at table level (kin check 2026-11-22: vertical 120-320, tilted to 440)
 INSET_MM = 35.0                  # grasp this far in from the corner along the diagonal (jaws on cloth, not the tip)
-HOVER_MM, LIFT_MM, PLACE_MM = 15.0, 70.0, 20.0
+HOVER_MM, LIFT_MM, PLACE_MM = 30.0, 70.0, 20.0
 TOUCH_FLOOR_MM = 1.0             # NEVER command the fingertips below table + this (user 2026-11-23: "its pressing on the table, dont do that")
-TOUCH_LOAD = 3.0                 # contact = any of lift/elbow/wrist_flex load changes this much (% of max) from the hover reading
-TOUCH_ERR_DEG = 1.5              # ... or a joint lags its goal this much (the arm is being held up by something)
+TOUCH_LOAD = 6.0                 # contact = lift/elbow/wrist_flex load off its free-air value by this much (% of max), 2 steps running
+FEEL_START_MM = 30.0             # start feeling this high over the modelled table (real table was up to +8 mm)
+TOUCH_ERR_DEG = 1.2              # ... or a joint lags its goal this much (the arm is being held up by something)
 REST_FILE = HERE / "rest_poses.json"   # real folded rest per arm, saved whenever an arm starts folded
 OUT = HERE / "logs" / "fold"
 OUT.mkdir(parents=True, exist_ok=True)
@@ -126,6 +128,9 @@ def main():
         cv2.imwrite(str(OUT / "fold_plan.jpg"), vis)
         print("cloth found but NO reachable fold for this pose -> lay it as a diamond (45 deg), centred between the arms,"
               " ~16 cm in front of the bases"); return
+    if FROM_FAR:                                           # user 2026-11-23: grab the far corners, fold them onto the near ones
+        plan["Pa"], plan["Qa"], plan["Pb"], plan["Qb"] = plan["Qa"], plan["Pa"], plan["Qb"], plan["Pb"]
+        px = plan["px"]; plan["px"] = [px[1], px[0], px[3], px[2]]
     for (p, q), col in zip(((plan["px"][0], plan["px"][1]), (plan["px"][2], plan["px"][3])), ((0, 0, 255), (255, 0, 0))):
         cv2.arrowedLine(vis, tuple(int(x) for x in p), tuple(int(x) for x in q), col, 3, tipLength=0.08)
     cv2.putText(vis, f"{plan['a']}=red  {plan['b']}=blue  reach {plan['reach']}", (10, 470), 0, 0.5, (0, 0, 0), 2)
@@ -175,24 +180,32 @@ def main():
     log = {}
 
     def touch_down(arm, mv, J):
-        """Feel for the table: 2 mm steps below the hover until load/tracking says contact; then up 1 mm."""
-        tz = execute.table_z(cal[arm]); base = None; contact = None
+        """Feel for the cloth top from FEEL_START_MM in 2 mm steps (2026-11-23 v3).
+        First 3 steps = free air: learn this pose's normal load + noise. Contact = load off by > max(6%, 3 noise) on two
+        steps in a row, or a joint lagging > 1.2 deg. Grasp at the FIRST touching step. Never below table + 1 mm.
+        Why: one-read 3% fired on noise at +13 mm; the real table sat ~+6..8 mm above the model (run 2 pressed)."""
+        tz = execute.table_z(cal[arm]); hist = []; contact = None; hits = 0
         mv.bias_limit = 0.0                               # no sag bias near the table: it pushes the tip down
-        def load3():                                      # mean of 3 reads (one read is noisy); either sign of change counts
-            return np.mean([mv._read_load()[1:4].copy() for _ in range(3)], axis=0)
-        for k in range(int((HOVER_MM - TOUCH_FLOOR_MM) / 2) + 1):
-            z = max(HOVER_MM - 2.0 * k, TOUCH_FLOOR_MM)
+        def load5():
+            return np.mean([mv._read_load()[1:4].copy() for _ in range(5)], axis=0)
+        z = FEEL_START_MM
+        while z >= TOUCH_FLOOR_MM:
             q, e = kin.ik(np.array([J["P"][0], J["P"][1], tz + z]), mv.q, down=False, axis=J["ax"])
-            mv.move(q, settle_s=0.25)
-            qm = mv.read(); ld = load3(); err = np.abs(q - qm)[1:4].max()
-            if base is None:
-                base = ld.copy(); continue
-            dl = np.abs(ld - base).max()
-            print(f"  [{arm}] feel z {z:+.0f} mm: load change {dl:.1f}%  lag {err:.1f} deg", flush=True)
-            if dl > TOUCH_LOAD or err > TOUCH_ERR_DEG:
-                contact = z; break
-        # contact: back off 2 mm so the jaws close on the cloth, not the table; none felt: stay at the floor
-        z_g = max(contact + 2.0, TOUCH_FLOOR_MM + 1.0) if contact is not None else TOUCH_FLOOR_MM + 1.0
+            mv.move(q, settle_s=0.4)
+            qm = mv.read(); ld = load5(); err = float(np.abs(q - qm)[1:4].max())
+            if len(hist) < 3:
+                hist.append(ld); z -= 2.0; continue
+            base = np.mean(hist, axis=0); noise = np.std(hist, axis=0).max()
+            dl = float(np.abs(ld - base).max()); thr = max(TOUCH_LOAD, 3.0 * noise)
+            hit = dl > thr or err > TOUCH_ERR_DEG
+            hits = hits + 1 if hit else 0
+            print(f"  [{arm}] feel z {z:+.0f} mm: load change {dl:.1f}% (limit {thr:.1f})  lag {err:.1f} deg{'  <- touch' if hit else ''}", flush=True)
+            if hits >= 2:
+                contact = z + 2.0; break                  # the first of the two touching steps
+            if not hit:
+                hist = hist[1:] + [ld]                    # free air: keep the reference fresh
+            z -= 2.0
+        z_g = contact if contact is not None else TOUCH_FLOOR_MM
         q, _ = kin.ik(np.array([J["P"][0], J["P"][1], tz + z_g]), mv.q, down=False, axis=J["ax"])
         mv.move(q, settle_s=0.3)
         return contact
