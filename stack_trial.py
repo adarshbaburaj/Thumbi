@@ -26,11 +26,12 @@ OUT = HERE / "logs" / "stack"; OUT.mkdir(parents=True, exist_ok=True)
 ap = argparse.ArgumentParser()
 ap.add_argument("--dry", action="store_true")
 ap.add_argument("--arm", choices=("right", "left"), default="right")
-ap.add_argument("--tilt", type=float, default=45.0)
+ap.add_argument("--tilt", type=float, default=0.0, help="0 = pick and place from the TOP (user 2026-11-23, safer); 45 = side")
 ap.add_argument("--max-blocks", type=int, default=5)
 A = ap.parse_args()
 
 SIZE_MM = {"small": 30.0, "large": 45.0}
+TOP = True                # set from --tilt in main
 SPOT_R = (210.0, 260.0)
 SPOT_FREE_MM = 70.0
 EDGE_PX = 50              # keep the tower this far inside the top image
@@ -59,7 +60,8 @@ def ik_level(p, seed, ax):
 def main():
     cal = json.loads((HERE / {"right": "calib.json", "left": "calib_left.json"}[A.arm]).read_text())
     TZ = execute.table_z(cal)
-    global AZ_PREF
+    global AZ_PREF, TOP
+    TOP = A.tilt < 1.0
     AZ_PREF = -25.0 if A.arm == "right" else 25.0
     skill = json.loads((HERE / "skill.json").read_text())
     cam = cams.Cams.start(("top",) if A.dry else ("top", f"{A.arm}_wrist")); atexit.register(cam.stop)
@@ -121,17 +123,32 @@ def main():
             if not (EDGE_PX <= pu <= 640 - EDGE_PX and EDGE_PX <= pv <= 480 - EDGE_PX):
                 continue                                     # the top camera must see the whole tower
             sd = seed0.copy(); sd[0] = -np.degrees(az)
-            z_need = TZ + top_h + CLEAR_MM + GRIP_FRAC * 45.0
-            q, e = ik_level(np.array([p[0], p[1], z_need]), sd, tool_axis(p, A.tilt))
+            if TOP:                                          # straight down: how many blocks fit under the reach?
+                hh, fit = 0.0, 0
+                for c_ in cubes:
+                    q, e = kin.ik(np.array([p[0], p[1], TZ + hh + c_["H"] - 10.0]), sd, down=True)
+                    if e > 3.0:
+                        break
+                    hh += c_["H"]; fit += 1
+                if fit < 2:
+                    continue
+                e = 0.0
+            else:
+                fit = len(cubes)
+                z_need = TZ + top_h + CLEAR_MM + GRIP_FRAC * 45.0
+                q, e = ik_level(np.array([p[0], p[1], z_need]), sd, tool_axis(p, A.tilt))
             q0, e0 = ik_level(np.array([p[0], p[1], TZ + GRIP_FRAC * 45.0]), sd, tool_axis(p, A.tilt))
             if e > 3.0 or e0 > 3.0:
                 continue
-            score = abs(np.degrees(az) - AZ_PREF) + 0.2 * abs(r - 235)
+            score = -100.0 * fit + abs(np.degrees(az) - AZ_PREF) + 0.2 * abs(r - 235)   # most blocks first
             if best is None or score < best[0]:
-                best = (score, p)
+                best = (score, p, fit)
     if best is None:
         print(f"STOP: no free tower spot (>= {SPOT_FREE_MM:.0f} mm from every object) reachable up to {top_h:.0f} mm"); return
     tower = best[1]
+    if best[2] < len(cubes):
+        print(f"  reach: {best[2]} of {len(cubes)} blocks fit at this spot (straight-down placing tops out ~120 mm)", flush=True)
+        cubes = cubes[:best[2]]; top_h = sum(c["H"] for c in cubes)
     vis = img.copy()
 
     def px(xy, z):
@@ -194,8 +211,18 @@ def main():
         if not refresh(c):
             say(f"the {c['colour']} {c['size']} cube is not on the table any more: skipped"); return False
         H = c["H"]
-        rock = {"x_mm": float(c["xy"][0]), "y_mm": float(c["xy"][1]), "size": c["size"], "shape": "cube", "id": c["id"],
-                "approach_tilt_deg": A.tilt, "grip_h_mm": GRIP_FRAC * H, "width_mm": H}
+        if TOP:                                              # straight down, jaws across two opposite faces
+            gs = perceive.grasp_candidates(c["contour"]) if c.get("contour") is not None else []
+            A2 = np.asarray(cal["A_px_to_mm"], float)[:, :2]
+            rock = {"x_mm": float(c["xy"][0]), "y_mm": float(c["xy"][1]), "size": c["size"], "shape": "cube", "id": c["id"],
+                    "width_mm": H}
+            if gs:
+                g = gs[0]; n_ = A2 @ np.array(g["close_dir_px"])
+                rock["x_mm"], rock["y_mm"] = perceive.to_mm_z(g["u"], g["v"], TZ + H, cal)
+                rock["close_dir_mm"] = (n_ / np.linalg.norm(n_)).tolist()
+        else:
+            rock = {"x_mm": float(c["xy"][0]), "y_mm": float(c["xy"][1]), "size": c["size"], "shape": "cube", "id": c["id"],
+                    "approach_tilt_deg": A.tilt, "grip_h_mm": GRIP_FRAC * H, "width_mm": H}
         plan = execute.plan_pick(rock, skill, cal)
         ax_g = np.asarray(plan["axis"], float); tilt_used = float(np.degrees(np.arccos(np.clip(-ax_g[2], -1, 1))))
         g_open = skill["gripper"]["open"] + 8
@@ -225,13 +252,24 @@ def main():
         # cube centre in the tool frame (rigid grasp) -> the tip that puts it on the tower top
         Tg = kin.fk(plan["q_grasp"]); cen_g = np.array([c["xy"][0], c["xy"][1], TZ + H / 2])
         off_t = Tg[:3, :3].T @ (cen_g - Tg[:3, 3])
-        ax_p = tool_axis(state["tower"], tilt_used)
+        ax_p = np.array([0.0, 0.0, -1.0]) if TOP else tool_axis(state["tower"], tilt_used)
         cen_p = np.array([state["tower"][0], state["tower"][1], TZ + state["h"] + H / 2])
         q = mv.q.copy(); tip = cen_p.copy()
+        if TOP:
+            jaw_g = Tg[:3, 0][:2] / max(1e-6, np.linalg.norm(Tg[:3, 0][:2]))    # jaws close across two faces
+            if state.get("yaw") is None:
+                state["yaw"] = None                                              # set by the first block (below)
         for _ in range(3):
-            q, e = ik_level(tip, q, ax_p)
+            if TOP:
+                q, e = kin.ik(tip, q, down=False, axis=ax_p)
+                if state.get("yaw") is not None:                                 # ALIGN with the first block (mod 90 deg)
+                    y0 = np.asarray(state["yaw"]); y90 = np.array([-y0[1], y0[0]])
+                    cands_ = [execute.roll_for_close(q, d_) for d_ in (y0, y90)]
+                    q[4] = min(cands_, key=lambda r_: abs(r_ - q[4]))
+            else:
+                q, e = ik_level(tip, q, ax_p)
             Tp = kin.fk(q); tip = cen_p - Tp[:3, :3] @ off_t
-        q_touch, e = ik_level(tip, q, ax_p)
+        q_touch, e = (kin.ik(tip, q, down=False, axis=ax_p) if TOP else ik_level(tip, q, ax_p))
         if e > 3.0:
             say(f"no reach to place at {state['h']:.0f} mm"); return None
         z_safe = TZ + state["h"] + H + CLEAR_MM + GRIP_FRAC * H
@@ -248,6 +286,8 @@ def main():
         back, e4 = execute.line(kin.fk_xyz(mv.q), kin.fk_xyz(mv.q) - BACK_MM * ax_p, mv.q, ax_p)
         if e4 <= 6.0:
             mv.follow(back, peak_deg_s=15)
+        if TOP and state.get("yaw") is None:                     # the tower's face direction = the first block's
+            xj = kin.fk(mv.q)[:3, 0][:2]; state["yaw"] = (xj / max(1e-6, np.linalg.norm(xj))).tolist()
         log["blocks"].append({"id": c["id"], "size": c["size"], "H": H, "h_bottom": state["h"], "touch_mm": touch, "tilt": tilt_used})
         state["h"] += H; state["n"] += 1
         say(f"cube {state['n']} placed (touch {touch}); tower {state['h']:.0f} mm")
