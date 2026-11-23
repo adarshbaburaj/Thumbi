@@ -397,6 +397,94 @@ def _pink_px(img, near, r=110):
     return (a[:, None] * c).sum(0) / a.sum(), int(a.sum())
 
 
+PROBE_ABOVE, PROBE_BELOW, PROBE_STEP = 30.0, 25.0, 2.0     # mm around the modelled table
+
+
+def probe_main():
+    """TABLE PROBE (2026-11-23, no user steps): jaws CLOSED and empty, the arm feels down onto bare table at a few free
+    spots (2 mm steps from +30 to -25 mm around the modelled table; touch = joint load/lag off its free-air value on 2
+    steps, or a hard stop on a big jump), measures where the table really is and corrects rock_top_z_mm (median, only if
+    the spots agree). The stacking run 3 photos showed the fingertips resting ON a 45 mm cube planned at 27 mm."""
+    calib = json.loads(CALIB.read_text()); TZ = execute.table_z(calib)
+    cam = cams.Cams.start(("top",))
+    img = cam.fresh("top", settle_frames=4)
+    img = cv2.resize(img, (640, int(img.shape[0] * 640 / img.shape[1]))) if img.shape[1] > 640 else img
+    objs, bins = perceive.segment_g1(img)
+    obst = [np.array(perceive.to_mm_z(o["u"], o["v"], TZ + 40.0, calib)) for o in objs]
+    for b in bins.values():
+        cnt = np.asarray(b["contour"], float).reshape(-1, 2)
+        obst += [np.array(perceive.to_mm_z(u, v, TZ + 60.0, calib)) for u, v in cnt[:: max(1, len(cnt) // 40)]]
+    spots = []
+    for r in (210.0, 250.0, 290.0):
+        for az in np.radians(np.arange(-60, 61, 10)):
+            p = np.array([r * np.cos(az), r * np.sin(az)])
+            if min((np.linalg.norm(p - q) for q in obst), default=1e9) > 60 and all(np.linalg.norm(p - q) > 70 for q in spots):
+                spots.append(p)
+    spots = spots[:4]
+    print(f"{ARM}: probing the table at {[np.round(p).tolist() for p in spots]} (model table z {TZ:.1f})", flush=True)
+    f = SOFollower(SOFollowerRobotConfig(port={"right": "/dev/ttyFollowerRight", "left": "/dev/ttyFollowerLeft"}[ARM],
+                                         id={"right": "thumbi_right", "left": "thumbi_left"}[ARM], max_relative_target=5.0))
+    f.connect(calibrate=False); execute.smooth_servos(f)
+    mv = Mover(f, lambda: False, name=ARM); rest = mv.q.copy()
+    mv.gripper(0.0, wait=0.6)                                     # jaws closed: the fingertips touch first
+    mv.bias_limit = 0.0
+    found = []
+    seed = np.array(json.loads((HERE / "skill.json").read_text())["grasp"]["q_deg"], float)
+    try:
+        for p in spots:
+            sd = seed.copy(); sd[0] = -np.degrees(np.arctan2(p[1], p[0]))
+            q, e = kin.ik(np.array([p[0], p[1], TZ + PROBE_ABOVE + 40]), sd, down=True)
+            if e > 3:
+                print(f"  spot {np.round(p).tolist()}: no IK", flush=True); continue
+            mv.move(q, settle_s=0.4)
+            hist, hits, contact, z = [], 0, None, PROBE_ABOVE
+            while z >= -PROBE_BELOW:
+                q, e = kin.ik(np.array([p[0], p[1], TZ + z]), mv.q, down=True)
+                if e > 3:
+                    break
+                mv.move(q, settle_s=0.3)
+                qm = mv.read(); ld = np.mean([mv._read_load()[1:4].copy() for _ in range(5)], axis=0)
+                lag = float(np.abs(q - qm)[1:4].max())
+                if len(hist) < 3:
+                    hist.append((ld, lag)); z -= PROBE_STEP; continue
+                base = np.mean([h[0] for h in hist], axis=0); noise = float(np.std([h[0] for h in hist], axis=0).max())
+                lag0 = float(np.mean([h[1] for h in hist]))
+                dl = float(np.abs(ld - base).max()); dlag = lag - lag0
+                hard = dl > 15.0 or dlag > 4.0
+                hit = hard or dl > max(6.0, 3 * noise) or dlag > 1.2
+                hits = hits + 1 if hit else 0
+                print(f"    z {z:+.0f}: load {dl:.1f}% lag +{dlag:.1f}{' <- touch' if hit else ''}", flush=True)
+                if hard or hits >= 2:
+                    contact = z + (0 if hard else PROBE_STEP); break
+                if not hit:
+                    hist = hist[1:] + [(ld, lag)]
+                z -= PROBE_STEP
+            up, _ = kin.ik(np.array([p[0], p[1], TZ + PROBE_ABOVE + 40]), mv.q, down=True); mv.move(up, settle_s=0.2)
+            print(f"  spot {np.round(p).tolist()}: table at {contact if contact is None else f'{contact:+.0f}'} mm vs the model", flush=True)
+            if contact is not None:
+                found.append((p.tolist(), contact))
+    finally:
+        try:
+            execute.go_home_safe(mv, rest, calib)
+        except Exception as ex:
+            print("  home failed:", ex, flush=True)
+        f.disconnect(); cam.stop()
+    if len(found) >= 2:
+        zs = np.array([c for _, c in found]); spread = float(zs.max() - zs.min())
+        if spread <= 8.0:
+            corr = float(np.median(zs))
+            CALIB.with_name(CALIB.stem + "_before_probe.json").write_text(CALIB.read_text())
+            calib["rock_top_z_mm"] = round(float(calib["rock_top_z_mm"]) + corr, 1)
+            calib["table_probe"] = {"t": time.strftime("%Y-%m-%d %H:%M"), "points": found, "corr_mm": round(corr, 1)}
+            CALIB.write_text(json.dumps(calib, indent=1))
+            print(f"TABLE PROBE {ARM}: {zs.tolist()} mm -> rock_top_z_mm corrected by {corr:+.1f} mm (old kept as "
+                  f"{CALIB.stem}_before_probe.json)", flush=True)
+        else:
+            print(f"TABLE PROBE {ARM}: spots disagree by {spread:.0f} mm {zs.tolist()} -> NOT written", flush=True)
+    else:
+        print(f"TABLE PROBE {ARM}: only {len(found)} touches -> NOT written", flush=True)
+
+
 def hover_main():
     import two_arm
     skill = json.loads((HERE / "skill.json").read_text())
@@ -508,4 +596,4 @@ GRIP = 2.0
 
 
 if __name__ == "__main__":
-    hover_main() if "--hover" in sys.argv else main()
+    probe_main() if "--probe" in sys.argv else (hover_main() if "--hover" in sys.argv else main())
