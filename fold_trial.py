@@ -28,6 +28,7 @@ SCOOP_IN_MM = 40.0               # along the near edge, this far in from the sid
 SCOOP_BEFORE_MM, SCOOP_PAST_MM = 15.0, 22.0   # fixed fingertip starts this far before the edge (bare table), slides this far under it
 SCOOP_TILTS = (30, 25, 35, 20)   # tool tilted OUTWARD; 5-DOF arm can only tilt radially (IK check: 25 deg ok from r 170, 35 from 190)
 SCOOP_STEP_MM = 2.0
+CLOTH_HELD_POS = 1.5             # jaw pos: empty 0.9-1.3, one cloth layer 1.8-2.0 (scoop test 2026-11-23)
 GRASP_TEST = "--grasp-test" in sys.argv   # pinch, lift 40 mm, photo, put back, release: no fold
 TEST_LIFT_MM = 40.0
 LO, HI = 120.0, 440.0            # reach at table level (kin check 2026-11-22: vertical 120-320, tilted to 440)
@@ -379,7 +380,9 @@ def main():
             g = mv.grasp_ff(execute.GRIP_CLOSED, deg_s=12.0) if J.get("scoop") else mv.grasp_ff(execute.GRIP_CLOSED)
             log[arm]["grip"] = {k: (round(float(v), 2) if isinstance(v, (int, float, np.floating)) else v)
                                 for k, v in g.items() if k != "trace"}
-            print(f"  [{arm}] pinch: contact {g.get('contact')}  jaw pos {g.get('pos')}  held {g.get('held')}", flush=True)
+            cloth_in = float(g.get("pos", 0)) > CLOTH_HELD_POS
+            log[arm]["cloth_in_jaws"] = cloth_in
+            print(f"  [{arm}] pinch: jaw pos {g.get('pos')} -> {'CLOTH IN THE JAWS' if cloth_in else 'empty (closed on air)'}", flush=True)
             bar.wait(timeout=60)                       # both corners pinched -> lift together
             if GRASP_TEST:
                 mv.bias_limit = execute.MAX_BIAS
