@@ -224,7 +224,10 @@ def main():
             plan = execute.plan_pick({"x_mm": float(c[0]), "y_mm": float(c[1])}, skill, calib)
             say(f"spot {i + 1}/{len(spots)}: putting the cube down at {np.round(c).tolist()} mm")
             mv.move(plan["q_lift"])
-            mv.follow(plan["lift"][::-1][1:], peak_deg_s=20)            # straight down into the grasp pose
+            # 2026-11-23 (user: "after the cube touches the table the arm still forces it down"): lower by FEEL and
+            # stop at the first touch; the touch height is the real table here (vs the model)
+            touch = execute.place_by_feel(mv, plan, say=lambda m_: print(f"    {m_}", flush=True))
+            print(f"    placed: touch at {touch if touch is None else f'{touch:+.0f}'} mm vs the planned height", flush=True)
             mv.gripper(g_open, wait=0.4)
             mv.follow(plan["descend"][::-1][1:], peak_deg_s=25)         # back off along the approach line
             mv.move(rest)                                               # out of the camera view
@@ -234,8 +237,9 @@ def main():
             rest_img[0] = img_rest            # arm at rest: the obstacle guard uses THIS view (not one with the arm over the table)
             say(f"spot {i + 1}/{len(spots)}: camera sees the cube at px {px}")
             if px is not None:
-                points.append({"px": list(px), "xyz_mm": [round(float(c[0]), 1), round(float(c[1]), 1), calib["rock_top_z_mm"]],
-                               "hand": bool(hand_gripped)})
+                z_top = calib["rock_top_z_mm"] + (touch + 1.0 if touch is not None else 0.0)   # where the cube really sits
+                points.append({"px": list(px), "xyz_mm": [round(float(c[0]), 1), round(float(c[1]), 1), round(z_top, 1)],
+                               "hand": bool(hand_gripped), "touch_mm": touch})
                 json.dump(points, open(HERE / f"selfcal_points_{ARM}.json", "w"), indent=1)
                 print(f"  spot {i + 1}: mm {np.round(c, 1).tolist()} <- px {px}", flush=True)
             # pick it up again from where we put it (no camera needed: we know where it is)
@@ -302,6 +306,19 @@ def main():
         old = CALIB.with_name(CALIB.stem + "_before_selfcal.json"); old.write_text(CALIB.read_text())
         calib.update({"A_px_to_mm": A.tolist(), "n": len(points), "fit_err_mm": err.round(1).tolist(), "loo_err_mm": loo.round(1).tolist(),
                       "method": "selfcal (arm places cube, camera finds it)", "t": time.strftime("%Y-%m-%d %H:%M:%S")})
+        # REAL TABLE HEIGHT from the feel-placements (2026-11-23): the model was a fixed number per arm
+        touches = [(p["xyz_mm"][:2], p["touch_mm"]) for p in points_flat if p.get("touch_mm") is not None]
+        if len(touches) >= 3:
+            corr = float(np.median([t_[1] for t_ in touches])) + 1.0
+            calib["rock_top_z_mm"] = round(float(calib["rock_top_z_mm"]) + corr, 1)
+            calib["table_touch"] = {"t": time.strftime("%Y-%m-%d %H:%M"), "corr_mm": round(corr, 1),
+                                    "points": [[round(float(x), 0), round(float(y), 0), t_] for (x, y), t_ in touches]}
+            for p in held_pts:
+                p["xyz_mm"][2] = round(p["xyz_mm"][2] + corr, 1)
+            print(f"TABLE HEIGHT: {len(touches)} touches {[t_[1] for t_ in touches]} mm vs the model -> rock_top_z_mm "
+                  f"{calib['rock_top_z_mm'] - corr:.1f} -> {calib['rock_top_z_mm']:.1f}", flush=True)
+        else:
+            print(f"TABLE HEIGHT: only {len(touches)} placements felt the table -> height model unchanged", flush=True)
         if len(held_pts) >= 3:                                         # CAMERA-CENTRE model (3 unknowns), both arms
             z0 = calib["rock_top_z_mm"]; tzz = z0 - calib.get("rock_height_mm", 30.0)
             cam_z = None if CAM_H is None else tzz + CAM_H

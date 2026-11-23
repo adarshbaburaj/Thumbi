@@ -868,6 +868,53 @@ def _go_home_lift_first(mv, rest_q, calib, step=lambda n: None):
     step("home: fold"); mv.move(rest_q)
 
 
+FEEL_START_MM, FEEL_STEP_MM, FEEL_MAX_BELOW_MM = 15.0, 2.0, 4.0
+FEEL_LOAD_PCT, FEEL_LAG_DEG = 6.0, 1.2
+
+
+def place_by_feel(mv, plan, say=lambda m: None):
+    """Lower a HELD object onto the table and stop at the first touch (user 2026-11-23: during selfcal 'even after the
+    cube touches the table the arm still forces it down' = the real table sits higher than the height model).
+    Straight down (tool axis kept) to FEEL_START_MM over the planned grasp tip, then FEEL_STEP_MM steps: the first 3
+    steps learn the free-air load and lag; touch = load off by > max(FEEL_LOAD_PCT, 3 noise) or lag up by > FEEL_LAG_DEG
+    on 2 steps running. Never more than FEEL_MAX_BELOW_MM below the plan. Ends 1 mm above the touch (weight off).
+    Returns the touch height relative to the planned tip (mm; + = table higher than the model) or None (no touch)."""
+    tip = np.asarray(plan["tip"], float); ax = np.asarray(plan["axis"], float)
+    above = [q for q in plan["lift"] if kin.fk_xyz(q)[2] >= tip[2] + FEEL_START_MM - 1e-6]
+    if above:
+        mv.follow(np.vstack([mv.q, above[::-1]]), peak_deg_s=20)
+    old_lim = getattr(mv, "bias_limit", MAX_BIAS); mv.bias_limit = 0.0   # no sag bias: it pushes down exactly when we must not
+    hist, hits, contact, z = [], 0, None, FEEL_START_MM
+    try:
+        while z >= -FEEL_MAX_BELOW_MM:
+            q, e = kin.ik(tip + [0, 0, z], mv.q, down=False, axis=ax)
+            if e > 3.0:
+                break
+            mv.move(q, settle_s=0.3)
+            qm = mv.read(); ld = np.mean([mv._read_load()[1:4].copy() for _ in range(5)], axis=0)
+            lag = float(np.abs(q - qm)[1:4].max())
+            if len(hist) < 3:
+                hist.append((ld, lag)); z -= FEEL_STEP_MM; continue
+            base = np.mean([h[0] for h in hist], axis=0); noise = float(np.std([h[0] for h in hist], axis=0).max())
+            lag0 = float(np.mean([h[1] for h in hist]))
+            dl = float(np.abs(ld - base).max()); dlag = lag - lag0
+            hit = dl > max(FEEL_LOAD_PCT, 3 * noise) or dlag > FEEL_LAG_DEG
+            hits = hits + 1 if hit else 0
+            say(f"feel {z:+.0f} mm: load {dl:.1f}% lag +{dlag:.1f} deg{' <- touch' if hit else ''}")
+            if hits >= 2:
+                contact = z + FEEL_STEP_MM; break
+            if not hit:
+                hist = hist[1:] + [(ld, lag)]
+            z -= FEEL_STEP_MM
+        z_end = (contact if contact is not None else max(z, -FEEL_MAX_BELOW_MM)) + 1.0
+        q, e = kin.ik(tip + [0, 0, z_end], mv.q, down=False, axis=ax)
+        if e <= 3.0:
+            mv.move(q, settle_s=0.3)
+    finally:
+        mv.bias_limit = old_lim
+    return contact
+
+
 def nudge_object(mv, calib, obj_xy, to_xy, push_mm=40.0, step=lambda n: None):
     """User 2026-11-22: when the last grasp option failed, MOVE the object so the next grasp works better: closed jaws,
     tool straight down, start ~45 mm behind the object (seen from the push direction) at 45 mm, go down to 12 mm above
