@@ -26,8 +26,10 @@ FROM_FAR = "--from-near" not in sys.argv   # default: grab the FAR corners (user
 GRASP_TEST = "--grasp-test" in sys.argv   # pinch, lift 40 mm, photo, put back, release: no fold
 TEST_LIFT_MM = 40.0
 LO, HI = 120.0, 440.0            # reach at table level (kin check 2026-11-22: vertical 120-320, tilted to 440)
+EDGE_IN_MM, EDGE_OUT_MM = 35.0, 8.0   # side-edge pinch: along the edge from the corner / fixed finger outside it
 INSET_MM = 35.0                  # grasp this far in from the corner along the diagonal (jaws on cloth, not the tip)
 HOVER_MM, LIFT_MM, PLACE_MM = 30.0, 70.0, 20.0
+PINCH_SINK_MM = 2.0              # after the first touch, sink 2 mm into the fluffy cloth so the moving finger drags it
 TOUCH_FLOOR_MM = 1.0             # NEVER command the fingertips below table + this (user 2026-11-23: "its pressing on the table, dont do that")
 TOUCH_LOAD = 6.0                 # contact = lift/elbow/wrist_flex load off its free-air value by this much (% of max), 2 steps running
 FEEL_START_MM = 30.0             # start feeling this high over the modelled table (real table was up to +8 mm)
@@ -87,12 +89,40 @@ def plan_fold(corners_px, cal):
             if min(rs) < LO or max(rs) > HI:
                 continue
             if best is None or max(rs) < best[0]:
-                best = (max(rs), dict(a=A, Pa=Pa, Qa=Qa, b=B, Pb=Pb, Qb=Qb, px=(corners_px[i1], corners_px[j1], corners_px[i2], corners_px[j2]),
+                best = (max(rs), dict(a=A, Pa=Pa, Qa=Qa, b=B, Pb=Pb, Qb=Qb,
+                                      raw={A: (mm[A][i1], mm[A][j1], np.mean(mm[A], 0)), B: (mm[B][i2], mm[B][j2], np.mean(mm[B], 0))}, px=(corners_px[i1], corners_px[j1], corners_px[i2], corners_px[j2]),
                                       reach=np.round(rs).tolist()))
     return None if best is None else best[1]
 
 
-def ik_down(arm, cal, xy, z_above, seed, close_dir=None):
+def px_of(arm, cal, xy, z_above=0.0):
+    """Inverse of perceive.to_mm_z by search (for drawing planned points on the top image)."""
+    tz = execute.table_z(cal[arm]); best = None
+    for step in (16, 4, 1):
+        us = range(0, 640, step) if best is None else range(best[1] - 2 * step, best[1] + 2 * step + 1, step)
+        vs = range(0, 480, step) if best is None else range(best[2] - 2 * step, best[2] + 2 * step + 1, step)
+        for u in us:
+            for v in vs:
+                d = np.hypot(*(np.array(perceive.to_mm_z(u, v, tz + z_above, cal[arm])) - xy))
+                if best is None or d < best[0]:
+                    best = (d, u, v)
+    return best[1], best[2]
+
+
+def roll_signed(seed, x_dir):
+    """Wrist roll putting the tool x axis (fixed finger -> away from the moving one) along +x_dir, jaws level."""
+    n = np.asarray(x_dir, float)[:2]; n /= max(1e-9, np.linalg.norm(n))
+    lo, hi = np.rad2deg(kin.LIMITS["wrist_roll"]); best, cost_b = seed[4], 9.0
+    for roll in np.arange(max(lo + 5, -150), min(hi - 5, 150), 2.5):
+        q = np.array(seed, float); q[4] = roll
+        x = kin.fk(q)[:3, 0]; h = float(np.linalg.norm(x[:2]))
+        c = (1 - float(x[:2] @ n) / max(h, 1e-6)) + 3.0 * (1 - h) + 0.001 * abs(roll - seed[4])
+        if c < cost_b:
+            best, cost_b = roll, c
+    return float(best)
+
+
+def ik_down(arm, cal, xy, z_above, seed, close_dir=None, signed=False):
     """Tool as vertical as reach allows (tilt outward only when needed); jaws across close_dir."""
     tz = execute.table_z(cal[arm])
     p = np.array([xy[0], xy[1], tz + z_above]); u = np.array(xy) / np.linalg.norm(xy)
@@ -100,11 +130,11 @@ def ik_down(arm, cal, xy, z_above, seed, close_dir=None):
         t = np.radians(tilt); ax = np.array([u[0] * np.sin(t), u[1] * np.sin(t), -np.cos(t)])
         s = np.array(seed, float)
         if close_dir is not None:
-            s[4] = execute.roll_for_close(s, close_dir)
+            s[4] = roll_signed(s, close_dir) if signed else execute.roll_for_close(s, close_dir)
         q, e = kin.ik(p, s, down=False, axis=ax)
         if e < 3.0:
             if close_dir is not None:
-                q2 = q.copy(); q2[4] = execute.roll_for_close(q, close_dir)
+                q2 = q.copy(); q2[4] = roll_signed(q, close_dir) if signed else execute.roll_for_close(q, close_dir)
                 q, e = kin.ik(p, q2, down=False, axis=ax)
             if e < 3.0:
                 return q, tilt, ax
@@ -131,6 +161,7 @@ def main():
     if FROM_FAR:                                           # user 2026-11-23: grab the far corners, fold them onto the near ones
         plan["Pa"], plan["Qa"], plan["Pb"], plan["Qb"] = plan["Qa"], plan["Pa"], plan["Qb"], plan["Pb"]
         px = plan["px"]; plan["px"] = [px[1], px[0], px[3], px[2]]
+        plan["raw"] = {k: (v[1], v[0], v[2]) for k, v in plan["raw"].items()}
     for (p, q), col in zip(((plan["px"][0], plan["px"][1]), (plan["px"][2], plan["px"][3])), ((0, 0, 255), (255, 0, 0))):
         cv2.arrowedLine(vis, tuple(int(x) for x in p), tuple(int(x) for x in q), col, 3, tipLength=0.08)
     cv2.putText(vis, f"{plan['a']}=red  {plan['b']}=blue  reach {plan['reach']}", (10, 470), 0, 0.5, (0, 0, 0), 2)
@@ -140,12 +171,40 @@ def main():
     seed = np.array(skill["grasp"]["q_deg"], float)
     jobs = {}
     for arm, P, Q in ((plan["a"], plan["Pa"], plan["Qa"]), (plan["b"], plan["Pb"], plan["Qb"])):
-        d = Q - P; close = [-d[1], d[0]]                    # jaws close across the carry direction (pinch the corner)
+        # SIDE-EDGE PINCH (2026-11-23): flat cloth slips out of jaws closing on its top. Fixed finger (kin tip) goes
+        # EDGE_OUT_MM outside the side edge, EDGE_IN_MM along it from the corner; the moving finger lies on the cloth
+        # and drags the edge into the fixed finger. Jaw line = sideways -> stays level when the tool tilts outward.
+        C, T, cen = plan["raw"][arm]
+        m = (T - C) / np.linalg.norm(T - C)                 # fold direction (carried corner -> target corner)
+        sn = np.array([-m[1], m[0]]); sn = sn if sn @ (C - cen) > 0 else -sn   # side edge outward normal
+        # the 4-corner fit is +-15 mm off on a crumpled edge: find the REAL edge in the cloth mask at this spot, walking
+        # outward from 40 mm inside until the mask ends
+        def real_edge(on_fit):                              # walk outward from 40 mm inside until the cloth mask ends
+            a0 = on_fit - 40.0 * sn
+            for k in range(90):
+                pt = a0 + k * sn; u, v = px_of(arm, cal, pt, 2.0)
+                if not (0 <= v < mask.shape[0] and 0 <= u < mask.shape[1]) or mask[v, u] == 0:
+                    return pt
+            return on_fit
+        e_far, e_near = real_edge(C + EDGE_IN_MM * m), real_edge(T - EDGE_IN_MM * m)
+        print(f"  {arm}: real side edge {float((e_far - C - EDGE_IN_MM * m) @ sn):+.0f} mm (far) "
+              f"{float((e_near - T + EDGE_IN_MM * m) @ sn):+.0f} mm (near) vs the corner fit", flush=True)
+        P = e_far + EDGE_OUT_MM * sn                         # fixed finger just outside the real edge
+        Q = e_near + EDGE_OUT_MM * sn                        # the same edge point after the fold lands over the near edge
+        close = sn
         sd = seed.copy(); sd[0] = -np.degrees(np.arctan2(P[1], P[0]))
-        q_hover, tilt_p, ax_p = ik_down(arm, cal, P, HOVER_MM, sd, close)
-        q_up, _, _ = ik_down(arm, cal, P, LIFT_MM, q_hover, close)
-        q_carry, tilt_q, _ = ik_down(arm, cal, Q, LIFT_MM, q_up, close)
-        q_place, _, _ = ik_down(arm, cal, Q, PLACE_MM, q_carry, close)
+        q_hover, tilt_p, ax_p = ik_down(arm, cal, P, HOVER_MM, sd, close, signed=True)
+        q_up, _, _ = ik_down(arm, cal, P, LIFT_MM, q_hover, close, signed=True)
+        q_carry, tilt_q, _ = ik_down(arm, cal, Q, LIFT_MM, q_up, close, signed=True)
+        q_place, _, _ = ik_down(arm, cal, Q, PLACE_MM, q_carry, close, signed=True)
+        xj = kin.fk(q_hover)[:3, 0]
+        for pt, col in ((P, (0, 255, 0)), (Q, (0, 160, 255))):
+            cv2.circle(vis, px_of(arm, cal, pt, 2.0), 6, col, -1)
+        mv_px = px_of(arm, cal, P - 30.0 * sn, 2.0)              # where the moving finger lands (~30 mm inward)
+        cv2.circle(vis, mv_px, 6, (255, 0, 255), 2)
+        cv2.imwrite(str(OUT / "fold_plan.jpg"), vis)
+        print(f"  {arm}: fixed finger at {np.round(P).tolist()} mm (r {np.hypot(*P):.0f}), x_jaw.out {float(xj[:2] @ sn):+.2f} "
+              f"level {abs(xj[2]):.2f}", flush=True)
         jobs[arm] = dict(P=P, Q=Q, close=close, q_hover=q_hover, q_up=q_up, q_carry=q_carry, q_place=q_place, ax=ax_p, tilt=(tilt_p, tilt_q))
         print(f"  {arm}: tool tilt at grasp {tilt_p} deg, at place {tilt_q} deg", flush=True)
     if DRY:
@@ -205,7 +264,7 @@ def main():
             if not hit:
                 hist = hist[1:] + [ld]                    # free air: keep the reference fresh
             z -= 2.0
-        z_g = contact if contact is not None else TOUCH_FLOOR_MM
+        z_g = max(contact - PINCH_SINK_MM, TOUCH_FLOOR_MM) if contact is not None else TOUCH_FLOOR_MM
         q, _ = kin.ik(np.array([J["P"][0], J["P"][1], tz + z_g]), mv.q, down=False, axis=J["ax"])
         mv.move(q, settle_s=0.3)
         return contact
