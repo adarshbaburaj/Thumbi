@@ -865,6 +865,16 @@ def camera_correct(f_xy, z, C, z0):
 
 
 def to_mm_z(u, v, z, calib):
+    """to_mm_z_base + the self-maintained correction calib['auto_corr'] (autocal.py, fitted from the mission's own picks)."""
+    xy = to_mm_z_base(u, v, z, calib)
+    C = calib.get("auto_corr")
+    if C is None:
+        return xy
+    C = np.asarray(C, float)
+    return (C @ np.array([xy[0], xy[1], 1.0])).tolist()
+
+
+def to_mm_z_base(u, v, z, calib):
     """Pixel -> arm (x, y) mm on the horizontal plane at height z (arm frame mm). Uses the 3D model when the arm has
     one (full DLT P_mm_to_px, else the camera-centre model camera_mm), else the flat calibration (which is only exact
     at the resting cube's top height)."""
@@ -940,4 +950,20 @@ def wrist_object(img, colour, fingers, pink_mask):
         key = abs(cand["e_px"]) + 0.3 * abs(c[1] - mid[1])           # nearest to the gap between the grips
         if best is None or key < best[0]:
             best = (key, cand)
+    if best is None and colour:
+        # COLOUR FALLBACK (2026-11-23: SAM 'toy block' missed an upright green cylinder seen side-on by a tilted wrist):
+        # the target's own colour, grips (and their red-ish pink) cut out, biggest blob of a plausible size
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        m = _hue_masks(hsv, s_min=60, v_min=40).get(colour)
+        if m is not None:
+            m = (m & ~(cv2.dilate((pink_mask > 0).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0)).astype(np.uint8)
+            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+            n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+            ok = [i for i in range(1, n) if 1500 <= st[i, cv2.CC_STAT_AREA] <= 0.25 * m.size]
+            if ok:
+                i = max(ok, key=lambda i: st[i, cv2.CC_STAT_AREA]); mk = lab == i
+                ys, xs = np.nonzero(mk); c = np.array([xs.mean(), ys.mean()]); proj = (np.c_[xs, ys] - mid) @ lat
+                best = (0.0, {"c": c.round(1).tolist(), "e_px": float(np.median(proj)),
+                              "w_px": float(np.percentile(proj, 97) - np.percentile(proj, 3)), "area": int(mk.sum()),
+                              "score": 0.0, "src": "colour"})
     return None if best is None else best[1]
