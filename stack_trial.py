@@ -216,7 +216,9 @@ def main():
             return False
         mv.follow(plan["lift"][1:], peak_deg_s=20)
         pos, load, cur = mv.grip_sense()                       # still holding after the lift? (run 2: lost it, carried air)
-        if not (pos > execute.GRIP_CLOSED + 2.0 and execute.pushback(load, cur)):
+        # held = the jaws are clearly stopped by the cube (empty jaws close to ~0.7; the red cube held at 19.9 with only
+        # 2.8 % load, the gentle grip) or a smaller gap that still pushes back
+        if not (pos > execute.GRIP_CLOSED + 5.0 or (pos > execute.GRIP_CLOSED + 2.0 and execute.pushback(load, cur))):
             say(f"cube {state['n'] + 1}: NOT held after the lift (jaw {pos:.1f}, load {load}) -> retry")
             mv.gripper(g_open, wait=0.3)
             return False
