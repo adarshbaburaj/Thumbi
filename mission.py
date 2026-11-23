@@ -476,6 +476,46 @@ def main():
 # --dry: no motors; plans are computed, and a "pick" just waits SIM_PICK_S and removes the object (logic test).
 SHAPE_BIN = {"cube": "red", "cylinder": "blue", "dodecahedron": "green", "pentagonal prism": "yellow"}
 CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other's object / bin
+# GRASP ZONE (user 2026-11-23: "only close when the object's centre dot is on the gripper's dot"). Measured on 91 wrist
+# photos taken at the close moment: successful grabs have the object centre ON the midpoint of the pink grips across the
+# jaws (median 0.00 grip gaps) and at the fingertip line, and look big (close to the camera = fingertips at its height).
+# This gate passes 12/16 successful grabs and stops 34/40 misses (22 off across, 10 off along, 15 not in view at all).
+GRASP_ZONE = True
+ZONE_E = 0.08                   # |offset across the jaws| / grip gap
+ZONE_F = (-0.40, 0.10)          # offset along the fingers / grip gap (negative = towards the camera side of the tips)
+ZONE_W_MIN = 0.30               # object width across the jaws / grip gap (smaller = too far = fingertips too high)
+
+
+def grasp_zone(img, colour, save=None):
+    """Is the object's centre on the gripper's dot (midpoint between the pink grips) in the wrist image?"""
+    fing, pm = perceive.wrist_fingers(img)
+    if fing is None:
+        return {"ok": True, "why": "grips not visible -> not judged"}
+    o = perceive.wrist_object(img, colour, fing, pm)
+    a_, b_ = np.asarray(fing[0], float), np.asarray(fing[1], float); gap = float(np.linalg.norm(b_ - a_))
+    lat = (b_ - a_) / gap; fwd = np.array([-lat[1], lat[0]]); mid = (a_ + b_) / 2
+    vis = img.copy() if save is not None else None
+    if vis is not None:
+        cv2.circle(vis, tuple(int(v) for v in mid), 8, (0, 255, 255), -1)          # the gripper's dot
+        box = [mid + lat * ZONE_E * gap * sx + fwd * (ZONE_F[0] if sy < 0 else ZONE_F[1]) * gap for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        cv2.polylines(vis, [np.array(box, np.int32)], True, (0, 255, 255), 2)
+    if o is None:
+        r = {"ok": False, "why": "object not in the wrist view"}
+    else:
+        d = np.array(o["c"]) - mid; e = float(d @ lat) / gap; f = float(d @ fwd) / gap; w = o["w_px"] / gap
+        bad = []
+        if abs(e) > ZONE_E: bad.append(f"{e:+.2f} gap across")
+        if not ZONE_F[0] <= f <= ZONE_F[1]: bad.append(f"{f:+.2f} gap along")
+        if w < ZONE_W_MIN: bad.append(f"looks small ({w:.2f}): fingertips too high")
+        r = {"ok": not bad, "e": round(e, 3), "f": round(f, 3), "w": round(w, 3),
+             "why": ("ON the dot" if not bad else "off the dot: " + ", ".join(bad))}
+        if vis is not None:
+            cv2.circle(vis, tuple(int(v) for v in o["c"]), 8, (0, 255, 0) if not bad else (0, 0, 255), -1)
+    if vis is not None:
+        cv2.putText(vis, r["why"][:60], (10, 30), 0, 0.7, (0, 255, 255), 2); cv2.imwrite(str(save), vis)
+    return r
+
+
 LOW_SIDE_MIN_R_MM = 225.0   # low side grasp only plannable this far out (offline IK check 2026-11-22)
 NEAR_BIN_PX = 45       # objects this close to a bin outline: no tilted (side) grasp
 NEAR_TIP_PX = 8        # planned fingertips this close to / inside a bin outline: do not descend
@@ -794,10 +834,10 @@ def g1_main():
             st["quit"] = True
 
     # ---------------------------------------------------------------- choosing work
-    MAX_TRIES, HARD_EXTRA = 5, 2     # user 2026-11-22: grasp #1 x2, #2 x2, then the arm PUSHES the object to an easier
-                                     # spot and tries #1 once more (5 tries); then HARD: skipped while anything else is
-                                     # left; at the end HARD_EXTRA more tries
-    NUDGE_AFTER = 4
+    MAX_TRIES, HARD_EXTRA = 3, 2     # user 2026-11-23: 3 failed tries -> the object goes to the BACK of the queue (HARD:
+                                     # skipped while anything else is left; at the end HARD_EXTRA more tries)
+                                     # (was 5: 2026-11-22 grasp #1 x2, #2 x2, push, #1 again)
+    NUDGE_AFTER = 3                  # on the 3rd miss the arm pushes the object to an easier spot for its later tries
 
     def eligible(o, allow_hard=False):
         if rnd > 1 and not (o["verified"] and o["shape"] in SHAPE_BIN):
@@ -1040,11 +1080,19 @@ def g1_main():
                             try:                            # the fingers), to diagnose misses instead of guessing
                                 gdir = HERE / "logs" / "grasp_frames"; gdir.mkdir(parents=True, exist_ok=True)
                                 tag = f"{time.strftime('%H%M%S')}_{a}_{o['id']}_try{info['failed'].get(o['tid'], 0) + 1}"
-                                cv2.imwrite(str(gdir / f"{tag}_wrist.jpg"), cam.fresh(f"{a}_wrist", settle_frames=1))
+                                w_img = cam.fresh(f"{a}_wrist", settle_frames=1)
+                                cv2.imwrite(str(gdir / f"{tag}_wrist.jpg"), w_img)
                                 cv2.imwrite(str(gdir / f"{tag}_top.jpg"), cam.fresh("top", settle_frames=0))
                                 rec["grasp_frame"] = tag
                             except Exception as e_:
+                                w_img = None
                                 print("  grasp photo failed:", e_, flush=True)
+                            if GRASP_ZONE and w_img is not None:
+                                z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone.jpg")
+                                rec.setdefault("zone", []).append(z_)
+                                print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
+                                if not z_["ok"]:
+                                    raise _JobAbort(f"grasp zone: {z_['why']}")
                         if name == "descend" and shape_check("descend", 0.05) is not None:
                             raise _JobAbort("shape corrected before the grasp")
                         if name == "descend":
@@ -1218,6 +1266,10 @@ def g1_main():
         except _JobAbort as e:
             rec["result"] = f"aborted: {e}"
             if not DRY: execute._retreat(mv, plan)
+            if str(e).startswith("grasp zone"):           # jaws NOT closed (object off the dot): counts as a try
+                info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
+                if info["failed"][o["tid"]] == MAX_TRIES:
+                    print(f"  [{a}] {o['id']}: {MAX_TRIES} tries failed -> back of the queue", flush=True)
         except ValueError as e:
             rec["result"] = f"cannot plan: {e}"; info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1   # next grasp may be reachable
             if "bin at" in str(e) and "out of reach" in str(e):   # live 7: right arm wasted 37 s on the left's blue bin
