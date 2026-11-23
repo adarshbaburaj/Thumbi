@@ -953,10 +953,22 @@ def wrist_object(img, colour, fingers, pink_mask):
     if best is None and colour:
         # COLOUR FALLBACK (2026-11-23: SAM 'toy block' missed an upright green cylinder seen side-on by a tilted wrist):
         # the target's own colour, grips (and their red-ish pink) cut out, biggest blob of a plausible size
+        # 2026-11-23 stack run: a RED cube under the gripper is dark (V 24-32) and the grips' rims are red-ish -> the
+        # fallback picked the left grip's rim. Now the whole finger (convex hull of each pink grip, grown 41 px) is
+        # cut out, and a second, dark-but-saturated pass (S > 80, V > 18) runs if the normal one finds nothing.
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        m = _hue_masks(hsv, s_min=60, v_min=40).get(colour)
-        if m is not None:
-            m = (m & ~(cv2.dilate((pink_mask > 0).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0)).astype(np.uint8)
+        fz = np.zeros(img.shape[:2], np.uint8)
+        pk = cv2.morphologyEx((pink_mask > 0).astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        n_, lab_, st_, _ = cv2.connectedComponentsWithStats(pk)
+        for i_ in range(1, n_):
+            if st_[i_, cv2.CC_STAT_AREA] > 1500:
+                cv2.fillPoly(fz, [cv2.convexHull(np.argwhere(lab_ == i_)[:, ::-1].astype(np.int32))], 1)
+        fz = cv2.dilate(fz, np.ones((41, 41), np.uint8)) > 0
+        for s_min, v_min in ((60, 40), (80, 18)):
+            m = _hue_masks(hsv, s_min=s_min, v_min=v_min).get(colour)
+            if m is None:
+                break
+            m = (m & ~fz).astype(np.uint8)
             m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
             n, lab, st, _ = cv2.connectedComponentsWithStats(m)
             ok = [i for i in range(1, n) if 1500 <= st[i, cv2.CC_STAT_AREA] <= 0.25 * m.size]
@@ -965,7 +977,8 @@ def wrist_object(img, colour, fingers, pink_mask):
                 ys, xs = np.nonzero(mk); c = np.array([xs.mean(), ys.mean()]); proj = (np.c_[xs, ys] - mid) @ lat
                 best = (0.0, {"c": c.round(1).tolist(), "e_px": float(np.median(proj)),
                               "w_px": float(np.percentile(proj, 97) - np.percentile(proj, 3)), "area": int(mk.sum()),
-                              "score": 0.0, "src": "colour"})
+                              "score": 0.0, "src": "colour" if v_min >= 40 else "colour-dark"})
+                break
     return None if best is None else best[1]
 
 
