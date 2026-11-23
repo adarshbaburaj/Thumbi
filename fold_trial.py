@@ -25,9 +25,10 @@ DRY = "--dry" in sys.argv
 SCOOP = "--side-pinch" not in sys.argv    # default (user 2026-11-23): FIXED jaw = spatula slid under the NEAR edge, moving jaw closes on top
 FROM_FAR = (not SCOOP) and "--from-near" not in sys.argv   # side pinch: grab the FAR corners (user: easier)
 SCOOP_IN_MM = 40.0               # along the near edge, this far in from the side corner
-SCOOP_BEFORE_MM, SCOOP_PAST_MM = 15.0, 22.0   # fixed fingertip starts this far before the edge (bare table), slides this far under it
+SCOOP_BEFORE_MM, SCOOP_PAST_MM = 8.0, 12.0    # fixed fingertip starts this far before the edge, slides this far under it
+                                               # (was 15+22: user 2026-11-23 "too long, the arm drags the cloth across the table")
 SCOOP_TILTS = (30, 25, 35, 20)   # tool tilted OUTWARD; 5-DOF arm can only tilt radially (IK check: 25 deg ok from r 170, 35 from 190)
-SCOOP_STEP_MM = 2.0
+SCOOP_STEP_MM = 4.0
 CLOTH_HELD_POS = 1.5             # jaw pos: empty 0.9-1.3, one cloth layer 1.8-2.0 (scoop test 2026-11-23)
 GRASP_TEST = "--grasp-test" in sys.argv   # pinch, lift 40 mm, photo, put back, release: no fold
 TEST_LIFT_MM = 40.0
@@ -287,8 +288,9 @@ def main():
 
     import tkinter as tk
     root = tk.Tk(); root.title("FOLD TRIAL - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=60, height=4); lab.pack()
-    st = {"go": False, "quit": False}
-    root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True))   # closing the window = Q (freeze), never a crash
+    st = {"go": False, "quit": False, "end": False}
+    # closing the window = Q (freeze); closing it again while frozen = end the program (arms hold where they are)
+    root.protocol("WM_DELETE_WINDOW", lambda: st.update(end=True) if st["quit"] else st.update(quit=True))
     root.bind("<Key>", lambda e: st.update(go=True) if e.char == " " else (st.update(quit=True) if e.char.lower() == "q" else None))
     while not st["go"] and not st["quit"]:
         try: lab.configure(text="SPACE = start the fold, Q = quit"); root.update()
@@ -369,8 +371,9 @@ def main():
                     q, e = kin.ik(np.array([xy[0], xy[1], tz + J["z_touch"]]), mv.q, down=False, axis=J["ax"])
                     if e > 3.0:
                         print(f"  [{arm}] slide step {k}: no IK ({e:.0f} mm) -> stop sliding here", flush=True); break
-                    g_cmd = 55.0 if f < 0.5 else 55.0 - (f - 0.5) / 0.5 * 25.0       # 55 -> 30 over the second half
-                    mv.move(q, grip=g_cmd, settle_s=0.08)
+                    f_edge = SCOOP_BEFORE_MM / (SCOOP_BEFORE_MM + SCOOP_PAST_MM)    # tip passes the cloth edge here
+                    g_cmd = 55.0 if f <= f_edge else 55.0 - (f - f_edge) / (1 - f_edge) * 30.0   # close once under the edge
+                    mv.move(q, grip=g_cmd, settle_s=0.03)
                     lag = float(np.abs(q - mv.read())[1:4].max())
                     if lag > 6.0:
                         print(f"  [{arm}] slide stopped at {f*100:.0f}%: pushing something (lag {lag:.1f} deg)", flush=True)
@@ -424,9 +427,9 @@ def main():
                 print(f"  [{arm}] home failed: {e}", flush=True)
     ts = [threading.Thread(target=run, args=(a,), daemon=True) for a in ("right", "left")]
     for t in ts: t.start()
-    while any(t.is_alive() for t in ts):
+    while any(t.is_alive() for t in ts) and not st["end"]:
         try:
-            lab.configure(text="FOLDING ... (Q = freeze both arms)" if not st["quit"] else "FROZEN (Q) - arms holding; Ctrl-C the program to end")
+            lab.configure(text="FOLDING ... (Q = freeze both arms)" if not st["quit"] else "FROZEN - arms holding. Close this window to end")
             root.update()
         except tk.TclError:
             st["quit"] = True                          # window gone -> freeze, keep the arm threads alive (no crash)
