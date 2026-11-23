@@ -481,6 +481,7 @@ CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other
 # jaws (median 0.00 grip gaps) and at the fingertip line, and look big (close to the camera = fingertips at its height).
 # This gate passes 12/16 successful grabs and stops 34/40 misses (22 off across, 10 off along, 15 not in view at all).
 GRASP_ZONE = True
+UI_HZ = 5.0                     # status board redraws per second (it flickered when redrawn every loop)
 ZONE_E = 0.08                   # |offset across the jaws| / grip gap
 ZONE_F = (-0.40, 0.10)          # offset along the fingers / grip gap (negative = towards the camera side of the tips)
 ZONE_W_MIN = 0.30               # object width across the jaws / grip gap (smaller = too far = fingertips too high)
@@ -880,7 +881,17 @@ def g1_main():
     ZONE = threading.Lock()
     lock = threading.Lock()
 
+    ui_last = {"t": 0.0, "text": None}
+
     def ui(extra=""):
+        # 2026-11-23 (user: "the board was flickering"): the main loop called this hundreds of times a second and
+        # re-set the label every time -> redraw at most UI_HZ and only when the text changed; keys are polled always
+        now = time.time()
+        if now - ui_last["t"] < 1.0 / UI_HZ and not extra:
+            try: root.update()
+            except tk.TclError: st["quit"] = True
+            return
+        ui_last["t"] = now
         el = 0 if info["t0"] is None else time.time() - info["t0"]
         objs, bins = world.snapshot()
         lines = [f"GAME 1 ROUND {rnd}  {'PAUSED (SPACE)' if st['pause'] else 'RUNNING'}   t {el:5.1f} s / 300   "
@@ -890,8 +901,11 @@ def g1_main():
         for a in names:
             lines.append(f"{a.upper():5s}: {arms[a]['status']}")
         lines += [extra, "SPACE pause/resume    Q stop (arms go to rest)"]
+        text = "\n".join(lines)
         try:
-            lab.configure(text="\n".join(lines)); root.update()
+            if text != ui_last["text"]:
+                lab.configure(text=text); ui_last["text"] = text
+            root.update()
         except tk.TclError:
             st["quit"] = True
 
