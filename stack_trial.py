@@ -427,6 +427,9 @@ def main():
         ax_g = np.asarray(plan["axis"], float); tilt_used = float(np.degrees(np.arccos(np.clip(-ax_g[2], -1, 1))))
         g_open = skill["gripper"]["open"] + 8
         say(f"cube {state['n'] + 1}: picking the {c['colour']} {c['size']} cube (tilt {tilt_used:.0f})")
+        q_tr = execute.transit_waypoint(mv.q, plan)          # like Game 1: never swing low over the table to q_pre
+        if q_tr is not None:
+            mv.move(q_tr, grip=g_open)
         mv.move(plan["q_pre"], grip=g_open)
         mv.follow(plan["descend"][1:], grip=g_open, peak_deg_s=20); mv.move(plan["q_grasp"], grip=g_open, settle_s=0.6)
         # the user's DOT check (perceive.grasp_zone): close only when the cube's centre is between the fingertips
@@ -500,6 +503,8 @@ def main():
                     break
                 ok = None
                 for k in range(2):
+                    if k:                                    # 2026-11-23: the retry re-looked with the arm over the
+                        execute.go_home_safe(mv, rest, cal, park=True)   # cube -> 'not on the table' -> park first
                     ok = place_one(c)
                     if ok is not False:
                         break
