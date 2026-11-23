@@ -206,9 +206,14 @@ def main():
                 continue                                   # already have a point here
             # guard (user 13:45: the first run pushed a bin): after 4 placements, fit a provisional px<->mm map and
             # skip spots that would land within ~70 mm of anything the camera sees (bins, boxes, other objects)
-            good = points                                  # hand-placed ones are good enough for this guard
-            if len(good) >= 4:
-                A_, _, _ = fit_affine(np.array([p["px"] for p in good], float), np.array([p["xyz_mm"][:2] for p in good], float))
+            # 2026-11-23: only PLACED (table-height) points, never the lifted ones (same xy, other px -> with 2 spots
+            # the fit was degenerate and every spot was 'off-image'); too few / too clustered -> the current calibration
+            good = [p for p in points if not p.get("held")]
+            mm_g = np.array([p["xyz_mm"][:2] for p in good], float).reshape(-1, 2)
+            spread_ok = len(good) >= 4 and np.linalg.svd(mm_g - mm_g.mean(0), compute_uv=False)[-1] > 40.0
+            A_ = (fit_affine(np.array([p["px"] for p in good], float), mm_g)[0] if spread_ok
+                  else np.asarray(calib["A_px_to_mm"], float))
+            if True:
                 Ai = np.linalg.inv(np.vstack([A_, [0, 0, 1]]))
                 u, v = (Ai @ [c[0], c[1], 1.0])[:2]
                 busy = obstacle_mask(rest_img[0]) if rest_img[0] is not None else np.zeros((480, 640), bool)
