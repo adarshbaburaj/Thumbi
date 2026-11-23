@@ -30,7 +30,7 @@ if "--offline" in ARGS:
     socket.socket.connect = _guard
 
 import cv2
-import kin, perceive, brain, execute, judge, cams, viz, two_arm, assist, cost, autotune
+import kin, perceive, brain, execute, judge, cams, viz, two_arm, assist, cost, autotune, autocal
 from execute import Mover
 
 FOLLOWER_PORT, ARM_ID = two_arm.RIGHT_PORT, two_arm.RIGHT_ID
@@ -484,6 +484,8 @@ GRASP_ZONE = True
 ZONE_E = 0.08                   # |offset across the jaws| / grip gap
 ZONE_F = (-0.40, 0.10)          # offset along the fingers / grip gap (negative = towards the camera side of the tips)
 ZONE_W_MIN = 0.30               # object width across the jaws / grip gap (smaller = too far = fingertips too high)
+ZONE_NUDGE_MAX = 0.25           # only off ACROSS by up to this much -> nudge sideways at the grasp height and re-check
+ZONE_NUDGES = 2                 # (wrist centring is done from above: at the grasp height objects read ~5-7 mm off)
 
 
 def grasp_zone(img, colour, save=None):
@@ -508,6 +510,7 @@ def grasp_zone(img, colour, save=None):
         if not ZONE_F[0] <= f <= ZONE_F[1]: bad.append(f"{f:+.2f} gap along")
         if w < ZONE_W_MIN: bad.append(f"looks small ({w:.2f}): fingertips too high")
         r = {"ok": not bad, "e": round(e, 3), "f": round(f, 3), "w": round(w, 3),
+             "across_only": bool(bad) and abs(e) <= ZONE_NUDGE_MAX and ZONE_F[0] <= f <= ZONE_F[1] and w >= ZONE_W_MIN,
              "why": ("ON the dot" if not bad else "off the dot: " + ", ".join(bad))}
         if vis is not None:
             cv2.circle(vis, tuple(int(v) for v in o["c"]), 8, (0, 255, 0) if not bad else (0, 0, 255), -1)
@@ -1091,6 +1094,23 @@ def g1_main():
                                 z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone.jpg")
                                 rec.setdefault("zone", []).append(z_)
                                 print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
+                                for k_ in range(ZONE_NUDGES):
+                                    if z_["ok"] or not z_.get("across_only"):
+                                        break
+                                    # NUDGE at the grasp height: object width gives mm per gap; image-right grip = tool -x
+                                    mm_per_gap = OBJ_W_MM.get(o["size"], 30.0) / max(z_["w"], 0.2)
+                                    e_mm = z_["e"] * mm_per_gap
+                                    Tq = kin.fk(mv.q); xh = Tq[:3, 0].copy(); xh[2] = 0.0; xh /= max(1e-6, np.linalg.norm(xh))
+                                    d = -(arms[a].get("finger_sign") or 1.0) * e_mm * xh
+                                    q_n, e_ik = kin.ik(Tq[:3, 3] + d, mv.q, down=False, axis=Tq[:3, 2])
+                                    if e_ik > 3.0 or abs(e_mm) > 20.0:
+                                        break
+                                    print(f"  [{a}] grasp zone: nudge {e_mm:+.1f} mm across the jaws", flush=True)
+                                    mv.move(q_n, settle_s=0.3)
+                                    w_img = cam.fresh(f"{a}_wrist", settle_frames=1)
+                                    z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone{k_ + 1}.jpg")
+                                    rec["zone"].append(z_)
+                                    print(f"  [{a}] grasp zone after nudge: {z_['why']}", flush=True)
                                 if not z_["ok"]:
                                     raise _JobAbort(f"grasp zone: {z_['why']}")
                         if name == "descend" and shape_check("descend", 0.05) is not None:
@@ -1153,6 +1173,18 @@ def g1_main():
                             rec["servo_total_mm"] = np.round(total, 1).tolist(); rec["servo_vlm"] = ans
                             servo_shift[:] = total
                             print(f"  [{a}] wrist centring done: moved {np.round(total, 1).tolist()} mm; Qwen says centred: {ans}", flush=True)
+                            if ans is True and not DRY:          # AUTOCAL point (works on misses too): where it really is
+                                try:
+                                    z_o = float(tz[a] + OBJ_TOP_MM.get(o["size"], 30.0))
+                                    xy_cam = np.array(perceive.to_mm_z(o["u"], o["v"], z_o, cal[a]))
+                                    autocal.log_point(a, "wrist", (o["u"], o["v"]), z_o, xy_cam + np.asarray(total, float),
+                                                      shape=o.get("shape"), size=o["size"])
+                                    info.setdefault("wrist_shifts", {}).setdefault(a, []).append(list(np.asarray(total, float)))
+                                    if autocal.drifting(info["wrist_shifts"][a]):
+                                        print(f"  [{a}] CALIBRATION DRIFT: the wrist camera keeps correcting > {autocal.DRIFT_MM:.0f} mm "
+                                              f"-> auto refit at the end of the round", flush=True)
+                                except Exception as e_:
+                                    print("  autocal point failed:", e_, flush=True)
                         except execute.Contact:
                             raise
                         except Exception as e_:
@@ -1205,11 +1237,9 @@ def g1_main():
                 try:
                     Tg = kin.fk(plan["q_grasp"]); w_ = float(rock.get("width_mm") or 30.0)
                     jc = Tg[:3, 3] - (w_ / 2) * Tg[:3, 0]
-                    with open(HERE / f"calib_points_auto_{a}.jsonl", "a") as f_:
-                        f_.write(json.dumps({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "px": [o["u"], o["v"]], "size": o["size"],
-                                             "shape": o.get("shape"), "jaw_centre_mm": jc.round(1).tolist(),
-                                             "z_top_mm": float(tz[a] + OBJ_TOP_MM.get(o["size"], 30.0)), "style": rock.get("style"),
-                                             "binned": bool(ok)}) + "\n")
+                    autocal.log_point(a, "held", (o["u"], o["v"]), float(tz[a] + OBJ_TOP_MM.get(o["size"], 30.0)), jc[:2],
+                                      size=o["size"], shape=o.get("shape"), jaw_centre_mm=jc.round(1).tolist(),
+                                      style=rock.get("style"), binned=bool(ok))
                 except Exception as e_:
                     print("  auto-calib point failed:", e_, flush=True)
             if ok and not DRY and rock.get("demo") is None:
@@ -1443,6 +1473,12 @@ def g1_main():
             print("  world stats:", world.stats, flush=True)
         except Exception as e_:
             print("  table dump failed:", e_, flush=True)
+        if not DRY:                                       # SELF-MAINTAINING CALIBRATION (autocal.py): no user session
+            for a_ in names:
+                try:
+                    autocal.refit(a_, say=lambda m_: print(m_, flush=True))
+                except Exception as e_:
+                    print(f"  autocal {a_} failed: {e_}", flush=True)
         out = HERE / "logs" / time.strftime(f"g1_round{rnd}_%Y%m%d_%H%M%S{'_dry' if DRY else ''}.json")
         json.dump({"round": rnd, "arms": names, "dry": DRY, "elapsed_s": round(el, 1), "done_t": info["done_t"],
                    "binned": info["binned"], "points_if_correct": info["points"], "jobs": info["log"],
