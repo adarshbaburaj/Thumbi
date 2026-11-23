@@ -7,7 +7,7 @@ spot). The right arm then picks it from there into the bin as usual.
 Reach: the painted workspace masks (paint_workspace.py -> workspace_<arm>.png) if they exist, else a geometric +
 IK check. Frames: calib.json (right) and calib_left.json (left), both px -> own-base mm.
 """
-import json
+import json, time
 from pathlib import Path
 import cv2
 import numpy as np
@@ -25,7 +25,17 @@ def connect(arm):
     """Connect a follower and refuse if the port's motors don't match the calibration file (= wrong arm on that port)."""
     from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
     port, aid = PORTS[arm]
-    f = SOFollower(SOFollowerRobotConfig(port=port, id=aid, max_relative_target=5.0)); f.connect(calibrate=False)
+    for k in range(3):                    # 2026-11-23: one missed status packet at connect ('Lock' on id 5) killed a run
+        f = SOFollower(SOFollowerRobotConfig(port=port, id=aid, max_relative_target=5.0))
+        try:
+            f.connect(calibrate=False); break
+        except ConnectionError as e:
+            print(f"  {arm} arm: connect try {k + 1} failed ({str(e)[:80]}) -> retry", flush=True)
+            try: f.bus.port_handler.closePort()
+            except Exception: pass
+            if k == 2:
+                raise
+            time.sleep(0.5)
     if not f.is_calibrated:
         f.disconnect()
         raise SystemExit(f"{arm} arm: {port} does not match calibration '{aid}' (homing offsets differ) -> "
