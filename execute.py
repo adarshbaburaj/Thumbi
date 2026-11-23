@@ -605,7 +605,8 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         axis0 = np.array([u_[0] * np.sin(t_), u_[1] * np.sin(t_), -np.cos(t_)])
         seed[4] = roll_for_close(seed, [-u_[1], u_[0]])
         h = float(rock.get("width_mm") or (22.0 if rock.get("size") == "large" else 15.0)) / 2
-        centre = np.array([x, y, table_z(calib) + LOW_GRASP_H_MM.get(rock.get("size"), 12.0)])
+        # grip_h_mm (optional, e.g. a tall cup for pouring): fingertip height above the table; default = object middle
+        centre = np.array([x, y, table_z(calib) + float(rock.get("grip_h_mm") or LOW_GRASP_H_MM.get(rock.get("size"), 12.0))])
         tip = centre + LOW_DEEP_MM * np.r_[u_, 0.0]
         for _ in range(2):                              # the object sits h mm toward -x of the fixed-finger face
             q_, _e = kin.ik(tip, seed, down=False, axis=axis0)
