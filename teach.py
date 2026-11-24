@@ -16,7 +16,7 @@ import kin, perceive, brain
 HERE = Path(__file__).parent
 REC = HERE / "recordings"
 J = [f"{j}.pos" for j in kin.JOINTS]
-FOLLOWER_PORT, LEADER_PORT, ARM_ID = "/dev/ttyFollowerLeft", "/dev/ttyLeaderRight", "thumbi_right"
+LEADER_PORT, ARM_ID = "/dev/ttyLeaderRight", "thumbi_right"   # follower port: two_arm.PORTS (the old map here was swapped)
 WRIST_CAM = "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0"
 
 
@@ -29,11 +29,11 @@ def _cam(path):
 def record():
     import tkinter as tk
     from PIL import Image, ImageTk
-    from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
     from lerobot.teleoperators.so_leader import SOLeader, SOLeaderTeleopConfig
-    follower = SOFollower(SOFollowerRobotConfig(port=FOLLOWER_PORT, id=ARM_ID, max_relative_target=5.0))
+    import two_arm
+    follower = two_arm.connect("right")              # refuses a port <-> calibration mismatch
     leader = SOLeader(SOLeaderTeleopConfig(port=LEADER_PORT, id=ARM_ID))
-    follower.connect(calibrate=False); leader.connect(calibrate=False)
+    leader.connect(calibrate=False)
     top, wrist = _cam(perceive.TOP_CAM), _cam(WRIST_CAM)
     root = tk.Tk(); root.title("chand teach"); panel = tk.Label(root); panel.pack()
     keys = []

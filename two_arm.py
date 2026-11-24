@@ -19,6 +19,10 @@ HERE = Path(__file__).parent
 LEFT_PORT, LEFT_ID = "/dev/ttyFollowerLeft", "thumbi_left"
 RIGHT_PORT, RIGHT_ID = "/dev/ttyFollowerRight", "thumbi_right"
 PORTS = {"right": (RIGHT_PORT, RIGHT_ID), "left": (LEFT_PORT, LEFT_ID)}   # ONE place for arm <-> port <-> calibration id
+# LeRobot clips every motor's target to +-max_relative_target around its PRESENT position. For the gripper that capped
+# the squeeze at 5 % of jaw travel (a 'squeeze 8' was really 5). The grip force now comes from the gripper Torque_Limit
+# (execute.grasp_ff), so the gripper is exempt; the 5 joints keep the 5 deg/tick safety clip.
+MAX_REL = {j: 5.0 for j in execute.JOINTS} | {"gripper": 100.0}
 
 
 def connect(arm):
@@ -26,7 +30,7 @@ def connect(arm):
     from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
     port, aid = PORTS[arm]
     for k in range(3):                    # 2026-11-23: one missed status packet at connect ('Lock' on id 5) killed a run
-        f = SOFollower(SOFollowerRobotConfig(port=port, id=aid, max_relative_target=5.0))
+        f = SOFollower(SOFollowerRobotConfig(port=port, id=aid, max_relative_target=dict(MAX_REL)))
         try:
             f.connect(calibrate=False); break
         except ConnectionError as e:

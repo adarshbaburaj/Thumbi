@@ -11,7 +11,6 @@ import json, time
 from pathlib import Path
 import tkinter as tk
 import numpy as np
-from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
 import kin
 
 HERE = Path(__file__).parent
@@ -19,8 +18,8 @@ J = [f"{j}.pos" for j in kin.JOINTS]
 
 
 def main():
-    f = SOFollower(SOFollowerRobotConfig(port="/dev/ttyFollowerLeft", id="thumbi_right"))
-    f.connect(calibrate=False)
+    import two_arm
+    f = two_arm.connect("right")                 # refuses a port <-> calibration mismatch
     f.bus.disable_torque()
     root = tk.Tk(); root.title("chand: teach bin centre (right arm)")
     lab = tk.Label(root, font=("Sans", 16), width=60, height=6, justify="left"); lab.pack()
