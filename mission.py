@@ -766,11 +766,21 @@ def g1_main():
         n = info["failed"].get(o["tid"], 0)
         return (float(rt[0]), float(rt[1]) + SEARCH_TANG_MM[min(n, len(SEARCH_TANG_MM) - 1)])
 
+    crowded_t = {}
+
     def request_plan(a, o, bp):
         k = plan_key(a, o, bp)
+        if k in crowded_t and time.time() - crowded_t[k] > 3.0:   # neighbours move / get binned: look again
+            plans.pop(k, None); crowded_t.pop(k, None)
         if k in plans or k in plan_futs:
             return k
-        rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
+        try:
+            rock = g_rock(a, o)
+        except ValueError as e:           # 'crowded: every grasp style would hit something' -> unplannable for now
+            plans[k] = (None, str(e))     # (raised in the main loop before 24 Nov and killed the whole mission)
+            crowded_t[k] = time.time()
+            return k
+        x, y = rock["x_mm"], rock["y_mm"]
         bx, by = target_mm(a, o, bp, rock, _dest(o, rnd))
         rt = rt_for(a, o)
         demo = rock.get("demo") is not None                 # demo grasps already carry height + offset: no memory/dz
