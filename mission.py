@@ -480,6 +480,7 @@ CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other
 # jaws (median 0.00 grip gaps) and at the fingertip line, and look big (close to the camera = fingertips at its height).
 # This gate passes 12/16 successful grabs and stops 34/40 misses (22 off across, 10 off along, 15 not in view at all).
 GRASP_ZONE = True
+MAX_CORR_TILT_DEG, MAX_CORR_JAW_DEG = 8.0, 10.0   # a camera correction may translate the hand, not re-orient it
 UI_HZ = 5.0                     # status board redraws per second (it flickered when redrawn every loop)
 from perceive import ZONE_E, ZONE_F, ZONE_W_MIN, ZONE_NUDGE_MAX, ZONE_NUDGES, grasp_zone   # shared (perceive.py)
 
@@ -1207,8 +1208,17 @@ def g1_main():
                                 if np.linalg.norm(total + d) > 40.0:
                                     log.append({"it": it, "note": "correction > 40 mm, stop"}); break
                                 sh = np.asarray(plan.get("shift") or (0.0, 0.0), float) + d
-                                new = execute.plan_pick(rock, sk, cal[a], shift=tuple(sh), tilt_min=plan.get("tilt_min", 0.0),
-                                                        dz=plan.get("dz", 0.0), bin_xy=(bx, by))
+                                # re-plan the SAME grasp the hand is lined up for (plan['rock']): the job's fresh look can
+                                # carry another predicted angle -> a 22-95 deg wrist spin at the object (24 Nov)
+                                new = execute.plan_pick(plan.get("rock") or rock, sk, cal[a], shift=tuple(sh), tilt_min=plan.get("tilt_min", 0.0),
+                                                        dz=plan.get("dz", 0.0), bin_xy=(bx, by), blend_only=plan.get("tilt_blend"))
+                                tilt_, jaw_, mm_ = execute.pose_change(mv.q, new["q_pre"])
+                                if tilt_ > MAX_CORR_TILT_DEG or jaw_ > MAX_CORR_JAW_DEG or mm_ > np.linalg.norm(d) + 10.0:
+                                    # 24 Nov user: 'perfect point, then a strange spin' -> a correction only translates the hand
+                                    why_ = f"tool tilt {tilt_:.0f} deg, jaw turn {jaw_:.0f} deg, tip {mm_:.0f} mm for a {np.linalg.norm(d):.0f} mm shift"
+                                    log.append({"it": it, "note": "kept the pose: " + why_})
+                                    print(f"  [{a}] wrist centring: would re-orient the gripper ({why_}) -> kept the pose", flush=True)
+                                    break
                                 plan.update(new); total += d
                                 mv.move(plan["q_pre"], grip=g_o, settle_s=0.4)
                             img_w = cam.fresh(f"{a}_wrist", settle_frames=1)
