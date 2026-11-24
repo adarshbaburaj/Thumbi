@@ -10,7 +10,7 @@ Rewards (what is good / what to avoid):
     binned +1.0 | held but dropped on the way +0.4 | missed (jaws on air) 0.0 | arm pushed until the guard stopped it -0.5
 Memory: grasp_brain.jsonl (one line per try, incl. the wrist photo tag). Lessons: grasp_lessons.md (human-readable).
 """
-import json, time
+import json, os, time
 from pathlib import Path
 import numpy as np
 
@@ -99,6 +99,13 @@ class GraspBrain:
         tried = tried or {}
         a, b = self.posterior(arm, shape, size)
         opts = [s for s in (allowed or STYLES) if tried.get(s, 0) < 2] or list(allowed or STYLES)
+        # user mix (2026-11-24 "most from the top, some from the side"): CHAND_TOP_SHARE=0.75 -> each choice first draws
+        # the family (top = vertical_*, side = tilted/low_side), then Thompson sampling inside it (falls back if empty)
+        share = os.environ.get("CHAND_TOP_SHARE")
+        if share:
+            top = self.rng.random() < float(share)
+            fam = [s for s in opts if s.startswith("vertical") == top]
+            opts = fam or opts
         draws = {s: self.rng.beta(a[s], b[s]) for s in opts}
         return max(draws, key=draws.get)
 
