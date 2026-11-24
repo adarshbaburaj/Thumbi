@@ -445,10 +445,11 @@ def main():
             say("missed (jaws closed on air)"); mv.gripper(g_open, wait=0.3); mv.follow(plan["lift"][1:], peak_deg_s=25)
             return False
         mv.follow(plan["lift"][1:], peak_deg_s=20)
-        pos, load, cur = mv.grip_sense()                       # still holding after the lift? (run 2: lost it, carried air)
-        # held = the jaws are clearly stopped by the cube (empty jaws close to ~0.7; the red cube held at 19.9 with only
-        # 2.8 % load, the gentle grip) or a smaller gap that still pushes back
-        if not (pos > execute.GRIP_CLOSED + 5.0 or (pos > execute.GRIP_CLOSED + 2.0 and execute.pushback(load, cur))):
+        # still holding after the lift? (run 2: lost it, carried air). The jaw is now commanded fully closed with a
+        # force cap (execute.grasp_ff): a held cube = jaw stopped AND ~the cap in load; a lost cube = jaw at ~0.9.
+        # (run 3's 'held at 19.9 with 2.8 % load' was the old position squeeze running out of error.)
+        held, pos, load, cur = mv.holding()
+        if not held:
             say(f"cube {state['n'] + 1}: NOT held after the lift (jaw {pos:.1f}, load {load}) -> retry")
             mv.gripper(g_open, wait=0.3)
             return False

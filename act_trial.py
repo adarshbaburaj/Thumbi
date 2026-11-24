@@ -30,7 +30,9 @@ A = ap.parse_args()
 E = Path.home() / "workspaces/lerobot_v061_env/bin"
 CAL_DIR = Path.home() / ".cache/huggingface/lerobot/calibration/robots/so_follower"
 OLD = Path.home() / "chand/thumbi_right_motorcal_before_20261122.json"
-DEMO_ID, LIVE_ID, PORT = "thumbi_right_demo", "thumbi_right", "/dev/ttyFollowerRight"
+import two_arm
+DEMO_ID, LIVE_ID = "thumbi_right_demo", "thumbi_right"
+PORT = two_arm.PORTS["right"][0]          # the ONE arm <-> port map
 CAMS = ("{ top: {type: opencv, index_or_path: /dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index0, width: 640, "
         "height: 480, fps: 30, fourcc: MJPG}, wrist: {type: opencv, index_or_path: "
         "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0, width: 640, height: 480, fps: 30, fourcc: MJPG}}")
@@ -47,6 +49,14 @@ def robot(id_):
 def write_cal(id_):
     """Write calibration file `id_` into the motors (arm must be at rest: torque goes off for the EEPROM write)."""
     r = robot(id_)
+    # the motors on PORT must hold the right arm's live OR demo calibration (a crash mid-trial leaves the demo one);
+    # anything else = another arm on this port -> never write the right arm's calibration into it
+    now = {m: c.homing_offset for m, c in r.bus.read_calibration().items()}
+    known = {k: {m: c["homing_offset"] for m, c in json.loads((CAL_DIR / f"{k}.json").read_text()).items()}
+             for k in (LIVE_ID, DEMO_ID) if (CAL_DIR / f"{k}.json").exists()}
+    if not any(now == v for v in known.values()):
+        r.disconnect()
+        raise SystemExit(f"{PORT}: homing offsets {now} match neither {list(known)} -> wrong arm on this port? Not writing.")
     r.bus.disable_torque()
     r.bus.write_calibration(r.calibration)
     ok = r.is_calibrated
