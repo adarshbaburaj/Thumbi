@@ -958,6 +958,8 @@ def g1_main():
         if info["assist_req"] == a:
             info["assist_req"] = None                    # re-requested below only if this arm still wants a handover
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
+        for k_ in [k_ for k_, t_ in crowded_t.items() if time.time() - t_ > 3.0]:   # 'crowded' expires: re-check it
+            plans.pop(k_, None); crowded_t.pop(k_, None)   # (live 24 Nov: green L stayed skipped after its neighbour was binned)
         cands = []; want_assist = []
         allow_hard = not any(eligible(o) for o in objs)     # hard objects only once nothing else is left
         for o in objs:
