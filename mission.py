@@ -1261,7 +1261,7 @@ def g1_main():
                         return nb if np.hypot(nb[0] - p["bin_xy"][0], nb[1] - p["bin_xy"][1]) > BIN_MOVED_MM else None
                     plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
                     res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
-                                             rebin=None if rock.get("handoff") else rebin, ladder=False)
+                                             rebin=None if rock.get("handoff") else rebin, ladder="g1")
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
