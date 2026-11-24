@@ -729,6 +729,8 @@ G1_DROP_INTO_MM = 65.0     # release tip height above the table, INSIDE the bin 
 G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
 LOW_GRASP_H_MM = {"small": 11.0, "large": 18.0}   # low side grasp: fingertip height = about the object's middle
 LOW_DEEP_MM = 6.0                                  # fingertips this far past the object centre (object deep in the jaws)
+G1_OPEN_LARGE = 45.0     # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
+G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
 G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
                                         # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
 
@@ -1027,6 +1029,9 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     the next pick starts from there)."""
     g = skill["gripper"]
     g_open = g["open"] + 8          # a little wider than the demo for slack
+    rk = plan.get("rock") or {}
+    if rk.get("size") == "large":   # large objects touch at 23-30 % jaw: 31 % left ~2 mm slack -> a fingertip landed
+        g_open = max(g_open, G1_OPEN_LARGE)   # ON the cube top and the close slid over it (24 Nov photos)
     home = mv.q.copy() if end_pose is None or isinstance(end_pose, str) else np.asarray(end_pose, float)   # rest or scan pose
     out = {"aim": []}
     step("approach")
@@ -1078,11 +1083,23 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     ff = close("1 planned")
     # ladder=False (Game 1, user 2026-11-22): ONE grasp per job; a miss is retried by the mission with the NEXT
     # suggested grasp point/angle from a fresh look (perceive.grasp_candidates), not by sliding in place
-    if ladder and not ff["held"]:
+    # ladder="g1" (2026-11-24, user: bring back what grasped well = the Chand 'wider + deeper' retry): ONE in-place
+    # retry after a close on air: jaws to G1_RETRY_OPEN (a fingertip resting on the object top drops beside it),
+    # side/tilted grasps also slide 10 mm deeper; top grasps stay put (no dragging open fingers over the object)
+    if ladder == "g1" and not ff["held"] and ff.get("contact") is None:
+        vertical = str(rk.get("style", "")).startswith("vertical")
+        try:
+            slid = (not vertical) and slide_deeper(10.0, G1_RETRY_OPEN)
+        except ValueError:                           # no IK 10 mm deeper: just widen in place
+            slid = False
+        if not slid:
+            mv.gripper(G1_RETRY_OPEN, wait=0.3); mv.move(plan["q_grasp"], grip=G1_RETRY_OPEN, settle_s=0.6)
+        ff = close("2 wider" + (" + 10 mm deeper" if slid else ""))
+    if ladder is True and not ff["held"]:
         slide_deeper(10.0, 45.0); ff = close("2 wider + 10 mm deeper")
-    if ladder and not ff["held"]:
+    if ladder is True and not ff["held"]:
         slide_deeper(10.0, 58.0); ff = close("3 widest + 10 mm deeper")
-    if ladder and not ff["held"]:
+    if ladder is True and not ff["held"]:
         # ------------------------------------------------ troubleshooting (3 simple grasps failed)
         jaws = 58.0
         mv.gripper(jaws, wait=0.25)
