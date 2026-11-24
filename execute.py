@@ -632,7 +632,16 @@ def roll_for_close(seed, close_dir_mm):
     return float(best)
 
 
-def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy=None):
+def pose_change(q0, q1):
+    """How much the GRIPPER changes between two joint poses: (tool-axis tilt deg, jaw-line turn deg, tip move mm).
+    A camera correction should translate the hand, not re-orient it (24 Nov: 'perfect point, then a strange spin')."""
+    T0, T1 = kin.fk(np.asarray(q0, float)), kin.fk(np.asarray(q1, float))
+    tilt = np.degrees(np.arccos(np.clip(T0[:3, 2] @ T1[:3, 2], -1, 1)))
+    jaw = np.degrees(np.arccos(np.clip(abs(T0[:3, 0] @ T1[:3, 0]), -1, 1)))      # jaw line: mod 180
+    return float(tilt), float(jaw), float(np.linalg.norm(T1[:3, 3] - T0[:3, 3]))
+
+
+def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy=None, blend_only=None):
     """Joint targets for one rock, from the demo's grasp style:
     the demo's tip offset and tool tilt are expressed relative to the rock's direction from the base and
     rotated to the new rock. Seeded from the demo grasp joints so the arm uses the same posture."""
@@ -676,7 +685,9 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         blends = (0.0, 0.1, 0.2)                        # stay low; a steeper tool is the 'tilted' style
     if rock.get("close_dir_mm") is not None:     # a chosen jaw angle needs a near-VERTICAL tool (level jaws at any roll)
         blends = (1.0, 0.85, 0.75, 0.5, 0.25, 0.0)
-    for blend in [b for b in blends if b >= tilt_min - 1e-9]:   # tilt_min > 0: steeper attack
+    if blend_only is not None:        # a small CORRECTION of an existing plan keeps its tool tilt (24 Nov: a 12 mm wrist-
+        blends = (float(blend_only),)  # centring shift re-picked another tilt + wrist roll -> a 38 deg spin at the grasp)
+    for blend in [b for b in blends if b >= tilt_min - 1e-9 or blend_only is not None]:   # tilt_min > 0: steeper attack
         axis = (1 - blend) * axis0 + blend * np.array([0, 0, -1.0]); axis /= np.linalg.norm(axis)
         q_grasp, e1 = kin.ik(tip, seed, down=False, axis=axis)
         if rock.get("close_dir_mm") is not None:            # re-pick the roll for THIS tool axis, then re-solve
@@ -1066,7 +1077,7 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     def slide_deeper(mm, jaws):
         nonlocal plan
         mv.gripper(jaws, wait=0.25)
-        new = replan(plan, (mm, 0.0))
+        new = replan(plan, (mm, 0.0), blend_only=plan.get("tilt_blend"))
         path, err = line(plan["tip"], new["tip"], mv.q, new["axis"], step_mm=5)
         if err <= 6:
             mv.follow(path[1:], grip=jaws, peak_deg_s=15); mv.move(new["q_grasp"], grip=jaws, settle_s=0.5)
@@ -1092,8 +1103,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
             slid = (not vertical) and slide_deeper(10.0, G1_RETRY_OPEN)
         except ValueError:                           # no IK 10 mm deeper: just widen in place
             slid = False
-        if not slid:
-            mv.gripper(G1_RETRY_OPEN, wait=0.3); mv.move(plan["q_grasp"], grip=G1_RETRY_OPEN, settle_s=0.6)
+        if not slid:                                 # stay exactly here (a grasp-zone nudge may have moved us off q_grasp)
+            mv.gripper(G1_RETRY_OPEN, wait=0.3); mv.move(mv.q, grip=G1_RETRY_OPEN, settle_s=0.6)
         ff = close("2 wider" + (" + 10 mm deeper" if slid else ""))
     if ladder is True and not ff["held"]:
         slide_deeper(10.0, 45.0); ff = close("2 wider + 10 mm deeper")
