@@ -78,15 +78,14 @@ def draw(img, z, b=None):
 # ---------------------------------------------------------------------------------------------- teach
 def teach(arm):
     import tkinter as tk
-    from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
     import execute, cams, selfcal
     from execute import Mover
     skill = json.loads((HERE / "skill.json").read_text())
     cal = json.loads((HERE / {"right": "calib.json", "left": "calib_left.json"}[arm]).read_text())
     g = skill["gripper"]; g_open = g["open"] + 8
-    port = {"right": "/dev/ttyFollowerLeft", "left": "/dev/ttyFollowerRight"}[arm]
     cam = cams.Cams.start((f"{arm}_wrist",))
-    f = SOFollower(SOFollowerRobotConfig(port=port, id=f"thumbi_{arm}", max_relative_target=5.0)); f.connect(calibrate=False)
+    import two_arm
+    f = two_arm.connect(arm)                     # refuses a port <-> calibration mismatch
     execute.boost_gripper(f)
     root = tk.Tk(); root.title(f"chand: teach capture zone ({arm.upper()} arm)")
     lab = tk.Label(root, font=("Sans", 15), width=70, height=5, justify="left"); lab.pack()

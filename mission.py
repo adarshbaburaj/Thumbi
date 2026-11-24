@@ -134,7 +134,6 @@ def _tip_px(arm, q):
 
 def main():
     import tkinter as tk
-    from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
     skill = json.load(open(HERE / "skill.json")); rule = skill["rule"]
     calib = perceive.load_calib()
     root = tk.Tk(); root.title("chand mission (two arms)")
@@ -152,14 +151,14 @@ def main():
     print("cameras on:", list(cam.cams), flush=True)
     if perceive.USE_SAM3:                       # load + warm up SAM 3 now (first call ~13 s), not during the first look
         t0 = time.time(); perceive.detect(cam.fresh("top")); print(f"object detector: {perceive.LAST_SOURCE['detector']} (warm-up {time.time() - t0:.0f} s)", flush=True)
-    fR = SOFollower(SOFollowerRobotConfig(port=FOLLOWER_PORT, id=ARM_ID, max_relative_target=5.0)); fR.connect(calibrate=False)
+    fR = two_arm.connect("right")                    # refuses a port <-> calibration mismatch; gripper clip exempt
     execute.boost_gripper(fR)
     hold = lambda: st["pause"]                       # workers never touch Tk
     arms = {"right": {"mv": Mover(fR, hold, name="right")}}
     arms["right"]["rest"] = arms["right"]["mv"].q.copy()
     if TWO_ARM:
         try:
-            fL = SOFollower(SOFollowerRobotConfig(port=two_arm.LEFT_PORT, id=two_arm.LEFT_ID, max_relative_target=5.0)); fL.connect(calibrate=False)
+            fL = two_arm.connect("left")
             execute.boost_gripper(fL)
             arms["left"] = {"mv": Mover(fL, hold, name="left")}; arms["left"]["rest"] = arms["left"]["mv"].q.copy()
         except Exception as e:

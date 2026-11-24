@@ -19,7 +19,6 @@ import cv2
 from pathlib import Path
 import numpy as np
 import tkinter as tk
-from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
 import kin, perceive, execute, cams
 from execute import Mover
 
@@ -422,9 +421,7 @@ def probe_main():
                 spots.append(p)
     spots = spots[:4]
     print(f"{ARM}: probing the table at {[np.round(p).tolist() for p in spots]} (model table z {TZ:.1f})", flush=True)
-    f = SOFollower(SOFollowerRobotConfig(port={"right": "/dev/ttyFollowerRight", "left": "/dev/ttyFollowerLeft"}[ARM],
-                                         id={"right": "thumbi_right", "left": "thumbi_left"}[ARM], max_relative_target=5.0))
-    f.connect(calibrate=False); execute.smooth_servos(f)
+    f = two_arm.connect(ARM); execute.smooth_servos(f)          # refuses a port <-> calibration mismatch
     mv = Mover(f, lambda: False, name=ARM); rest = mv.q.copy()
     mv.gripper(0.0, wait=0.6)                                     # jaws closed: the fingertips touch first
     mv.bias_limit = 0.0

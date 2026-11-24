@@ -20,7 +20,6 @@ START_BEHIND = 35.0             # start this far behind the object's far edge
 STOP_SHORT = 5.0                # object centre stops 5 mm short of the right tip point (still between the jaws);
                                 # the pusher then stays OBJ_RADIUS+5 = 20 mm away from the right fingertips
 DOWN = np.array([0, 0, -1.0])
-LEFT_PORT, LEFT_ID = "/dev/ttyFollowerRight", "thumbi_left"
 
 
 def _h(A):

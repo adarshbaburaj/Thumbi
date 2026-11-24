@@ -17,12 +17,10 @@ from pathlib import Path
 import cv2, numpy as np
 import tkinter as tk
 from PIL import Image, ImageTk
-from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
 import kin
 
 HERE = Path(__file__).parent
 ARM = "left" if "--arm" in sys.argv and sys.argv[sys.argv.index("--arm") + 1] == "left" else "right"
-PORT = {"right": "/dev/ttyFollowerLeft", "left": "/dev/ttyFollowerRight"}[ARM]
 CALIB = {"right": "calib.json", "left": "calib_left.json"}[ARM]
 TABLE_LEVEL_MM = 45.0       # tip lower than this above the table = "can pick here" (blue)
 MID_LEVEL_MM = 100.0
@@ -50,8 +48,8 @@ def main():
     base_img = blank()
     levels = np.zeros((SIZE, SIZE), np.uint8)   # 0 none, 1 orange, 2 green, 3 blue
     pts = []                                    # [x, y, z_above_table]
-    f = SOFollower(SOFollowerRobotConfig(port=PORT, id=f"thumbi_{ARM}"))
-    f.connect(calibrate=False)
+    import two_arm
+    f = two_arm.connect(ARM)                     # refuses a port <-> calibration mismatch
     f.bus.disable_torque()
     print(f"{ARM} arm torque OFF: move it by hand, the gripper tip is the brush.", flush=True)
     root = tk.Tk(); root.title(f"chand paint workspace: {ARM.upper()} arm"); panel = tk.Label(root); panel.pack()

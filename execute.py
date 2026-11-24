@@ -25,7 +25,25 @@ def _minjerk(s):
 
 
 GRIP_CLOSED = 0.0          # gripper.pos is 0-100 % of range; empty jaws close freely to ~0.9
-HOLD_LOAD, HOLD_CUR = 10.0, 6   # probe 01:50: holding a 30 mm cube -> load 15.6 %, current 11; empty -> 3-6 %, 0-2
+# CONSTANT-FORCE GRIP (2026-11-24). Before, the squeeze was a POSITION target (contact - squeeze): the force was
+# P-gain x position error, and the error vanished whenever the soft grip pads gave way -> held objects read anywhere
+# from 31 % (squeeze 8, clipped to 5 by max_relative_target) down to 2.8 % (stack run 3: cube held at 19.9, load 2.8 ->
+# judged empty and released). Now the jaw is always commanded fully CLOSED after contact and the gripper's RAM
+# Torque_Limit caps the squeeze: the stalled servo then outputs exactly the cap, the same for every object and arm, and
+# Present_Load (= output duty) reads ~the cap while something is in the jaws. If the object slips out, the jaw closes
+# to ~0.9 -> no more "carried air". Force in % of max torque, live-tunable (tune.py 'grip_force_pct').
+# 20 % ~ the hold loads after the user's "too much force" change (22 Nov 15:20: 13-23 %); the old squeeze 8 was 31 %.
+GRIP_FORCE_PCT_HOT = 15.0  # cap used above GRIP_HOT_C (was: smaller squeeze)
+HOLD_CUR = 6               # probe 01:50: holding a 30 mm cube -> current 11; empty -> 0-2
+
+
+def grip_force_pct():
+    return tune.get("grip_force_pct")
+
+
+def hold_load_pct():
+    """Load that means 'something is in the jaws': half the force cap (empty closed jaws read ~6 % at pos < 1)."""
+    return 0.5 * grip_force_pct()
 
 
 # Gripper strength. LeRobot's SOFollower.configure() writes (on EVERY connect) gripper Max_Torque_Limit 500 (50 %),
@@ -33,9 +51,15 @@ HOLD_LOAD, HOLD_CUR = 10.0, 6   # probe 01:50: holding a 30 mm cube -> load 15.6
 # squeezes harder than 25 % for ~1-2 s and drops to Protective_Torque 20 %. That is the "motor cuts out" the user saw.
 # We raise only the overload threshold + torque cap for the gripper, and keep the over-current and 70 °C
 # temperature protections. The hard squeeze lasts only while carrying (a few s); temperature is watched.
-GRIP_BOOST = {"Max_Torque_Limit": 800, "Torque_Limit": 400, "Overload_Torque": 80, "Protection_Time": 250}   # RAM cap 40 % (user 15:20: too much force; was 60)
-                                                                         # (holding ~31 %), was 80 % (user 2026-11-22)
-GRIP_HOT_C = 55          # above this, squeeze gently
+# Torque_Limit (RAM) = the grip force cap, set from grip_force_pct() (was a fixed 400 = 40 %, user 15:20: too much force;
+# before that 600 / 800). Overload_Torque 80 stays far above the cap, so a long hold never starts the overload timer.
+GRIP_BOOST = {"Max_Torque_Limit": 800, "Overload_Torque": 80, "Protection_Time": 250}
+GRIP_HOT_C = 55          # above this, grip with GRIP_FORCE_PCT_HOT
+
+
+def set_grip_force(follower, pct):
+    """Gripper RAM Torque_Limit = the squeeze force (% of max torque). RAM only: resets at power-off."""
+    follower.bus.write("Torque_Limit", "gripper", int(round(10 * pct)))
 
 
 def boost_gripper(follower):
@@ -43,7 +67,8 @@ def boost_gripper(follower):
     with b.torque_disabled("gripper"):
         for k, v in GRIP_BOOST.items():
             b.write(k, "gripper", v)
-    return {k: b.read(k, "gripper", normalize=False) for k in GRIP_BOOST}
+        set_grip_force(follower, grip_force_pct())
+    return {k: b.read(k, "gripper", normalize=False) for k in (*GRIP_BOOST, "Torque_Limit")}
 
 
 # Smoothing at the servo (user 2026-11-20 14:05: arm shaky when turning). LeRobot's configure() sets every servo's
@@ -101,7 +126,7 @@ def smooth_servos(follower, accel=None, cap=True):
 
 
 def pushback(load, cur):
-    return abs(load) > HOLD_LOAD or cur > HOLD_CUR
+    return abs(load) > hold_load_pct() or cur > HOLD_CUR
 
 
 class Mover:
@@ -369,9 +394,18 @@ class Mover:
         0..1000 (0.1 % of max torque). This is the 'force feedback': the jaw pushing against something."""
         b = self.f.bus
         ph, port = b.packet_handler, b.port_handler
-        raw, _, self.grip_err = ph.read2ByteTxRx(port, 6, 60)      # status flags (e.g. overload) must not crash us
-        load = (raw & 0x3FF) / 10.0 * (-1 if raw & 0x400 else 1)
-        cur, _, _ = ph.read2ByteTxRx(port, 6, 69)
+
+        def rd(addr):                       # raw read; status flags (e.g. overload) must not crash us
+            for _ in range(3):
+                v, comm, err = ph.read2ByteTxRx(port, 6, addr)
+                if comm == 0:               # COMM_SUCCESS. A failed read returns 0 = 'no load' = looked like EMPTY jaws
+                    return int(v), err
+                time.sleep(0.003)
+            return None, 0
+        raw, self.grip_err = rd(60)
+        load = float("nan") if raw is None else (raw & 0x3FF) / 10.0 * (-1 if raw & 0x400 else 1)
+        cur, _ = rd(69)
+        cur = -1 if cur is None else cur
         try:
             pos = float(b.read("Present_Position", "gripper", num_retry=3)) if not self.grip_err else float(self._obs()["gripper.pos"])
         except (ConnectionError, RuntimeError):
@@ -383,10 +417,39 @@ class Mover:
         v, _, _ = self.f.bus.packet_handler.read1ByteTxRx(self.f.bus.port_handler, 6, 63)
         return int(v)
 
-    def grasp_ff(self, close_cmd, deg_s=20.0, lag_deg=2.0, load_pct=None, squeeze=4.0, log=None):   # squeeze 8 -> 4 deg (user: gentler)
+    def holding(self, n=3, min_pos=2.0):
+        """ONE hold test for every caller: median of n gripper readings; held = the jaw is stopped by something
+        (pos > GRIP_CLOSED + min_pos; empty jaws close to ~0.9) AND it still pushes back (load > half the force cap
+        or current). Failed reads (nan) are skipped. Returns (held, pos, load, cur)."""
+        s = []
+        for i in range(n):
+            s.append(self.grip_sense())
+            if i < n - 1:
+                time.sleep(0.02)
+        pos = float(np.median([p for p, _, _ in s]))
+        loads = [l for _, l, _ in s if l == l]
+        curs = [c for _, _, c in s if c >= 0]
+        load = float(np.median(loads)) if loads else float("nan")
+        cur = int(np.median(curs)) if curs else -1
+        if not loads:     # every load read failed: judge on the jaw gap alone (clearly stopped by an object)
+            print(f"  [{self.name}] WARN gripper load unreadable -> hold judged on jaw gap only (pos {pos:.1f})", flush=True)
+            return pos > GRIP_CLOSED + 5.0, pos, load, cur
+        held = pos > GRIP_CLOSED + min_pos and pushback(load, cur)
+        if pos > GRIP_CLOSED + 5.0 and not held:
+            print(f"  [{self.name}] WARN jaw stopped at {pos:.1f} but no grip force (load {load}, err {self.grip_err}): "
+                  f"overload trip or torque off?", flush=True)
+        return held, pos, load, cur
+
+    def grasp_ff(self, close_cmd, deg_s=20.0, lag_deg=2.0, load_pct=None, force_pct=None, log=None):
         """Force-feedback close: close slowly; contact = the jaw stops following the command (lag) or the
-        load rises. On contact, command only `squeeze` deg past the contact point (gentle, no squirting the
-        object out), then check the pushback. Returns dict(contact, held, pos, load, trace)."""
+        load rises. On contact, keep commanding the FULL close: the gripper's Torque_Limit caps the squeeze at
+        force_pct (default tune 'grip_force_pct'), the same force whatever the object or pad compliance. Then check
+        the hold. Returns dict(contact, held, pos, load, trace). (Was: squeeze 4 deg past contact = force ~0 once
+        the pads gave way.)"""
+        force = grip_force_pct() if force_pct is None else float(force_pct)
+        if self.grip_temp() > GRIP_HOT_C:
+            force = min(force, GRIP_FORCE_PCT_HOT)
+        set_grip_force(self.f, force)
         pos0, load0, _ = self.grip_sense()
         trace, contact, cmd = [], None, pos0
         n_hit = 0
@@ -401,21 +464,16 @@ class Mover:
             if n_hit >= 3:
                 contact = pos
                 break
-        if contact is not None:
-            if self.grip_temp() > GRIP_HOT_C:
-                squeeze = min(squeeze, 3.0)
-            target = max(close_cmd, contact - squeeze)
-            for _ in range(int(0.6 * HZ)):
-                self._send(self.q + self.bias, target)
-                time.sleep(1 / HZ)
-            self.grip = target
-        else:
-            for _ in range(int(0.3 * HZ)):
-                self._send(self.q + self.bias, close_cmd); time.sleep(1 / HZ)
-            self.grip = close_cmd
-        pos, load, cur = self.grip_sense()
-        held = contact is not None and pos > close_cmd + 2.0 and pushback(load, cur)   # something in the jaws
-        res = dict(contact=contact, held=held, pos=round(pos, 1), load=load, cur=cur, cmd=round(self.grip, 1), trace=trace)
+        # contact or not: command the full close; the force cap does the squeezing (and every later move keeps
+        # sending self.grip = close_cmd, so the force stays on through lift and carry)
+        for _ in range(int((0.6 if contact is not None else 0.3) * HZ)):
+            self._send(self.q + self.bias, close_cmd)
+            time.sleep(1 / HZ)
+        self.grip = close_cmd
+        held, pos, load, cur = self.holding()
+        held = contact is not None and held               # something in the jaws
+        res = dict(contact=contact, held=held, pos=round(pos, 1), load=load, cur=cur, cmd=round(self.grip, 1),
+                   force=force, trace=trace)
         if log is not None: log.append(res)
         return res
 
@@ -1060,9 +1118,9 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     held = ff["held"]
     mv.bias_limit = MAX_BIAS                         # lifting / carrying an object: full sag compensation again
     step("lift");     mv.follow(plan["lift"][1:], peak_deg_s=25)
-    pos, load, cur = mv.grip_sense()                   # still pushing back after lifting = did not slip out
+    still, pos, load, cur = mv.holding()               # still pushing back after lifting = did not slip out
     out["lifted"] = {"pos": round(pos, 1), "load": load, "cur": cur}
-    held = held and pos > GRIP_CLOSED + 2.0 and pushback(load, cur)
+    held = held and still
     print(f"  after lift: pos {pos:.1f} load {load} -> {'still holding' if held else 'empty'}", flush=True)
     if vis is not None and not (not held and pos < GRIP_CLOSED + 3.0):   # jaws fully shut = surely empty, no need to ask
         step("check hold"); h = vis.hold(held)
@@ -1083,8 +1141,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         if "drop_line" in plan and len(plan["drop_line"]) > 1:
             step("down into the bin"); mv.follow(plan["drop_line"][1:], peak_deg_s=20)
         mv.move(plan["drop"], settle_s=0.3)
-        pos, load, cur = mv.grip_sense()                 # still pushing back over the bin = it really got there
-        out["at_drop"] = {"pos": round(pos, 1), "load": load, "cur": cur, "held": bool(pos > GRIP_CLOSED + 2.0 and pushback(load, cur))}
+        still, pos, load, cur = mv.holding()             # still pushing back over the bin = it really got there
+        out["at_drop"] = {"pos": round(pos, 1), "load": load, "cur": cur, "held": bool(still)}
         step("drop");   mv.gripper(g_open, wait=0.5)
         if "above_bin" in plan:
             if "drop_line" in plan and len(plan["drop_line"]) > 1:

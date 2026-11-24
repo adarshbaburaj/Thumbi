@@ -9,17 +9,15 @@ Writes calib_points.json after every point and calib.json on fit.
 """
 import json, time, sys
 import cv2, numpy as np
-from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
 from lerobot.teleoperators.so_leader import SOLeader, SOLeaderTeleopConfig
-import kin, perceive
+import kin, perceive, two_arm
 from execute import Mover
 import tkinter as tk
 from PIL import Image, ImageTk
 
-# Arms (cables are swapped vs the original naming: the RIGHT follower sits on /dev/ttyFollowerLeft).
+# Arms: follower port + calibration id come from two_arm.PORTS (the one map; the Nov-5 map here was swapped).
 # --arm left: the RIGHT leader (only leader plugged in) drives the LEFT follower; same joint layout, so a direct copy.
 ARM = "left" if "--arm" in sys.argv and sys.argv[sys.argv.index("--arm") + 1] == "left" else "right"
-FOLLOWER_PORT = {"right": "/dev/ttyFollowerLeft", "left": "/dev/ttyFollowerRight"}[ARM]
 ARM_ID = f"thumbi_{ARM}"                                     # follower calibration id
 LEADER_PORT, LEADER_ID = "/dev/ttyLeaderRight", "thumbi_right"
 J = [f"{j}.pos" for j in kin.JOINTS]
@@ -49,9 +47,9 @@ def main():
         print(f"resuming with {len(points)} saved points")
     except Exception:
         pass
-    follower = SOFollower(SOFollowerRobotConfig(port=FOLLOWER_PORT, id=ARM_ID, max_relative_target=5.0))
+    follower = two_arm.connect(ARM)                   # refuses a port <-> calibration mismatch
     leader = SOLeader(SOLeaderTeleopConfig(port=LEADER_PORT, id=LEADER_ID))
-    follower.connect(calibrate=False); leader.connect(calibrate=False)
+    leader.connect(calibrate=False)
     print(f"calibrating the {ARM.upper()} follower ({FOLLOWER_PORT}, id {ARM_ID}) with the right leader -> {CALIB_FILE}", flush=True)
     cam = cv2.VideoCapture(perceive.TOP_CAM, cv2.CAP_V4L2)
     cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")); cam.set(3, 640); cam.set(4, 480)
@@ -170,8 +168,7 @@ def touch_test(dry=False):
         plans.append((r, qa, qh))
     if dry or not plans:
         return
-    follower = SOFollower(SOFollowerRobotConfig(port=FOLLOWER_PORT, id=ARM_ID, max_relative_target=5.0))
-    follower.connect(calibrate=False)
+    follower = two_arm.connect(ARM)
     wrist = cv2.VideoCapture("/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0", cv2.CAP_V4L2)
     wrist.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")); wrist.set(3, 640); wrist.set(4, 480)
     root = tk.Tk(); root.title("chand M3 touch test  |  SPACE pause/resume   Q abort (goes home)")
