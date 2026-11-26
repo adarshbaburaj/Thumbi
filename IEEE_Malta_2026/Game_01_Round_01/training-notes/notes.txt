@@ -1,0 +1,8 @@
+Action model from minimal data
+1. One leader to follower demonstration at 30 Hz (demo_211726, 46.4 s): joints, gripper, top camera frames.
+2. The demo is split at gripper close and open; the grasp style is stored relative to the object (skill.json).
+3. Calibration: 11 touch points right arm, leave one out error 7.4 mm; left arm 10 points, leave one out 9.9 mm.
+   Self calibration after the camera moved: right 9 points, leave one out 11.6 mm, re picks 10/10; left 9 points, leave one out 12.6 mm, re picks 6/10.
+4. Online learning: grasp_memory.json keeps a running average of the grasp offset that worked per arm and shape, with success and failure counts.
+5. Capture zones taught automatically (3 spots per arm) for the wrist camera visual servo.
+Evaluation: development runs are logged in code/CHAND.md. Best run (run 8): 4 objects binned in 271 s, 2 handoffs, every grasp first try.
