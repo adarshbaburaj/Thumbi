@@ -846,6 +846,11 @@ def g1_main():
             plans[k] = (pl, err)
 
     # ---------------------------------------------------------------- hardware
+    if ros_round:
+        held_ = ros.busy_devices([cams.PATHS["top"]] + ([] if DRY else [cams.PATHS["right_wrist"], two_arm.RIGHT_PORT]))
+        if held_:
+            planner.shutdown(wait=False, cancel_futures=True)
+            raise SystemExit(f"ROS worker: devices already open in another process {held_} -> not starting")
     cam = cams.Cams.start(("top",) if DRY else ("top", "right_wrist") if ros_round else ("top", "right_wrist", "left_wrist"))
     if ros_round:
         try:
@@ -922,6 +927,66 @@ def g1_main():
         signal.signal(signal.SIGTERM, stop_round)
     for a in names:
         if not DRY: arms[a]["mv"].hold = lambda: st["pause"]
+    if ros_round and os.environ.get("CHAND_ROS_STDIN") == "1":
+        ros.start_control(st, lambda: stop_round())
+    if ros_round:
+        def plan_rows(a):
+            """What the arm would do now per object: first CLEAR top grasp in executor order (vertical_1 = grasp 0,
+            vertical_2 = grasp 1, same jaw filter + same clearance test as g_rock)."""
+            objs_, _ = world.snapshot()
+            busy = {arms[x]["claim"]["tid"] for x in names if arms[x].get("claim")}
+            rows, n_top = [], 0
+            for o_ in objs_:
+                gs_ = ros.top_grasps(o_, cal[a], JAW_MAX_MM)
+                pick, why = None, "no top grasp fits the jaws"
+                for k_, st_ in ((0, "vertical_1"), (1, "vertical_2")):
+                    if len(gs_) > k_:
+                        ok_, hit_ = approach_clear(a, o_, st_, ros.close_dir_mm(gs_[k_], cal[a]))
+                        if ok_:
+                            pick, why = gs_[k_], st_
+                            break
+                        why = f"blocked by {hit_}"
+                n_top += pick is not None
+                rows.append({"tid": o_["tid"], "u": o_["u"], "v": o_["v"], "grasp": pick, "note": why,
+                             "colour": o_.get("colour"), "active": o_["tid"] in busy})
+            return rows, n_top
+
+        def plan_publisher():
+            last_t = None
+            path = os.environ.get("CHAND_ROS_PLAN_JPG", "/dev/shm/thumbi_grasp_plan.jpg")
+            while not st["quit"]:
+                ft = getattr(world, "frame_t", None)
+                if ft is not None and ft != last_t and world.frame is not None:
+                    last_t = ft
+                    try:
+                        t_ = time.time()
+                        rows, n_top = plan_rows(names[0])
+                        _, bins_ = world.snapshot()
+                        banner = (f"{'DRY ' if DRY else ''}{'WAITING FOR GO' if st['pause'] else 'RUNNING'}  "
+                                  f"{len(rows)} objects, {n_top} clear top grasps  |  {arms[names[0]]['status'][:60]}")
+                        ros.write_jpeg(path, ros.draw_plan(world.frame, rows, bins_, banner))
+                        ros.event("plan_image", path=path, frame_time=ft, render_s=round(time.time() - t_, 3),
+                                  objects=len(rows), top_grasps=n_top,
+                                  rows=[{k_: r[k_] for k_ in ("tid", "colour", "note")} for r in rows])
+                    except Exception as e_:
+                        print("  plan image failed:", e_, flush=True)
+                time.sleep(0.2)
+
+        def frame_writer():
+            """Latest wrist + top frames for the separate runtime checker (2 Hz, non-blocking, never the arm bus)."""
+            while not st["quit"]:
+                for cam_name in ("right_wrist", "top"):
+                    try:
+                        img_ = cam.latest(cam_name)
+                        if img_ is not None:
+                            ros.write_jpeg(f"/dev/shm/thumbi_{cam_name}.jpg", cv2.resize(img_, (320, 240)), 80)
+                    except Exception:
+                        pass
+                time.sleep(0.5)
+
+        threading.Thread(target=plan_publisher, daemon=True, name="ros-plan").start()
+        if not DRY:
+            threading.Thread(target=frame_writer, daemon=True, name="ros-frames").start()
     info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None, "style_pick": {}, "styles": {},
             "handoff": {}, "assist": None, "assist_req": None, "assist_since": {}, "cross": {}}
     ASSIST_WAIT_S = 30.0          # a handover that can't start within this long stops blocking the other arm
@@ -1265,6 +1330,8 @@ def g1_main():
                             if name == "carry":
                                 hold = mv.holding()
                                 rec["post_lift_hold"] = list(hold)
+                                ros.event("hold", stage="post_lift", object=o["id"], colour=o.get("colour"), held=bool(hold[0]),
+                                          pos=hold[1], load=hold[2], current=hold[3])
                                 if not hold[0] or not np.isfinite(hold[1:]).all() or hold[3] < 0:
                                     raise DeliveryFault("hold evidence unavailable before carry")
                         arms[a]["status"] = f"{o['id']} -> {dest} bin: {name}"
@@ -1450,6 +1517,8 @@ def g1_main():
                         measured = mv.read()
                         held, pos, load, current = mv.holding()
                         rec["pre_release"] = dict(joints=measured.tolist(), held=bool(held), position=pos, load=load, current=current)
+                        ros.event("hold", stage="pre_release", object=o["id"], colour=o.get("colour"), held=bool(held),
+                                  pos=pos, load=load, current=current)
                         zone_ = grasp_zone(wrist, o["colour"], evidence_dir / "pre_release_zone.jpg")
                         rec["release_wrist"] = zone_
                         if not held or not np.isfinite([pos, load, current]).all() or current < 0 or not zone_.get("ok") or "e" not in zone_:
@@ -1672,6 +1741,8 @@ def g1_main():
         threading.Thread(target=watchdog, daemon=True).start()
     if DRY and os.environ.get("CHAND_AUTOSTART") == "1":
         st["pause"] = False                         # dry runs only: no SPACE needed (nothing moves)
+    if ros_round:
+        ros.event("ready", waiting=bool(st["pause"]), dry=DRY)
     while st["pause"] and not st["quit"]:
         ui("SPACE = START (timer starts)"); time.sleep(0.05)
     info["t0"] = time.time(); idle_since = None

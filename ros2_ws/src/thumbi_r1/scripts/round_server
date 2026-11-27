@@ -1,5 +1,13 @@
 #!/usr/bin/python3
-"""ROS action adapter for the separate Python 3.12 robot worker."""
+"""ROS action adapter for the separate Python 3.12 robot worker (it owns cameras, CUDA models and the arm bus).
+
+  action  /thumbi/run_round            RunRound (one goal at a time)
+  service /thumbi/start                std_srvs/Trigger: GO after a wait_for_start warm-up (round clock starts)
+  service /thumbi/pause                std_srvs/SetBool: true = hold motion, false = resume
+  topic   /thumbi/scene                std_msgs/String JSON (sensor-data QoS)
+  topic   /thumbi/attempt_events       std_msgs/String JSON: phases, holds, attempts, summary
+  topic   /thumbi/grasp_plan/compressed sensor_msgs/CompressedImage: approved top-grasp arrows + bin centres
+"""
 import fcntl
 import json
 import os
@@ -16,7 +24,9 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
+from std_srvs.srv import SetBool, Trigger
 from thumbi_r1.action import RunRound
 
 
@@ -26,13 +36,51 @@ class RoundServer(Node):
         self.declare_parameter("repo", "/home/thumbi/chand-ros2")
         self.declare_parameter("robot_python", "/home/thumbi/workspaces/lerobot_v061_env/bin/python")
         self.declare_parameter("allow_live", False)
+        self.declare_parameter("ready_timeout_s", 600.0)     # warm worker waiting for GO longer than this -> stop
         self.scene = self.create_publisher(String, "scene", qos_profile_sensor_data)
-        self.events = self.create_publisher(String, "attempt_events", 20)
+        self.events = self.create_publisher(String, "attempt_events", 50)
+        self.plan = self.create_publisher(CompressedImage, "grasp_plan/compressed", qos_profile_sensor_data)
         self.goal_lock = threading.Lock()
+        self.io_lock = threading.Lock()
+        self.proc = None
+        self.ready = False
+        self.started = False
         self.group = ReentrantCallbackGroup()
         self.server = ActionServer(self, RunRound, "run_round", self.run, callback_group=self.group,
                                    goal_callback=self.admit, cancel_callback=lambda _: CancelResponse.ACCEPT)
+        self.create_service(Trigger, "start", self.on_start, callback_group=self.group)
+        self.create_service(SetBool, "pause", self.on_pause, callback_group=self.group)
 
+    # ------------------------------------------------------------ operator services
+    def send(self, cmd):
+        with self.io_lock:
+            proc = self.proc
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                return False
+            try:
+                proc.stdin.write(cmd + "\n")
+                proc.stdin.flush()
+                return True
+            except (BrokenPipeError, ValueError):
+                return False
+
+    def on_start(self, _req, res):
+        if not self.ready:
+            res.success, res.message = False, "worker not ready (no goal, or still warming up)"
+        elif self.started:
+            res.success, res.message = False, "already started"
+        else:
+            res.success = self.send("go")
+            self.started = res.success
+            res.message = "GO sent: round clock started" if res.success else "worker gone"
+        return res
+
+    def on_pause(self, req, res):
+        res.success = self.send("pause" if req.data else "go")
+        res.message = ("paused" if req.data else "resumed") if res.success else "no running worker"
+        return res
+
+    # ------------------------------------------------------------ action
     def admit(self, goal):
         if not 5 <= goal.timeout_seconds <= 300:
             return GoalResponse.REJECT
@@ -40,11 +88,24 @@ class RoundServer(Node):
             return GoalResponse.REJECT
         return GoalResponse.ACCEPT if self.goal_lock.acquire(blocking=False) else GoalResponse.REJECT
 
+    def publish_plan(self, data):
+        try:
+            jpg = Path(data["path"]).read_bytes()
+        except OSError:
+            return
+        msg = CompressedImage(format="jpeg", data=jpg)
+        t = float(data.get("frame_time") or time.time())
+        msg.header.stamp.sec, msg.header.stamp.nanosec = int(t), int((t % 1) * 1e9)
+        msg.header.frame_id = "top_camera"
+        self.plan.publish(msg)
+
     def run(self, goal):
         result = RunRound.Result()
         proc = None
         lease = None
         summary = None
+        req = goal.request
+        self.ready = self.started = False
         try:
             repo = Path(self.get_parameter("repo").value)
             python = Path(self.get_parameter("robot_python").value)
@@ -52,23 +113,27 @@ class RoundServer(Node):
             log_dir.mkdir(parents=True, exist_ok=True)
             lease_path = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "thumbi-round1.lock"
             lease = lease_path.open("a")
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)     # one ROS robot worker on this machine
             env = os.environ.copy()
             for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
                 env.pop(key, None)
             # ROS's site-packages use Python 3.10. The worker owns its clean CUDA environment.
             env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", CHAND_ROS_R1="1", CHAND_NEAR_DROP="0",
-                       CHAND_COMPETITION="1", CHAND_GUARD="on")
+                       CHAND_COMPETITION="1", CHAND_GUARD="on", CHAND_ROS_STDIN="1")
             args = [str(python), "-B", "-u", "mission.py", "--g1", "--round", "1", "--one-arm",
-                    "--no-viz", "--offline", "--autostart", "--max-s", str(goal.request.timeout_seconds)]
-            if goal.request.max_attempts:
-                args += ["--max-jobs", str(goal.request.max_attempts)]
-            if goal.request.dry_run:
+                    "--no-viz", "--offline", "--max-s", str(req.timeout_seconds)]
+            if not req.wait_for_start:
+                args.append("--autostart")
+            if req.max_attempts:
+                args += ["--max-jobs", str(req.max_attempts)]
+            if req.dry_run:
                 args.append("--dry")
             result.report_path = str(log_dir / f"worker_{time.time_ns()}.log")
             with open(result.report_path, "w") as log:
-                proc = subprocess.Popen(args, cwd=repo, env=env, stdout=subprocess.PIPE,
+                proc = subprocess.Popen(args, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, pass_fds=(lease.fileno(),))
+                with self.io_lock:
+                    self.proc = proc
                 records = queue.Queue()
 
                 def read_worker():
@@ -82,8 +147,12 @@ class RoundServer(Node):
                 reader = threading.Thread(target=read_worker, daemon=True)
                 reader.start()
                 stopping = False
+                ready_t = None
+                goal.publish_feedback(RunRound.Feedback(phase="warming", detail="loading models, cameras, arm"))
                 while True:
-                    if (goal.is_cancel_requested or not rclpy.ok()) and not stopping:
+                    timed_out = (ready_t is not None and not self.started and req.wait_for_start
+                                 and time.time() - ready_t > self.get_parameter("ready_timeout_s").value)
+                    if (goal.is_cancel_requested or not rclpy.ok() or timed_out) and not stopping:
                         self.stop_worker(proc)
                         stopping = True
                     try:
@@ -92,16 +161,26 @@ class RoundServer(Node):
                         continue
                     if item is None:
                         break
-                    data = json.loads(item)
+                    try:
+                        data = json.loads(item)
+                    except ValueError:
+                        continue
                     kind = data["kind"]
                     if kind == "summary":
                         summary = data
-                    publisher = self.scene if kind == "scene" else self.events
-                    if rclpy.ok():
-                        publisher.publish(String(data=item))
-                        if goal.is_active:
-                            goal.publish_feedback(RunRound.Feedback(
-                                phase=data.get("phase", kind), detail=data.get("status", item)))
+                    if kind == "ready":
+                        self.ready, ready_t = True, time.time()
+                        self.started = not data.get("waiting", True)
+                    if not rclpy.ok():
+                        continue
+                    if kind == "plan_image":
+                        self.publish_plan(data)
+                    (self.scene if kind == "scene" else self.events).publish(String(data=item))
+                    if goal.is_active and kind != "scene" and kind != "plan_image":
+                        detail = data.get("status") or data.get("detail") or item[:200]
+                        if kind == "ready":
+                            detail = "warm: call /thumbi/start to begin" if data.get("waiting") else "warm: running"
+                        goal.publish_feedback(RunRound.Feedback(phase=data.get("phase", kind), detail=str(detail)))
                 reader.join()
             result.completed = proc.wait() == 0 and summary is not None and not summary["fault"]
             if summary:
@@ -124,6 +203,9 @@ class RoundServer(Node):
             if proc is not None and proc.poll() is None:
                 self.stop_worker(proc)
                 proc.wait()
+            with self.io_lock:
+                self.proc = None
+            self.ready = self.started = False
             if lease is not None:
                 lease.close()
             self.goal_lock.release()
@@ -140,7 +222,7 @@ class RoundServer(Node):
 def main():
     rclpy.init()
     node = RoundServer()
-    executor = MultiThreadedExecutor(num_threads=2)
+    executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     try:
         executor.spin()

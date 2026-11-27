@@ -1,12 +1,16 @@
+# Goal
 bool dry_run
-uint16 timeout_seconds
-uint16 max_attempts
+uint16 timeout_seconds      # round clock, counted from GO (not from the model warm-up)
+uint16 max_attempts         # 0 = no attempt cap
+bool wait_for_start         # true: warm up (models, cameras, arm) then wait for /thumbi/start
 ---
+# Result
 bool completed
 uint32 verified_deliveries
 uint32 simulated_deliveries
 string report_path
 string detail
 ---
+# Feedback
 string phase
 string detail

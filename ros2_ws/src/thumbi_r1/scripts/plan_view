@@ -1,0 +1,95 @@
+#!/usr/bin/python3
+"""Operator window: the live grasp plan (arrows = jaw-closing direction of the grasp the arm will use, X = bin
+centre drop aim) with the latest phase and runtime check underneath.
+Keys: SPACE = GO (/thumbi/start), P = pause / resume (/thumbi/pause), Q = close this window (the round keeps going)."""
+import json
+import os
+import threading
+
+import cv2
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import String
+from std_srvs.srv import SetBool, Trigger
+
+WIN = "Thumbi ROS - grasp plan"
+
+
+class PlanView(Node):
+    def __init__(self):
+        super().__init__("plan_view")
+        self.img = None
+        self.lines = {"phase": "waiting for a goal", "check": "", "service": ""}
+        self.paused = False
+        self.create_subscription(CompressedImage, "grasp_plan/compressed", self.on_img, qos_profile_sensor_data)
+        self.create_subscription(String, "attempt_events", self.on_event, 50)
+        self.create_subscription(String, "runtime_check", self.on_check, 20)
+        self.start_cli = self.create_client(Trigger, "start")
+        self.pause_cli = self.create_client(SetBool, "pause")
+
+    def on_img(self, msg):
+        self.img = cv2.imdecode(np.frombuffer(bytes(msg.data), np.uint8), cv2.IMREAD_COLOR)
+
+    def on_event(self, msg):
+        d = json.loads(msg.data)
+        k = d.get("kind")
+        if k == "phase":
+            self.lines["phase"] = f"{d.get('phase')}  {d.get('object') or ''} -> {d.get('bin') or ''} ({d.get('style') or ''})"
+        elif k == "attempt":
+            self.lines["phase"] = f"{d.get('obj')}: {d.get('result')}"
+        elif k == "ready":
+            self.lines["phase"] = "WARM - press SPACE for GO" if d.get("waiting") else "warm - running"
+        elif k in ("summary", "fault"):
+            self.lines["phase"] = f"{k}: {d.get('detail') or d.get('verified_deliveries')}"
+
+    def on_check(self, msg):
+        d = json.loads(msg.data)
+        self.lines["check"] = f"[{d.get('source')}] {d.get('verdict')}: {d.get('reason')}"
+
+    def call(self, cli, req):
+        if not cli.service_is_ready():
+            self.lines["service"] = "round_server not reachable"
+            return
+        fut = cli.call_async(req)
+        fut.add_done_callback(lambda f: self.lines.update(service=f.result().message if f.result() else "no answer"))
+
+
+def main():
+    rclpy.init()
+    node = PlanView()
+    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+    if not os.environ.get("DISPLAY"):
+        node.get_logger().warn("no DISPLAY: plan_view only subscribes (use rqt_image_view on /thumbi/grasp_plan)")
+    try:
+        while rclpy.ok():
+            base = node.img if node.img is not None else np.full((480, 640, 3), 40, np.uint8)
+            canvas = np.vstack([base, np.full((70, base.shape[1], 3), 255, np.uint8)])
+            for i, key in enumerate(("phase", "check", "service")):
+                txt = node.lines[key][:95]
+                col = (0, 0, 200) if "MISMATCH" in txt else (0, 0, 0)
+                cv2.putText(canvas, txt, (6, base.shape[0] + 20 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, .48, col, 1)
+            if os.environ.get("DISPLAY"):
+                cv2.imshow(WIN, canvas)
+                k = cv2.waitKey(50) & 0xFF
+                if k == ord(" "):
+                    node.call(node.start_cli, Trigger.Request())
+                elif k in (ord("p"), ord("P")):
+                    node.paused = not node.paused
+                    node.call(node.pause_cli, SetBool.Request(data=node.paused))
+                elif k in (ord("q"), ord("Q")):
+                    break
+            else:
+                threading.Event().wait(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cv2.destroyAllWindows()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

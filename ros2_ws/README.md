@@ -63,3 +63,32 @@ Compare scene age, vision processing time, attempt time and verified bin deliver
 - User approved the grasping direction shown in ~/chand-ros2/logs/ros2/table_all_arrows_centres.png. For the initial Game 1 approach, come from above and use the two opposing arrows as the intended jaw-closing direction around each object. Centre the jaws using fresh camera evidence. After two failed top attempts, defer the object and later consider a feasible alternate side/down approach.
 - The PNG shows projected contour-based candidate directions; the numbers identify detections, not a guaranteed pickup sequence. It is an approval of the intended grasping form, not evidence that each pictured contact or trajectory has been physically validated.
 - Aim deliveries at the centroid of the observed matching-bin pixels, subject to existing reach, clearance, hold, and visual verification checks. Physical centre-drop performance remains to be validated. Preserve the pre-ROS golden system and rollback tag pre-ros2-20261128.
+
+## 2026-11-28 03:40 — v0.2: warm start, approved grasp image, runtime check
+
+Nodes (all in `ros2 launch thumbi_r1 round1.launch.py`):
+
+| node | does | never does |
+|---|---|---|
+| `round_server` | action `/thumbi/run_round`; starts the Python 3.12 worker; services `/thumbi/start` (GO) and `/thumbi/pause`; relays `/thumbi/scene`, `/thumbi/attempt_events`; publishes `/thumbi/grasp_plan/compressed` | open cameras or the arm itself |
+| worker (`mission.py`, `CHAND_ROS_R1=1`) | owns top + right wrist cameras, SAM 3, planner and the arm bus; refuses to start if another process holds the top camera, the right wrist camera or `/dev/ttyFollowerRight` | run without the ROS lease |
+| `runtime_check` | ADVISORY: gripper force sensor at post-lift / pre-release (instant) + Qwen3-VL 4B on the wrist frame every ~2 s ("colour of the block between the fingers or none", ~1 s) vs what the phase expects → `/thumbi/runtime_check`, log `logs/ros2/runtime_check_<day>.jsonl` | stop or move the arm |
+| `plan_view` | operator window: live grasp plan + phase + latest check; SPACE = GO, P = pause | — |
+
+- `wait_for_start: true` warms models, cameras and the arm first (about 26 s in a dry run), then waits. The round clock starts at `/thumbi/start` (or SPACE in `plan_view`). Without it the round starts as soon as it is warm.
+- The grasp plan image is the approved picture, made from the same data the executor uses: same jaw-width filter and same clearance test, vertical_1 = grasp 0, vertical_2 = grasp 1. Arrows = jaw-closing line of the first CLEAR top grasp; grey disc = no clear top grasp right now; X = the bin centroid the drop aims at. Numbers = track ids (same as `tN_` in the logs). Render about 0.2 s per new top frame, in its own thread.
+- Runtime check wording test (6 real wrist photos from 28 Nov 01:20, 1 held / 5 empty, 2 JPEG qualities): the single-field question was 12/12 correct; a 3-field version contradicted itself on the held cube. Small sample: count it as unproven until it is checked on live runs.
+- Docker: not used. ROS Humble is native here and the worker needs the Jetson CUDA venv (Python 3.12, sm_87 torch), the serial port, 2 USB cameras and the display. A container adds start-up time and device risk with no speed gain on the same GPU.
+
+```bash
+# shell 1
+source /opt/ros/humble/setup.bash && source /home/thumbi/chand-ros2/ros2_ws/install/ament/setup.bash
+ros2 launch thumbi_r1 round1.launch.py                 # add allow_live:=true only for a supervised live run
+# shell 2
+ros2 action send_goal /thumbi/run_round thumbi_r1/action/RunRound \
+  '{dry_run: true, timeout_seconds: 60, max_attempts: 0, wait_for_start: true}' --feedback
+ros2 service call /thumbi/start std_srvs/srv/Trigger    # or SPACE in the plan_view window
+ros2 topic echo /thumbi/runtime_check
+```
+
+Verified (software only, arm off): colcon build; ROS dry goal warm → ready → GO → 2 simulated deliveries → SUCCEEDED (`logs/g1_round1_20261128_032306_dry.json`); plan image published at each new top frame; runtime_check gives ok for a held red cube during carry and MISMATCH for empty jaws during carry. Not verified: anything on the moving arm.

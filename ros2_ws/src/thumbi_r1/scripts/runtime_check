@@ -1,0 +1,179 @@
+#!/usr/bin/python3
+"""Runtime check, ADVISORY ONLY (never commands or stops the arm; the worker's own hold/contact guards do that).
+
+System 2 (slow, parallel): the local Qwen3-VL 4B looks at the latest wrist frame about every `period_s` and
+  answers in a fixed form (grammar-constrained JSON): colour of the block between the fingers, or none.
+System 1 (fast, instant): rules compare those numbers and the gripper force sensor (hold events from the worker)
+  with what the current phase expects -> verdict ok / MISMATCH / no_expectation / vlm_unavailable.
+
+  sub  /thumbi/attempt_events   phases (approach, descend, close, lift, check hold, carry, down into the bin, drop, home)
+                                and hold events (stage post_lift / pre_release: held, pos, load, current)
+  pub  /thumbi/runtime_check    std_msgs/String JSON per verdict; every verdict is also appended to logs/ros2/runtime_check_<day>.jsonl
+"""
+import base64
+import json
+import os
+from pathlib import Path
+import threading
+import time
+import urllib.request
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import String
+
+# ONE field (28 Nov, 6 real wrist photos x 2 JPEG qualities): this wording 12/12 right in ~1 s; a 3-field version
+# (between 0/1 + colour + closed) said "not between" for a held red cube while naming it red -> contradictory, dropped.
+SCHEMA = {"type": "object", "properties": {
+    "colour_of_block_between_fingers": {"type": "string", "enum": ["none", "red", "green", "blue", "yellow"]}},
+    "required": ["colour_of_block_between_fingers"]}
+QUESTION = ("Camera on a robot gripper; the two pink shapes are its fingers. What colour is the toy block between "
+            "the fingers? none if empty. JSON.")
+HOLDING = ("lift", "check hold", "carry", "down into the bin", "drop")    # object must be in the jaws
+RELEASED = ("home",)                                                    # after a drop: jaws must be empty
+
+
+def expectation(phase, dropped):
+    if phase in HOLDING:
+        return 1
+    if phase in RELEASED and dropped:
+        return 0
+    return None
+
+
+class RuntimeCheck(Node):
+    def __init__(self):
+        super().__init__("runtime_check")
+        self.declare_parameter("vlm_url", "http://127.0.0.1:8091")      # Qwen3-VL 4B (fast); 8090 = 8B
+        self.declare_parameter("period_s", 2.0)
+        self.declare_parameter("frame", "/dev/shm/thumbi_right_wrist.jpg")
+        self.declare_parameter("log_dir", "/home/thumbi/chand-ros2/logs/ros2")
+        self.pub = self.create_publisher(String, "runtime_check", 20)
+        self.create_subscription(String, "attempt_events", self.on_event, 50)
+        self.lock = threading.Lock()
+        self.history = []            # (t, phase, object, bin)
+        self.dropped = False         # a 'drop' phase happened in the current attempt
+        self.last_hold = None
+        self.last_frame_t = 0.0
+        self.busy = False
+        self.create_timer(float(self.get_parameter("period_s").value), self.tick)
+        day = time.strftime("%Y%m%d")
+        log_dir = Path(self.get_parameter("log_dir").value)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.log = open(log_dir / f"runtime_check_{day}.jsonl", "a")
+
+    # ------------------------------------------------------------ inputs
+    def on_event(self, msg):
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            return
+        t = float(d.get("timestamp") or time.time())
+        with self.lock:
+            if d.get("kind") == "phase":
+                ph = str(d.get("phase", ""))
+                ph = "close" if ph.startswith("close") else ph
+                if ph == "approach":
+                    self.dropped = False
+                if ph == "drop":
+                    self.dropped = True
+                self.history = (self.history + [(t, ph, d.get("object"), d.get("bin"))])[-200:]
+            elif d.get("kind") == "hold":
+                self.last_hold = d
+                # SYSTEM 1 on the sensor alone: both hold stages expect a held object
+                self.emit({"source": "sensor", "stage": d.get("stage"), "object": d.get("object"),
+                           "held": d.get("held"), "pos": d.get("pos"), "load": d.get("load"),
+                           "verdict": "ok" if d.get("held") else "MISMATCH",
+                           "reason": "gripper force sensor says holding" if d.get("held")
+                           else "gripper force sensor says EMPTY where an object is expected"})
+            elif d.get("kind") in ("summary", "fault"):
+                self.history.append((t, "idle", None, None))
+
+    def phase_at(self, t):
+        with self.lock:
+            past = [h for h in self.history if h[0] <= t]
+            return past[-1] if past else None
+
+    # ------------------------------------------------------------ system 2 (VLM), never blocks the executor
+    def tick(self):
+        frame = Path(self.get_parameter("frame").value)
+        try:
+            mt = frame.stat().st_mtime
+        except OSError:
+            return
+        if self.busy or mt <= self.last_frame_t or time.time() - mt > 3.0:
+            return                                    # previous question still running, or no new / live frame
+        ph = self.phase_at(mt)
+        if ph is None or ph[1] == "idle":
+            return
+        self.last_frame_t, self.busy = mt, True
+        threading.Thread(target=self.ask, args=(frame.read_bytes(), mt, ph, self.dropped), daemon=True).start()
+
+    def ask(self, jpg, frame_t, ph, dropped):
+        t0 = time.time()
+        vlm = None
+        try:
+            url = "data:image/jpeg;base64," + base64.b64encode(jpg).decode()
+            body = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
+                                                              {"type": "text", "text": QUESTION}]}],
+                    "temperature": 0, "max_tokens": 60, "response_format": {"type": "json_object", "schema": SCHEMA}}
+            req = urllib.request.Request(self.get_parameter("vlm_url").value + "/v1/chat/completions",
+                                         json.dumps(body).encode(), {"Content-Type": "application/json"})
+            vlm = json.loads(json.load(urllib.request.urlopen(req, timeout=8))["choices"][0]["message"]["content"])
+            colour = vlm.get("colour_of_block_between_fingers", "none")
+            vlm.update(object_between_fingers=int(colour != "none"), object_colour=colour)
+        except Exception as e:                        # noqa: BLE001 - advisory: report and carry on
+            vlm = {"error": str(e)[:120]}
+        finally:
+            self.busy = False
+        latency = round(time.time() - t0, 2)
+        _, phase, obj, bin_ = ph
+        exp = expectation(phase, dropped)
+        rec = {"source": "vlm", "phase": phase, "object": obj, "bin": bin_, "frame_age_s": round(t0 - frame_t, 2),
+               "latency_s": latency, "vlm": vlm, "expect_between_fingers": exp}
+        if "error" in vlm:
+            rec.update(verdict="vlm_unavailable", reason=vlm["error"])
+        elif exp is None:
+            rec.update(verdict="no_expectation", reason=f"phase '{phase}' has no hold expectation")
+        else:
+            seen = vlm.get("object_between_fingers")
+            colour_ok = exp == 0 or bin_ is None or vlm.get("object_colour") in (bin_, "none")
+            ok = seen == exp and colour_ok
+            hold = self.last_hold if self.last_hold and self.last_hold.get("object") == obj else None
+            rec["sensor_held"] = None if hold is None else hold.get("held")
+            if ok:
+                reason = "VLM agrees with the phase"
+            elif seen != exp:
+                reason = (f"VLM sees {'an object' if seen else 'NO object'} between the fingers during '{phase}'"
+                          + ("" if hold is None else f"; force sensor says {'held' if hold.get('held') else 'empty'}"))
+            else:
+                reason = f"VLM colour {vlm.get('object_colour')} != target bin {bin_}"
+            rec.update(verdict="ok" if ok else "MISMATCH", reason=reason)
+        self.emit(rec)
+
+    def emit(self, rec):
+        rec = {"t": round(time.time(), 3), **rec}
+        line = json.dumps(rec, default=str)
+        self.log.write(line + "\n")
+        self.log.flush()
+        if rclpy.ok():
+            self.pub.publish(String(data=line))
+        if rec.get("verdict") == "MISMATCH":
+            self.get_logger().warn(f"{rec.get('source')}: {rec.get('reason')}")
+
+
+def main():
+    rclpy.init()
+    node = RuntimeCheck()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.log.close()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()
