@@ -474,8 +474,10 @@ class _ProbeAbort(Exception):
 
 def _feel_down(mv, p, TZ, z_start, z_stop, say):
     """Guarded descent at spot p from z_start down to z_stop (mm vs the model table), 2 mm steps. Touch = joint load or
-    lag off its free-air value on 2 steps, or a hard jump (unchanged 23 Nov rule). -> contact z or None."""
-    hist, lags0, hits, z = [], [], 0, z_start
+    lag off its free-air value on 2 steps, or a hard jump (unchanged 23 Nov rule). -> (contact z or None, kind).
+    kind 'lag' / 'hard-lag' = a MEASUREMENT (lag-confirmed). 'load-only' / 'hard-load' = the descent STOPPED for safety
+    but it is NOT a touch measurement (27 Nov: load drift after a retract gave false touches 6-10 mm up). None = free."""
+    hist, lags0, hits, lag_hits, z = [], [], 0, 0, z_start
     while z >= z_stop - 1e-6:
         q, e = kin.ik(np.array([p[0], p[1], TZ + z]), mv.q, down=True)
         if e > 3:
@@ -495,30 +497,27 @@ def _feel_down(mv, p, TZ, z_start, z_stop, say):
         lag0 = float(np.mean(lags0))
         dl = float(np.abs(ld - base).max()); dlag = lag - lag0
         hard = dl > 15.0 or dlag > 4.0
-        hit = hard or dl > max(6.0, 3 * noise) or dlag >= PROBE_LAG_TOUCH
+        lag_hit = dlag >= PROBE_LAG_TOUCH
+        hit = hard or dl > max(6.0, 3 * noise) or lag_hit
         hits = hits + 1 if hit else 0
+        lag_hits = lag_hits + 1 if lag_hit else 0
         say(f"    z {z:+.0f}: load {dl:.1f}% lag +{dlag:.1f}{' <- touch' if hit else ''}{' HARD' if hard else ''}")
         if hard or hits >= 2:
-            return z + (0 if hard else PROBE_STEP)
+            if lag_hits >= 2:
+                return z + PROBE_STEP * (lag_hits - 1), "lag"
+            if hard and lag_hit:
+                return z, "hard-lag"
+            say(f"    STOP at z {z:+.0f}: {'hard ' if hard else ''}load change WITHOUT a lag step -> not a touch measurement")
+            return None, ("hard-load" if hard else "load-only")
         if not hit:
             hist = hist[1:] + [(ld, lag)]
         z -= PROBE_STEP
-    return None
+    return None, None
 
 
-def probe_main():
-    """TABLE PROBE (2026-11-23, improved 27 Nov): jaws CLOSED and empty, the arm feels down onto bare table at a few free
-    spots (2 mm steps from +30 to -BELOW mm around the modelled table; touch = joint load/lag off its free-air value on 2
-    steps, or a hard stop on a big jump), measures where the table really is and corrects rock_top_z_mm (median, only if
-    the spots agree and each spot repeats).
-      --below MM     search depth below the model (default and hard cap 8 since 27 Nov 21:45)
-      --repeat N     feel each touched spot N times (retract 10 mm between; default 3)
-      --plan         validate every step (IK, joint limits, link clearance) and print the spots: NO motion
-      --hold Z       measurement pose: spot 1 only, guarded descent to model+Z, hold 60 s for a ruler, retract
-    Spots: this arm's table side, bare white table in the top camera, spread out. Any telemetry/bus/IK error -> stop + home."""
-    below = min(_arg("--below", PROBE_BELOW), PROBE_BELOW_MAX); n_rep = int(_arg("--repeat", 3, int))
-    hold_z = _arg("--hold", None)
-    calib = json.loads(CALIB.read_text()); TZ = execute.table_z(calib)
+def _table_spots(calib, TZ, below, radii=(210.0, 230.0, 250.0, 270.0, 290.0), az_step=10):
+    """Validated probe/gauge spots: this arm's table side, bare white table in the top camera, >= 60 mm from
+    objects/bins, every descent step passes IK/limits/link clearance. -> (cam, valid, Ai_, n_cand, seed)."""
     cam = cams.Cams.start(("top",))
     img = cam.fresh("top", settle_frames=4)
     img = cv2.resize(img, (640, int(img.shape[0] * 640 / img.shape[1]))) if img.shape[1] > 640 else img
@@ -540,8 +539,8 @@ def probe_main():
         return bool(np.mean((patch[:, 1] < 45) & (patch[:, 2] > 140)) > 0.95)
     seed = np.array(json.loads((HERE / "skill.json").read_text())["grasp"]["q_deg"], float)
     cand = []
-    for r in (210.0, 230.0, 250.0, 270.0, 290.0):
-        for az in np.radians(np.arange(-60, 61, 10)):
+    for r in radii:
+        for az in np.radians(np.arange(-60, 61, az_step)):
             p = np.array([r * np.cos(az), r * np.sin(az)])
             if (p[1] > -30 if ARM == "right" else p[1] < 30) and \
                min((np.linalg.norm(p - q) for q in obst), default=1e9) > 60 and on_white_table(p):
@@ -552,6 +551,23 @@ def probe_main():
         ok, why, e = _validate_probe_path(p, TZ, below, sd)
         if ok:
             valid.append(p)
+    return cam, valid, Ai_, len(cand), seed
+
+
+def probe_main():
+    """TABLE PROBE (2026-11-23, improved 27 Nov): jaws CLOSED and empty, the arm feels down onto bare table at a few free
+    spots (2 mm steps from +30 to -BELOW mm around the modelled table; touch = joint load/lag off its free-air value on 2
+    steps, or a hard stop on a big jump), measures where the table really is and corrects rock_top_z_mm (median, only if
+    the spots agree and each spot repeats).
+      --below MM     search depth below the model (default and hard cap 8 since 27 Nov 21:45)
+      --repeat N     feel each touched spot N times (retract 10 mm between; default 3)
+      --plan         validate every step (IK, joint limits, link clearance) and print the spots: NO motion
+      --hold Z       measurement pose: spot 1 only, guarded descent to model+Z, hold 60 s for a ruler, retract
+    Spots: this arm's table side, bare white table in the top camera, spread out. Any telemetry/bus/IK error -> stop + home."""
+    below = min(_arg("--below", PROBE_BELOW), PROBE_BELOW_MAX); n_rep = int(_arg("--repeat", 3, int))
+    hold_z = _arg("--hold", None)
+    calib = json.loads(CALIB.read_text()); TZ = execute.table_z(calib)
+    cam, valid, Ai_, n_cand, seed = _table_spots(calib, TZ, below)
     spots = []
     if valid:
         spots = [min(valid, key=lambda p: abs(np.hypot(*p) - 250.0))]
@@ -560,7 +576,7 @@ def probe_main():
     if hold_z is not None:
         spots = spots[:1]
     print(f"{ARM}: model table z {TZ:.1f} mm (rock_top_z_mm {calib['rock_top_z_mm']:.1f}); search +{PROBE_ABOVE:.0f} .. "
-          f"-{below:.0f} mm; {len(cand)} table spots, {len(valid)} pass IK/limits/clearance; using {len(spots)}", flush=True)
+          f"-{below:.0f} mm; {n_cand} table spots, {len(valid)} pass IK/limits/clearance; using {len(spots)}", flush=True)
     for p in spots:
         sd = seed.copy(); sd[0] = -np.degrees(np.arctan2(p[1], p[0]))
         ok, why, e = _validate_probe_path(p, TZ, below, sd)
@@ -582,20 +598,22 @@ def probe_main():
             q, e = kin.ik(np.array([p[0], p[1], TZ + PROBE_ABOVE + 40]), sd, down=True)
             mv.move(q, settle_s=0.4)
             if hold_z is not None:                                # ruler pose (guarded the same way on the way down)
-                c = _feel_down(mv, p, TZ, PROBE_ABOVE, max(hold_z, -below), say)
-                if c is not None:
-                    say(f"  HOLD: touched the table at {c:+.0f} mm before reaching {hold_z:+.0f} -> retracting, nothing held")
+                c, kind = _feel_down(mv, p, TZ, PROBE_ABOVE, max(hold_z, -below), say)
+                if kind is not None:
+                    say(f"  HOLD: stopped ({kind}) at {c} before reaching {hold_z:+.0f} -> retracting, nothing held")
                 else:
                     say(f"  HOLD at model {hold_z:+.0f} mm (spot {np.round(p).tolist()}). MEASURE the gap fingertips -> table now (120 s)")
                     time.sleep(120.0)
             else:
                 reps = []
-                c = _feel_down(mv, p, TZ, PROBE_ABOVE, -below, say)
+                c, kind = _feel_down(mv, p, TZ, PROBE_ABOVE, -below, say)
                 if c is not None:
                     reps.append(c)
                     for k in range(n_rep - 1):
-                        up, _ = kin.ik(np.array([p[0], p[1], TZ + c + PROBE_REPEAT_MM]), mv.q, down=True); mv.move(up, settle_s=2.0)  # shoulder needs ~2 s after a retract (27 Nov) before the lag reference
-                        c2 = _feel_down(mv, p, TZ, c + PROBE_REPEAT_MM, max(c - PROBE_REPEAT_MM, -below), say)
+                        # 27 Nov 22:05: a repeat from 10 mm above the touch started with wound-up load (false touches
+                        # +6..+10). Now every repeat = back to the validated approach height, settle 2 s, full descent.
+                        up, _ = kin.ik(np.array([p[0], p[1], TZ + PROBE_ABOVE + 40]), mv.q, down=True); mv.move(up, settle_s=2.0)
+                        c2, kind2 = _feel_down(mv, p, TZ, PROBE_ABOVE, -below, say)
                         say(f"    repeat {k + 2}: {c2 if c2 is None else f'{c2:+.0f}'} mm")
                         if c2 is None:
                             break
@@ -641,6 +659,248 @@ def probe_main():
             print(f"TABLE PROBE {ARM}: spots disagree by {spread:.0f} mm {zs.tolist()} -> NOT written", flush=True)
     else:
         print(f"TABLE PROBE {ARM}: only {len(found)} repeatable touches -> NOT written", flush=True)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# GAUGE + Z-FIT (user 27 Nov 22:15, "three-layer robust calibration", methods 1 + 2).
+# Method 1 = independent PHYSICAL Z truth: the arm hovers its closed jaws (tool vertical) a few mm over bare table, the
+# user measures the gap lowest fingertip (the WHITE tip, ~8 mm past the pink sleeve) -> table with a gauge while NOTHING
+# moves, then confirms hands clear. Every spot logs commanded/measured joints, FK of both, load, lag, the gap and
+# (optionally) the automatic lag-touch at the same spot = a check of the contact detector against the truth.
+# Method 2 = --fit-z: constant / table plane / radial models (robust Huber IRLS, LOO + held-out spots, mean AND max),
+# both arms separately, valid region = measured reach/azimuth only. Truth is FK(MEASURED joints) - gap: the sag
+# integral already removes joint lag during grasps, so the fit only holds the kinematic part (no double compensation).
+# Nothing here changes calib*.json or any grasp/motion path; --fit-z --save stores the fit as calib['z_fit'] (inactive).
+GAUGE_HOVER = 14.0          # mm over the model table (all touches seen 27 Nov were at <= +6 -> >= 8 mm real gap)
+GAUGE_N, GAUGE_VAL = 12, 3  # spots per arm, of which held-out validation spots
+GAUGE_RADII = (190.0, 210.0, 230.0, 250.0, 270.0, 290.0, 305.0)
+GAUGE_LOG = lambda: HERE / "logs" / f"gauge_{ARM}.jsonl"
+GAUGE_CMD = lambda: HERE / "logs" / f"gauge_cmd_{ARM}.txt"
+
+
+def _gauge_ask(prompt):
+    """Operator input: the terminal if there is one, else a one-line file logs/gauge_cmd_<arm>.txt (written for the
+    user from chat). Waits as long as needed: the arm only ever HOLDS while waiting."""
+    print(f"\n>>> {prompt}", flush=True)
+    if sys.stdin.isatty():
+        return input(">>> ").strip()
+    f, t0 = GAUGE_CMD(), time.time()
+    print(f"    (waiting for {f})", flush=True)
+    while not f.exists():
+        time.sleep(0.3)
+        if time.time() - t0 > 60:
+            print(f"    ... still waiting: {prompt}", flush=True); t0 = time.time()
+    v = f.read_text().strip(); f.unlink()
+    print(f"    got: {v!r}", flush=True)
+    return v
+
+
+def _hands_clear(what):
+    while True:
+        a = _gauge_ask(f"HANDS CLEAR of the arm? type 'go' to {what}  ('q' = stop and go home)").lower()
+        if a in ("go", "q"):
+            return a == "go"
+
+
+def _telemetry(mv, n=8):
+    qs, lds = [], []
+    for _ in range(n):
+        qm = mv.read(); ld = _load_strict(mv)
+        if ld is None or not np.all(np.isfinite(qm)):
+            raise _ProbeAbort("invalid telemetry at the gauge pose")
+        qs.append(np.asarray(qm, float)); lds.append(ld); time.sleep(0.05)
+    return np.median(qs, axis=0), np.mean(lds, axis=0)
+
+
+def _gauge_pick(valid, n, n_val):
+    """Spread over reach AND azimuth (farthest point in (r, az*200 mm) space); every 4th pick is a held-out spot."""
+    if not valid:
+        return []
+    feat = lambda p: np.array([np.hypot(*p), np.arctan2(p[1], p[0]) * 200.0])
+    out = [min(valid, key=lambda p: abs(np.hypot(*p) - 250.0))]
+    while len(out) < min(n, len(valid)):
+        out.append(max(valid, key=lambda p: min(np.linalg.norm(feat(p) - feat(q)) for q in out)))
+    roles = ["val" if (k % 4 == 3 and sum(1 for j in range(k) if j % 4 == 3) < n_val) else "fit" for k in range(len(out))]
+    return list(zip(out, roles))
+
+
+def gauge_main():
+    """--gauge [--n 12] [--hover 14] [--no-touch] [--plan] [--start K]: supervised physical Z measurement (method 1)."""
+    below = PROBE_BELOW; H = float(_arg("--hover", GAUGE_HOVER)); n = int(_arg("--n", GAUGE_N, int))
+    k0 = int(_arg("--start", 1, int)); do_touch = "--no-touch" not in sys.argv
+    calib = json.loads(CALIB.read_text()); TZ = execute.table_z(calib)
+    cam, valid, Ai_, n_cand, seed = _table_spots(calib, TZ, below, radii=GAUGE_RADII)
+    spots = _gauge_pick(valid, n, GAUGE_VAL)
+    run = time.strftime("%Y%m%d_%H%M%S")
+    print(f"GAUGE {ARM} run {run}: model table z {TZ:.1f} mm, hover +{H:.0f}; {n_cand} spots, {len(valid)} valid, using "
+          f"{len(spots)} ({sum(r == 'val' for _, r in spots)} held out); auto touch {'ON' if do_touch else 'off'}", flush=True)
+    for k, (p, role) in enumerate(spots, 1):
+        print(f"  {k:2d} {role:3s} [{p[0]:6.1f}, {p[1]:6.1f}] r {np.hypot(*p):5.1f} az {np.degrees(np.arctan2(p[1], p[0])):+5.1f}"
+              f"  px {np.round((Ai_ @ [p[0], p[1], 1.0])[:2]).tolist()}", flush=True)
+    if "--plan" in sys.argv or len(spots) < 4:
+        cam.stop(); print("plan only / too few spots -> no motion", flush=True); return
+    if not _hands_clear("CONNECT and start (the arm moves to spot 1)"):
+        cam.stop(); return
+    import two_arm
+    f = two_arm.connect(ARM); execute.smooth_servos(f)
+    mv = Mover(f, lambda: False, name=ARM); rest = mv.q.copy()
+    mv.gripper(0.0, wait=0.6); mv.bias_limit = 0.0
+    say = lambda m: print(m, flush=True)
+    try:
+        for k, (p, role) in enumerate(spots, 1):
+            if k < k0:
+                continue
+            sd = seed.copy(); sd[0] = -np.degrees(np.arctan2(p[1], p[0]))
+            q, e = kin.ik(np.array([p[0], p[1], TZ + PROBE_ABOVE + 40]), sd, down=True); mv.move(q, settle_s=2.0)
+            say(f"\n=== spot {k}/{len(spots)} ({role}) [{p[0]:.0f}, {p[1]:.0f}] r {np.hypot(*p):.0f}: guarded descent to +{H:.0f}")
+            c, kind = _feel_down(mv, p, TZ, PROBE_ABOVE, H, say)
+            rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "run": run, "arm": ARM, "k": k, "role": role,
+                   "p": [round(float(v), 1) for v in p], "TZ": TZ, "rock_top_z_mm": calib["rock_top_z_mm"], "hover": H,
+                   "camera_fp": calib.get("A_px_to_mm")}
+            if kind is not None:
+                say(f"  stopped ({kind}) at {c} BEFORE the hover height -> no gauge reading here")
+                rec.update(gap_mm=None, note=f"stopped before hover: {kind} at {c}")
+            else:
+                q_cmd = np.asarray(mv.q, float).copy()
+                time.sleep(1.5)
+                q_meas, load = _telemetry(mv)
+                fk_c, fk_m = kin.fk_xyz(q_cmd), kin.fk_xyz(q_meas)
+                say(f"  HOLDING. model tip z {fk_c[2] - TZ:+.1f} (cmd) / {fk_m[2] - TZ:+.1f} (measured joints) mm vs the "
+                    f"model table; lag {np.round(q_cmd - q_meas, 2)[:4].tolist()} deg; load {np.round(load, 1).tolist()} %")
+                while True:
+                    a = _gauge_ask("MEASURE the gap: lowest WHITE fingertip -> table, in mm (e.g. 7.5). "
+                                   "'t' = touching, 's' = skip, 'q' = stop. Nothing moves now.").lower()
+                    try:
+                        gap = float(a); break
+                    except ValueError:
+                        if a in ("t", "s", "q"):
+                            gap = a; break
+                if gap == "q":
+                    raise _ProbeAbort("operator stop")
+                rec.update(q_cmd=np.round(q_cmd, 3).tolist(), q_meas=np.round(q_meas, 3).tolist(),
+                           fk_cmd=np.round(fk_c, 2).tolist(), fk_meas=np.round(fk_m, 2).tolist(),
+                           lag_deg=np.round(q_cmd - q_meas, 3).tolist(), load_pct=np.round(load, 2).tolist(),
+                           gap_mm=gap if isinstance(gap, float) else None,
+                           note={"t": "TOUCHING at hover (no gap)", "s": "skipped"}.get(gap, ""))
+                if isinstance(gap, float):
+                    rec["table_vs_model_mm"] = round(float(fk_m[2] - gap - TZ), 2)
+                    say(f"  -> table at {rec['table_vs_model_mm']:+.1f} mm vs the model (truth)")
+                if not _hands_clear("continue (retract" + (" + automatic touch check)" if do_touch else ")")):
+                    raise _ProbeAbort("operator stop")
+                if do_touch and gap not in ("t",):
+                    up, _ = kin.ik(np.array([p[0], p[1], TZ + PROBE_ABOVE + 40]), mv.q, down=True); mv.move(up, settle_s=2.0)
+                    ca, ka = _feel_down(mv, p, TZ, PROBE_ABOVE, -below, say)
+                    rec.update(auto_touch=ca, auto_kind=ka)
+                    if "table_vs_model_mm" in rec and ca is not None:
+                        say(f"  auto touch {ca:+.0f} ({ka}) vs truth {rec['table_vs_model_mm']:+.1f} -> detector error "
+                            f"{ca - rec['table_vs_model_mm']:+.1f} mm")
+            with open(GAUGE_LOG(), "a") as fh:
+                fh.write(json.dumps(rec) + "\n")
+            up, _ = kin.ik(np.array([p[0], p[1], TZ + PROBE_ABOVE + 40]), mv.q, down=True); mv.move(up, settle_s=0.5)
+    except _ProbeAbort as ex:
+        say(f"  GAUGE STOPPED: {ex}")
+    finally:
+        try:
+            if _hands_clear("let the arm go HOME"):
+                execute.go_home_safe(mv, rest, calib)
+            else:
+                say("  NOT homing (operator): the arm holds; torque stays on")
+        except Exception as ex:
+            print("  home failed:", ex, flush=True)
+        f.disconnect()
+        cam.stop()
+    print(f"GAUGE {ARM}: readings appended to {GAUGE_LOG()}. Next: python selfcal.py --arm {ARM} --fit-z", flush=True)
+
+
+def _huber_fit(X, y, delta=1.5, iters=30):
+    w = np.ones(len(y))
+    for _ in range(iters):
+        W = np.sqrt(w); co, *_ = np.linalg.lstsq(X * W[:, None], y * W, rcond=None)
+        r = np.abs(y - X @ co); w = np.where(r <= delta, 1.0, delta / np.maximum(r, 1e-9))
+    return co
+
+
+Z_MODELS = {"constant": lambda x, y: np.c_[np.ones(len(x))],
+            "plane":    lambda x, y: np.c_[np.ones(len(x)), x, y],
+            "radial":   lambda x, y: np.c_[np.ones(len(x)), np.hypot(x, y)]}
+
+
+def zfit_main():
+    """--fit-z [--run RUNID] [--save]: method 2 on the gauge truth (no motion). Reports every model's fit / LOO /
+    held-out mean+max, the auto-touch detector error, and a joint-offset diagnostic."""
+    rows = [json.loads(l) for l in GAUGE_LOG().read_text().splitlines() if l.strip()] if GAUGE_LOG().exists() else []
+    run = _arg("--run", None, str)
+    rows = [r for r in rows if r.get("table_vs_model_mm") is not None and (run is None or r["run"] == run)]
+    if run is None and rows:                                      # default: the newest run only (same calib/TZ)
+        run = rows[-1]["run"]; rows = [r for r in rows if r["run"] == run]
+    fit = [r for r in rows if r["role"] == "fit"]; val = [r for r in rows if r["role"] == "val"]
+    print(f"Z-FIT {ARM} run {run}: {len(fit)} fit + {len(val)} held-out gauge readings", flush=True)
+    if len(fit) < 4:
+        print("  need >= 4 fit readings", flush=True); return
+    P = lambda R: (np.array([r["fk_meas"][0] for r in R]), np.array([r["fk_meas"][1] for r in R]),
+                   np.array([r["table_vs_model_mm"] for r in R]))
+    xf, yf, zf = P(fit)
+    for r in rows:
+        print(f"   {r['k']:2d} {r['role']:3s} r {np.hypot(*r['fk_meas'][:2]):5.1f} az {np.degrees(np.arctan2(r['fk_meas'][1], r['fk_meas'][0])):+5.1f}"
+              f"  gap {r['gap_mm']:5.1f}  table {r['table_vs_model_mm']:+6.1f}  lag {np.round(r['lag_deg'][1:4], 2).tolist()}"
+              f"  auto {r.get('auto_touch')} ({r.get('auto_kind')})", flush=True)
+    rmin, rmax = float(np.hypot(xf, yf).min()), float(np.hypot(xf, yf).max())
+    amin, amax = [float(np.degrees(f_(np.arctan2(yf, xf)))) for f_ in (np.min, np.max)]
+    res = {}
+    for name, F in Z_MODELS.items():
+        co = _huber_fit(F(xf, yf), zf); e_fit = zf - F(xf, yf) @ co
+        loo = []
+        for i in range(len(zf)):
+            m = np.arange(len(zf)) != i
+            if m.sum() < F(xf[:1], yf[:1]).shape[1] + 1:
+                break
+            c_ = _huber_fit(F(xf[m], yf[m]), zf[m]); loo.append(float(zf[i] - (F(xf[i:i + 1], yf[i:i + 1]) @ c_)[0]))
+        ev = []
+        if val:
+            xv, yv, zv = P(val); ev = (zv - F(xv, yv) @ co).tolist()
+        st = lambda a: (float(np.mean(np.abs(a))), float(np.max(np.abs(a)))) if len(a) else (None, None)
+        res[name] = {"coef": np.round(co, 5).tolist(), "fit": st(e_fit), "loo": st(loo), "val": st(ev)}
+        f2 = lambda t: "  -  " if t[0] is None else f"{t[0]:4.1f}/{t[1]:4.1f}"
+        print(f"  {name:8s} coef {np.round(co, 4).tolist()}  |err| mean/max  fit {f2(res[name]['fit'])}  "
+              f"LOO {f2(res[name]['loo'])}  held-out {f2(res[name]['val'])} mm", flush=True)
+    # pick: lowest LOO mean; a simpler model wins if within 0.3 mm of it
+    order = list(Z_MODELS); best = min(order, key=lambda m: res[m]["loo"][0])
+    for m in order:
+        if res[m]["loo"][0] <= res[best]["loo"][0] + 0.3:
+            best = m; break
+    print(f"  -> recommended: {best} (valid r {rmin:.0f}-{rmax:.0f} mm, az {amin:+.0f}..{amax:+.0f} deg; outside = no extrapolation)", flush=True)
+    if "plane" in res:
+        a_, b_ = res["plane"]["coef"][1:3]
+        print(f"  plane tilt: {a_ * 100:+.1f} mm/100 mm along x, {b_ * 100:+.1f} along y (a real table tilt would show the "
+              f"same on BOTH arms in table coordinates; arm sag shows as radial on each arm)", flush=True)
+    au = [(r["auto_touch"] - r["table_vs_model_mm"]) for r in rows if r.get("auto_touch") is not None]
+    rej = [r.get("auto_kind") for r in rows if r.get("auto_kind") in ("load-only", "hard-load")]
+    if au:
+        print(f"  auto lag-touch vs truth: n {len(au)}, mean {np.mean(au):+.1f}, |max| {np.max(np.abs(au)):.1f} mm; "
+              f"load-only stops rejected: {len(rej)}", flush=True)
+    # joint-offset diagnostic (NOT for deployment: it would also move XY and invalidate the camera calibration)
+    Q = np.array([r["q_meas"] for r in fit + val], float); G = np.array([r["gap_mm"] for r in fit + val], float)
+    TZ = float(rows[0].get("TZ", execute.table_z(json.loads(CALIB.read_text()))))
+    d = np.zeros(4)                                              # lift, elbow, wrist_flex offsets (deg) + table z
+    def resid(d):
+        return np.array([kin.fk_xyz(q + np.r_[0, d[0], d[1], d[2], 0])[2] for q in Q]) - G - (TZ + d[3])
+    for _ in range(25):
+        r0 = resid(d); J = np.zeros((len(r0), 4))
+        for j in range(4):
+            dd = d.copy(); dd[j] += 0.05; J[:, j] = (resid(dd) - r0) / 0.05
+        JtJ = J.T @ J + np.diag([0.5, 0.5, 0.5, 0.0]); d = d - np.linalg.solve(JtJ, J.T @ r0)
+    rr = resid(d)
+    print(f"  joint-offset diagnostic: lift {d[0]:+.2f} elbow {d[1]:+.2f} wrist_flex {d[2]:+.2f} deg, table {d[3]:+.1f} mm "
+          f"-> |resid| mean {np.mean(np.abs(rr)):.1f} max {np.max(np.abs(rr)):.1f} mm (diagnostic only)", flush=True)
+    out = {"t": time.strftime("%Y-%m-%d %H:%M"), "run": run, "models": res, "recommended": best,
+           "valid": {"r_mm": [round(rmin, 1), round(rmax, 1)], "az_deg": [round(amin, 1), round(amax, 1)]},
+           "basis": "table_vs_model_mm = FK(measured joints).z - gap - TZ", "active": False,
+           "joint_offset_diag_deg": np.round(d[:3], 2).tolist()}
+    (HERE / "logs" / f"zfit_{ARM}_{run}.json").write_text(json.dumps(out, indent=1))
+    print(f"  saved logs/zfit_{ARM}_{run}.json", flush=True)
+    if "--save" in sys.argv:
+        cal = json.loads(CALIB.read_text()); cal["z_fit"] = out; CALIB.write_text(json.dumps(cal, indent=1))
+        print(f"  stored as {CALIB.name}['z_fit'] with active=False (nothing in grasp/motion reads it yet)", flush=True)
 
 
 def hover_main():
@@ -754,4 +1014,9 @@ GRIP = 2.0
 
 
 if __name__ == "__main__":
-    probe_main() if "--probe" in sys.argv else (hover_main() if "--hover" in sys.argv else main())
+    if "--gauge" in sys.argv:
+        gauge_main()
+    elif "--fit-z" in sys.argv:
+        zfit_main()
+    else:
+        probe_main() if "--probe" in sys.argv else (hover_main() if "--hover" in sys.argv else main())
