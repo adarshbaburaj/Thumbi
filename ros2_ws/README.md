@@ -11,8 +11,9 @@ Install ROS 2 Humble ROS Base and Colcon using the [official Jammy instructions]
 ```bash
 cd /home/thumbi/chand-ros2/ros2_ws
 source /opt/ros/humble/setup.bash
-colcon build --packages-select thumbi_r1
-source install/setup.bash
+colcon build --build-base build/ament --install-base install/ament \
+  --packages-select thumbi_r1 --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3
+source install/ament/setup.bash
 ros2 launch thumbi_r1 round1.launch.py
 ```
 
@@ -20,7 +21,7 @@ In a second system shell:
 
 ```bash
 source /opt/ros/humble/setup.bash
-source /home/thumbi/chand-ros2/ros2_ws/install/setup.bash
+source /home/thumbi/chand-ros2/ros2_ws/install/ament/setup.bash
 export ROS_LOCALHOST_ONLY=1
 ros2 action send_goal /thumbi/run_round thumbi_r1/action/RunRound \
   '{dry_run: true, timeout_seconds: 30, max_attempts: 1}' --feedback
@@ -30,7 +31,7 @@ ros2 action send_goal /thumbi/run_round thumbi_r1/action/RunRound \
 
 ## First supervised live goal
 
-Use a single isolated object and a reachable matching bin. Keep the other arm parked, the workspace clear, and the operator at the stop control. Verify the current camera view, calibration, planned path and drop location on the Jetson. Start the same launch with `allow_live:=true` and send the same goal with `dry_run: false` and `max_attempts: 1`. The accepted live action dispatches automatically. Cancellation requests a stop in the worker. During active motion the worker finishes the current controller segment and checks cancellation at the next phase boundary. Use the hardware stop for immediate interruption.
+Use a single isolated object and a reachable matching bin. Keep the other arm parked, the workspace clear, and the operator at the stop control. Verify the current camera view, calibration, planned path and drop location on the Jetson. Start the same launch with `allow_live:=true` and send the same goal with `dry_run: false` and `max_attempts: 1`. The accepted live action dispatches automatically. Reserve it for a supervised session. Cancellation requests a stop in the worker. During active motion the worker finishes the current controller segment and checks cancellation at the next phase boundary. Use the hardware stop for immediate interruption.
 
 The worker tries vertical approaches first. Two failed top attempts move a tracked object to the deferred queue. Once ordinary work is exhausted, it can take one feasible side approach. A contact fault excludes the track. Alignment uses existing wrist centring and IK. The worker rejects missing final wrist evidence and checks near-vertical tool angle. Near-bin releases are disabled in this launch.
 
