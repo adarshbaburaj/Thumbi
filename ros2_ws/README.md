@@ -48,3 +48,13 @@ CHAND_ROS_R1=1 CHAND_NEAR_DROP=0 CHAND_COMPETITION=1 CHAND_GUARD=on \
 ```
 
 Compare scene age, vision processing time, attempt time and verified bin deliveries against the legacy run before making a speed or reliability claim.
+
+## Update log
+
+### 2026-11-28 — bin centres and table preview
+
+- Changed ROS Round 1 bin targets to the centroid of the detected bin mask pixels. When a mask is unavailable, the centroid of the detected contour is used. The earlier target selection moved toward the arm for distant bins. The new centre must still pass the existing reach, IK, clearance, and release checks.
+- Captured a fresh top-camera image and annotated 16 detected objects with two opposing arrows for each available top-view grasp candidate. Numbers identify detections in that image, rather than a promised execution order. Coloured X marks indicate the detected bin centroids. Image: `/home/thumbi/chand-ros2/logs/ros2/table_all_arrows_centres.png`.
+- The arrows show predicted jaw-closing directions from the top-view contour. The image does not establish physical finger contact or a collision-free path. Mask and contour centroid calculations passed software checks. Python compilation and `git diff --check` passed.
+- The centre targeting change is in commit `197c46e` on `ros2-game1-r1`. The updated release path and physical placement at the centre have not been tested on the arm. No live trial occurred during this update.
+- ROS action dry-run report: `/home/thumbi/chand-ros2/logs/g1_round1_20261128_025608_dry.json`. Its simulated delivery is a software result. The legacy rollback tag is `pre-ros2-20261128`; runtime and motor-calibration backup is `/home/thumbi/chand/snapshots/pre-ros2-20261128/`.
