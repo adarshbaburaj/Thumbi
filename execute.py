@@ -657,7 +657,7 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
     d_az = np.arctan2(y, x) - np.arctan2(skill["picked"]["y_mm"], skill["picked"]["x_mm"])
     off = _rotz(skill["grasp"]["offset_from_rock_top_mm"], d_az)
     axis0 = _rotz(skill["grasp"]["tool_z"], d_az)
-    tip = np.array([x, y, calib["rock_top_z_mm"]]) + off + [0, 0, dz]      # dz > 0: grip the object higher
+    tip = np.array([x, y, rock_top_z(calib, (x, y))]) + off + [0, 0, dz]      # dz > 0: grip the object higher
     seed = np.array(skill["grasp"]["q_deg"], float); seed[0] -= np.rad2deg(d_az)   # pan = -azimuth (checked with FK)
     if rock.get("shape") == "long" and rock.get("axis_px"):
         seed[4] = roll_across(seed, rock["axis_px"], calib)
@@ -669,7 +669,7 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         # when the wrist turns, shift the tip so the object stays centred between the jaws.
         h = float(rock.get("width_mm", 30.0)) / 2
         off = off + h * (kin.fk(seed)[:3, 0] - kin.fk(q_demo)[:3, 0])
-        tip = np.array([x, y, calib["rock_top_z_mm"]]) + off + [0, 0, dz]
+        tip = np.array([x, y, rock_top_z(calib, (x, y))]) + off + [0, 0, dz]
     if rock.get("approach_tilt_deg") is not None:
         # LOW SIDE GRASP (user 2026-11-22: "from down, like a parallel gripper"): tool almost flat, coming outward from
         # the base, fingertips low at the object's middle, jaws closing level across the approach direction
@@ -678,7 +678,7 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         seed[4] = roll_for_close(seed, [-u_[1], u_[0]])
         h = float(rock.get("width_mm") or (22.0 if rock.get("size") == "large" else 15.0)) / 2
         # grip_h_mm (optional, e.g. a tall cup for pouring): fingertip height above the table; default = object middle
-        centre = np.array([x, y, table_z(calib) + float(rock.get("grip_h_mm") or LOW_GRASP_H_MM.get(rock.get("size"), 12.0))])
+        centre = np.array([x, y, table_z(calib, (x, y)) + float(rock.get("grip_h_mm") or LOW_GRASP_H_MM.get(rock.get("size"), 12.0))])
         tip = centre + LOW_DEEP_MM * np.r_[u_, 0.0]
         for _ in range(2):                              # the object sits h mm toward -x of the fixed-finger face
             q_, _e = kin.ik(tip, seed, down=False, axis=axis0)
@@ -751,8 +751,43 @@ G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fi
                                         # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
 
 
-def table_z(calib):
+def table_z(calib, xy=None):
+    """Table height in the arm (model) frame. With xy AND an ACTIVE gauge fit (calib['z_fit'], selfcal --gauge/--fit-z,
+    27 Nov) = the physically measured table at xy; otherwise exactly the old constant."""
+    zf = _z_fit_value(calib, xy)
+    if zf is not None:
+        return zf
     return float(calib["rock_top_z_mm"]) - float(calib.get("rock_height_mm", 30.0))
+
+
+def rock_top_z(calib, xy=None):
+    """calib['rock_top_z_mm'] (grasp reference: table + rock_height_mm), reach-corrected like table_z when active."""
+    zf = _z_fit_value(calib, xy)
+    if zf is not None:
+        return zf + float(calib.get("rock_height_mm", 30.0))
+    return calib["rock_top_z_mm"]
+
+
+# 27 Nov: reach-dependent table from the physical gauge. INACTIVE unless calib['z_fit']['active'] is true (set only by
+# `selfcal.py --z-activate` after the user approves; refused if held-out max error > 3 mm). Used ONLY for near-table
+# targets (grasp tip in plan_pick, nudge pushes) - transit / park / home / bin heights stay on the constant table (the
+# gauge only validated table height). No extrapolation: outside the measured reach / azimuth the point is clamped to
+# the validated region. Absolute (TZ of the fit + model value): a later rock_top_z_mm change cannot double-compensate.
+Z_FIT_CLIP_MM = 15.0
+
+
+def _z_fit_value(calib, xy):
+    zf = calib.get("z_fit") if xy is not None else None
+    if not zf or zf.get("active") is not True:
+        return None
+    m = zf["recommended"]; co = zf["models"][m]["coef"]
+    r0, r1 = zf["valid"]["r_mm"]; a0, a1 = zf["valid"]["az_deg"]
+    r = float(np.clip(np.hypot(xy[0], xy[1]), r0, r1))
+    az = np.radians(float(np.clip(np.degrees(np.arctan2(xy[1], xy[0])), a0, a1)))
+    x, y = r * np.cos(az), r * np.sin(az)
+    v = {"constant": co[0], "plane": co[0] + co[1] * x + co[2] * y if len(co) == 3 else None,
+         "radial": co[0] + co[1] * r if len(co) == 2 else None}[m]
+    return float(zf["TZ"]) + float(np.clip(v, -Z_FIT_CLIP_MM, Z_FIT_CLIP_MM))
 
 
 def _ik_any(p, seed, axes):
@@ -1002,7 +1037,7 @@ def nudge_object(mv, calib, obj_xy, to_xy, push_mm=40.0, step=lambda n: None):
     tool straight down, start ~45 mm behind the object (seen from the push direction) at 45 mm, go down to 12 mm above
     the table, push push_mm toward to_xy (the arm's easy-reach spot), lift. Slow + guarded; raises ValueError if the
     straight lines can't be planned."""
-    tz = table_z(calib)
+    tz = table_z(calib, obj_xy)
     o = np.asarray(obj_xy, float); d = np.asarray(to_xy, float) - o
     n = np.linalg.norm(d)
     d = d / n if n > 15 else np.array([-o[1], o[0]]) / max(1e-6, np.linalg.norm(o))    # already there: push sideways

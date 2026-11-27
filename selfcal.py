@@ -892,7 +892,9 @@ def zfit_main():
     rr = resid(d)
     print(f"  joint-offset diagnostic: lift {d[0]:+.2f} elbow {d[1]:+.2f} wrist_flex {d[2]:+.2f} deg, table {d[3]:+.1f} mm "
           f"-> |resid| mean {np.mean(np.abs(rr)):.1f} max {np.max(np.abs(rr)):.1f} mm (diagnostic only)", flush=True)
-    out = {"t": time.strftime("%Y-%m-%d %H:%M"), "run": run, "models": res, "recommended": best,
+    hv = res[best]["val"][1] if res[best]["val"][1] is not None else res[best]["loo"][1]
+    print(f"  acceptance (independent max <= 3 mm): {'PASS' if hv <= 3.0 else 'FAIL'} ({hv:.1f} mm)", flush=True)
+    out = {"t": time.strftime("%Y-%m-%d %H:%M"), "run": run, "TZ": TZ, "models": res, "recommended": best,
            "valid": {"r_mm": [round(rmin, 1), round(rmax, 1)], "az_deg": [round(amin, 1), round(amax, 1)]},
            "basis": "table_vs_model_mm = FK(measured joints).z - gap - TZ", "active": False,
            "joint_offset_diag_deg": np.round(d[:3], 2).tolist()}
@@ -901,6 +903,26 @@ def zfit_main():
     if "--save" in sys.argv:
         cal = json.loads(CALIB.read_text()); cal["z_fit"] = out; CALIB.write_text(json.dumps(cal, indent=1))
         print(f"  stored as {CALIB.name}['z_fit'] with active=False (nothing in grasp/motion reads it yet)", flush=True)
+
+
+def zactivate_main(on):
+    """--z-activate / --z-deactivate: switch the stored gauge fit on/off for grasp tips + nudges (execute.table_z(xy)).
+    Activation refused if the recommended model's held-out (else LOO) MAX error > 3 mm, or in competition mode."""
+    import os
+    if os.environ.get("CHAND_COMPETITION") == "1":
+        print("competition freeze is ON -> calibration not changed", flush=True); return
+    cal = json.loads(CALIB.read_text()); zf = cal.get("z_fit")
+    if not zf:
+        print(f"{CALIB.name}: no z_fit stored (run --fit-z --save first)", flush=True); return
+    m = zf["models"][zf["recommended"]]; hv = m["val"][1] if m["val"][1] is not None else m["loo"][1]
+    if on and hv > 3.0 and "--force" not in sys.argv:
+        print(f"REFUSED: {zf['recommended']} independent max error {hv:.1f} mm > 3 mm", flush=True); return
+    bk = HERE / "logs" / f"{CALIB.stem}_before_zfit_{'on' if on else 'off'}_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    bk.write_text(CALIB.read_text())
+    zf["active"] = bool(on); cal["z_fit"] = zf; CALIB.write_text(json.dumps(cal, indent=1))
+    for r_ in (190, 230, 270, 305):
+        print(f"  r {r_}: table {execute.table_z(cal, (r_ * 0.94, r_ * 0.34)):+.1f} vs constant {execute.table_z(cal):+.1f} mm", flush=True)
+    print(f"{CALIB.name}: z_fit {zf['recommended']} active={zf['active']} (backup {bk.name})", flush=True)
 
 
 def hover_main():
@@ -1018,5 +1040,7 @@ if __name__ == "__main__":
         gauge_main()
     elif "--fit-z" in sys.argv:
         zfit_main()
+    elif "--z-activate" in sys.argv or "--z-deactivate" in sys.argv:
+        zactivate_main("--z-activate" in sys.argv)
     else:
         probe_main() if "--probe" in sys.argv else (hover_main() if "--hover" in sys.argv else main())
