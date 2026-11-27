@@ -1211,13 +1211,42 @@ def g1_main():
             hit = [c_ for c_, bn in bins_.items()
                    if cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(u_), float(v_)), True) > -NEAR_TIP_PX]
             rec["tip_px"] = [round(float(u_)), round(float(v_))]          # planned fingertips in the top image
-            if hit and not DRY:
+            if hit and (not DRY or ros_round):
                 raise ValueError(f"planned fingertips land on the {hit[0]} bin (px {u_:.0f},{v_:.0f}) - not descending")
             if zone:
                 arms[a]["status"] = "waiting for the shared middle area"
                 while not ZONE.acquire(timeout=0.2):
                     if st["quit"]: raise KeyboardInterrupt
             try:
+                evidence_dir = HERE / "logs" / "ros2" / f"{time.time_ns()}_{a}_{o['tid']}"
+                if ros_round:
+                    evidence_dir.mkdir(parents=True, exist_ok=False)
+                    rec["evidence_dir"] = str(evidence_dir)
+                    initial_bin_frame = cam.fresh("top", settle_frames=0)
+                    cv2.imwrite(str(evidence_dir / "before.jpg"), initial_bin_frame)
+                    bin_before = perceive.detect_bins(initial_bin_frame).get(dest)
+                    if bin_before is None:
+                        arms[a]["bad_bins"].add(dest)
+                        raise ValueError("pre-approach view lacks the destination bin")
+                    top_pose = kin.fk(plan["drop"])
+                    width = float(rock.get("width_mm") or OBJ_W_MM[o["size"]])
+                    jaw_xy = (top_pose[:3, 3] - top_pose[:3, 0] * width / 2)[:2]
+                    rim_z = tz[a] + execute.G1_BIN_RIM_MM
+                    release = grasp_inspect.to_px([*jaw_xy, rim_z], cal[a])
+                    if cv2.pointPolygonTest(bin_before["contour"].astype(np.float32),
+                                            tuple(map(float, release)), True) < 12:
+                        arms[a]["bad_bins"].add(dest)
+                        raise ValueError("planned jaw centre misses the inset of the destination bin")
+                    preview = initial_bin_frame.copy()
+                    cv2.drawContours(preview, [np.asarray(bin_before["contour"], np.int32)], -1, (0, 255, 255), 2)
+                    for polygon in footprint_mm(a, o, rock["style"], rock.get("close_dir_mm")):
+                        pixels = np.array([mm_to_px(a, point) for point in polygon], np.int32)
+                        cv2.polylines(preview, [pixels], True, (255, 0, 255), 2)
+                    cv2.circle(preview, tuple(np.rint(release).astype(int)), 8, (0, 255, 0), 2)
+                    cv2.putText(preview, f"{o['id']} / {rock['style']} -> {dest}", (8, 20),
+                                cv2.FONT_HERSHEY_SIMPLEX, .55, (255, 0, 255), 2)
+                    cv2.imwrite(str(evidence_dir / "preview.jpg"), preview)
+                    grasp_inspect.save_json(evidence_dir / "plan.json", plan)
                 if DRY:
                     arms[a]["status"] = f"(dry) picking {o['id']} -> {dest} bin"
                     time.sleep(SIM_PICK_S)
@@ -1227,25 +1256,6 @@ def g1_main():
                         raise _JobAbort(f"(dry) shape corrected to {new_}")
                     res = {"held": True, "at_drop": {"held": True}}
                 else:
-                    evidence_dir = HERE / "logs" / "ros2" / f"{time.time_ns()}_{a}_{o['tid']}"
-                    if ros_round:
-                        evidence_dir.mkdir(parents=True, exist_ok=False)
-                        rec["evidence_dir"] = str(evidence_dir)
-                        initial_bin_frame = cam.fresh("top", settle_frames=0)
-                        cv2.imwrite(str(evidence_dir / "before.jpg"), initial_bin_frame)
-                        bin_before = perceive.detect_bins(initial_bin_frame).get(dest)
-                        if bin_before is None:
-                            arms[a]["bad_bins"].add(dest)
-                            raise ValueError("pre-approach view lacks the destination bin")
-                        top_pose = kin.fk(plan["drop"])
-                        width = float(rock.get("width_mm") or OBJ_W_MM[o["size"]])
-                        jaw_xy = (top_pose[:3, 3] - top_pose[:3, 0] * width / 2)[:2]
-                        rim_z = tz[a] + execute.G1_BIN_RIM_MM
-                        release = grasp_inspect.to_px([*jaw_xy, rim_z], cal[a])
-                        if cv2.pointPolygonTest(bin_before["contour"].astype(np.float32),
-                                                tuple(map(float, release)), True) < 12:
-                            arms[a]["bad_bins"].add(dest)
-                            raise ValueError("planned jaw centre misses the inset of the destination bin")
                     def step(name):
                         if st["quit"]: raise KeyboardInterrupt
                         if ros_round:
