@@ -414,8 +414,10 @@ def _pink_px(img, near, r=110):
     return (a[:, None] * c).sum(0) / a.sum(), int(a.sum())
 
 
-PROBE_ABOVE, PROBE_BELOW, PROBE_STEP = 30.0, 25.0, 2.0     # mm around the modelled table
-PROBE_BELOW_MAX = 70.0       # 27 Nov: hard cap for --below (set from a measured fingertip gap, never a guess)
+PROBE_ABOVE, PROBE_BELOW, PROBE_STEP = 30.0, 8.0, 2.0      # mm around the modelled table
+PROBE_BELOW_MAX = 8.0        # 27 Nov 21:45: hard cap. The -24 probe pressed ~26 mm INTO the table (user saw no gap):
+                             # the real touch was a lag step of only ~+0.5 deg at model +4..-4 mm on every spot
+PROBE_LAG_TOUCH = 0.35       # deg over the FROZEN free-air lag (first 3 steps) on 2 steps in a row = touch
 PROBE_REPEAT_MM = 10.0       # after a touch: retract this far and feel down again (repeatability)
 PROBE_REPEAT_OK = 3.0        # repeats of one spot must agree within this (mm) or the spot is not used
 PROBE_LINK_CLEAR = 30.0      # every joint origin must stay this far above the fingertip (gripper-down probe)
@@ -484,19 +486,17 @@ def _feel_down(mv, p, TZ, z_start, z_stop, say):
         if any(l_ is None for l_ in lds) or not np.all(np.isfinite(qm)):
             raise _ProbeAbort("invalid telemetry")
         ld = np.mean(lds, axis=0); lag = float(np.abs(q - qm)[1:4].max())
-        if len(hist) < 3:
-            hist.append((ld, lag)); z -= PROBE_STEP; continue
+        if len(hist) < 3:                                 # free-air reference: FROZEN after the first 3 steps (27 Nov:
+            hist.append((ld, lag)); z -= PROBE_STEP; continue   # a rolling one swallowed the +0.5 deg touch step)
         base = np.mean([h[0] for h in hist], axis=0); noise = float(np.std([h[0] for h in hist], axis=0).max())
         lag0 = float(np.mean([h[1] for h in hist]))
         dl = float(np.abs(ld - base).max()); dlag = lag - lag0
         hard = dl > 15.0 or dlag > 4.0
-        hit = hard or dl > max(6.0, 3 * noise) or dlag > 1.2
+        hit = hard or dl > max(6.0, 3 * noise) or dlag >= PROBE_LAG_TOUCH
         hits = hits + 1 if hit else 0
         say(f"    z {z:+.0f}: load {dl:.1f}% lag +{dlag:.1f}{' <- touch' if hit else ''}{' HARD' if hard else ''}")
         if hard or hits >= 2:
             return z + (0 if hard else PROBE_STEP)
-        if not hit:
-            hist = hist[1:] + [(ld, lag)]
         z -= PROBE_STEP
     return None
 
@@ -506,7 +506,7 @@ def probe_main():
     spots (2 mm steps from +30 to -BELOW mm around the modelled table; touch = joint load/lag off its free-air value on 2
     steps, or a hard stop on a big jump), measures where the table really is and corrects rock_top_z_mm (median, only if
     the spots agree and each spot repeats).
-      --below MM     search depth below the model (default 25, cap 70; set it from a MEASURED fingertip gap)
+      --below MM     search depth below the model (default and hard cap 8 since 27 Nov 21:45)
       --repeat N     feel each touched spot N times (retract 10 mm between; default 3)
       --plan         validate every step (IK, joint limits, link clearance) and print the spots: NO motion
       --hold Z       measurement pose: spot 1 only, guarded descent to model+Z, hold 60 s for a ruler, retract
@@ -581,8 +581,8 @@ def probe_main():
                 if c is not None:
                     say(f"  HOLD: touched the table at {c:+.0f} mm before reaching {hold_z:+.0f} -> retracting, nothing held")
                 else:
-                    say(f"  HOLD at model {hold_z:+.0f} mm (spot {np.round(p).tolist()}). MEASURE the gap fingertips -> table now (60 s)")
-                    time.sleep(60.0)
+                    say(f"  HOLD at model {hold_z:+.0f} mm (spot {np.round(p).tolist()}). MEASURE the gap fingertips -> table now (120 s)")
+                    time.sleep(120.0)
             else:
                 reps = []
                 c = _feel_down(mv, p, TZ, PROBE_ABOVE, -below, say)
