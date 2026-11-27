@@ -1097,7 +1097,7 @@ def g1_main():
                     continue
             info["cross"][(a, o["tid"])] = cross
             if not handoff:
-                bp = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
+                bp = ros.bin_centre(b) if ros_round else _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
             if any(np.hypot(o["u"] - c["u"], o["v"] - c["v"]) < CLAIM_PX or np.hypot(bp[0] - c["bu"], bp[1] - c["bv"]) < CLAIM_PX
                    for c in other):          # never both arms at the same spot or over the same bin
                 continue

@@ -10,6 +10,19 @@ class DeliveryFault(RuntimeError):
     """Hold the current pose for operator review."""
 
 
+def bin_centre(bin_info):
+    """Centroid of the observed bin pixels; polygon fallback for older observations."""
+    mask = bin_info.get("mask")
+    if mask is not None:
+        y, x = np.nonzero(mask)
+        if len(x):
+            return float(x.mean()), float(y.mean())
+    moments = cv2.moments(np.asarray(bin_info["contour"], np.float32))
+    if not moments["m00"]:
+        raise ValueError("bin outline has no measurable area")
+    return moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]
+
+
 def event(kind, **fields):
     print("THUMBI_EVENT " + json.dumps({"kind": kind, "timestamp": time.time(), **fields}, default=str), flush=True)
 
