@@ -591,6 +591,7 @@ def g1_main():
     import grasp_brain
     BRAIN = grasp_brain.GraspBrain()
     print(f"grasp brain: {len(BRAIN.tries)} tries in memory", flush=True)
+    autocal.banner(lambda m_: print(m_, flush=True))   # profile (competition freeze?) + calibration fingerprints
     DEMOS = {}
     for a_ in names:
         f_ = HERE / f"demo_skills_{a_}.json"
@@ -700,6 +701,8 @@ def g1_main():
                 raise ValueError(f"crowded: every grasp style would hit something {blocked}")
             allowed = [st for st in grasp_brain.STYLES if st not in blocked and not (near_bin and st in ("tilted", "low_side"))   # live 12: a side grasp
                        and not (st == "low_side" and r_o < LOW_SIDE_MIN_R_MM)]   # low grasp folds the arm closer in
+            if not allowed:    # 27 Nov: blocked + near-bin/low-side exclusions left nothing -> same 'crowded' path (3 s re-check)
+                raise ValueError(f"crowded: no permitted grasp style (blocked {blocked}, near bin {near_bin}, r {r_o:.0f} mm)")
             info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"],              # next to the green bin
                                                     tried=info["styles"].get(o["tid"], {}), allowed=allowed)   # landed on it
         style = info["style_pick"][key_]

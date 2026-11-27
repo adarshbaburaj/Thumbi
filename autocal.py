@@ -29,6 +29,41 @@ GAIN_MM = 2.0           # adopt only if the leave-one-out error improves by this
 DRIFT_MM = 15.0         # median |wrist shift| over the last DRIFT_N picks
 DRIFT_N = 5
 
+# COMPETITION FREEZE (2026-11-27): CHAND_COMPETITION=1 -> nothing learned during a scored run changes the robot. Calibration,
+# grasp offsets (grasp_memory.json) and grasp-style history (grasp_brain.jsonl) stay as they were at the start; what WOULD
+# have been learned is still logged for later review (logs/frozen_proposed.jsonl, grasp_brain_competition.jsonl).
+PROPOSED = HERE / "logs" / "frozen_proposed.jsonl"
+FROZEN_FILES = ["calib.json", "calib_left.json", "grasp_memory.json", "grasp_brain.jsonl", "tune.json",
+                "wrist_jac_right.json", "wrist_jac_left.json"]
+MOTOR_CAL = Path.home() / ".cache/huggingface/lerobot/calibration/robots/so_follower"
+
+
+def frozen():
+    import os
+    return os.environ.get("CHAND_COMPETITION") == "1"
+
+
+def propose(kind, **rec):
+    """Frozen mode: log an update that was NOT applied."""
+    rec.update(kind=kind, t=time.strftime("%Y-%m-%d %H:%M:%S"))
+    PROPOSED.parent.mkdir(parents=True, exist_ok=True)
+    with open(PROPOSED, "a") as f:
+        f.write(json.dumps(rec, default=str) + "\n")
+
+
+def fingerprints():
+    """{file: sha256[:12] or 'absent'} of everything the freeze protects + the follower motor calibrations."""
+    import hashlib
+    paths = [HERE / n for n in FROZEN_FILES] + sorted(MOTOR_CAL.glob("thumbi_*.json"))
+    return {(p.name if p.parent == HERE else f"motor/{p.name}"):
+            (hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p.exists() else "absent") for p in paths}
+
+
+def banner(say=print):
+    say(f"PROFILE: {'COMPETITION (frozen: no calibration / grasp memory / style-history updates)' if frozen() else 'practice (learning ON)'}")
+    for k, v in fingerprints().items():
+        say(f"  fingerprint {k:34s} {v}")
+
 
 def log_point(arm, kind, px, z_mm, true_xy, **extra):
     rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind, "px": [float(px[0]), float(px[1])],
@@ -95,6 +130,8 @@ def refit(arm, calib_path=None, say=print, dry=False):
     import perceive
     path = Path(calib_path or FILES[arm])
     calib = json.loads(path.read_text())
+    frz = frozen()
+    dry = dry or frz                                  # competition freeze: fit + report, never write the calibration
     pts = _load(arm, since=calib.get("t"))
     res = {"arm": arm, "t": time.strftime("%Y-%m-%d %H:%M:%S"), "n": len(pts), "adopted": False}
     if len(pts) < MIN_POINTS:
@@ -132,7 +169,11 @@ def refit(arm, calib_path=None, say=print, dry=False):
     else:
         say(f"  autocal {arm}: kept the current calibration ({int(inl.sum())}/{len(pts)} points: {cur:.1f} mm, "
             f"correction would give {new:.1f} mm)")
-    if not dry:
+    if frz:
+        res["frozen"] = True; propose("autocal", **res)
+        if res["adopted"]:
+            say(f"  autocal {arm}: FROZEN (competition) -> correction NOT applied, logged to {PROPOSED.name}")
+    elif not dry:
         LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG, "a") as f:
             f.write(json.dumps(res) + "\n")

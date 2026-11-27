@@ -564,6 +564,11 @@ _mem_lock = _threading.Lock()
 
 
 def memory_put(shape, rt, ok, arm="right"):
+    import os
+    if os.environ.get("CHAND_COMPETITION") == "1":   # competition freeze: the offset memory stays as it was
+        import autocal
+        autocal.propose("grasp_memory", arm=arm, shape=shape, rt=[round(float(x), 1) for x in rt], ok=bool(ok))
+        return
     with _mem_lock:
         _memory_put(shape if arm == "right" else f"{arm}:{shape}", rt, ok)
 
@@ -1258,7 +1263,9 @@ class Vision:
         if abs(np.linalg.det(J)) < 1e-5:
             print("  wrist calibration: degenerate jacobian", np.round(J, 4), flush=True); return
         self.jac = {"J": J.tolist(), "w_ref": b0["w"]}
-        self.jac_file.write_text(_json.dumps(self.jac, indent=1))
+        import os
+        if os.environ.get("CHAND_COMPETITION") != "1":   # competition freeze: used for this pick only, file unchanged
+            self.jac_file.write_text(_json.dumps(self.jac, indent=1))
         print(f"  wrist jacobian (img/mm) {np.round(J, 4).tolist()}  box w {b0['w']:.2f}", flush=True)
 
     def aim(self, at_pre=False):

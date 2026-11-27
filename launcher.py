@@ -65,12 +65,14 @@ class App:
         opt = tk.Frame(self.root); opt.pack(fill="x", padx=8, pady=6)
         self.arms = tk.StringVar(value="both"); self.dry = tk.BooleanVar(value=False)
         self.slow = tk.BooleanVar(value=True); self.top = tk.DoubleVar(value=0.75); self.rerun = tk.BooleanVar(value=False)
+        self.comp = tk.BooleanVar(value=True)   # 27 Nov: competition freeze ON by default (CHAND_COMPETITION=1)
         tk.Label(opt, text="Arms:", font=f).pack(side="left")
         for v, t in (("both", "both"), ("right", "right only"), ("left", "left only")):
             tk.Radiobutton(opt, text=t, variable=self.arms, value=v, font=f).pack(side="left")
         tk.Checkbutton(opt, text="DRY (no motion)", variable=self.dry, font=f).pack(side="left", padx=10)
         tk.Checkbutton(opt, text="golden slow speed", variable=self.slow, font=f).pack(side="left")
         tk.Checkbutton(opt, text="Rerun viewer", variable=self.rerun, font=f).pack(side="left", padx=10)
+        tk.Checkbutton(opt, text="COMPETITION freeze (no learning)", variable=self.comp, font=f).pack(side="left")
         tk.Label(opt, text="top grasps", font=f).pack(side="left")
         tk.Scale(opt, variable=self.top, from_=0.0, to=1.0, resolution=0.05, orient="horizontal", length=120).pack(side="left")
         grid = tk.Frame(self.root); grid.pack(padx=8, pady=6)
@@ -145,9 +147,10 @@ class App:
                    HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")   # rules: no cloud in scored runs (SAM 3 loads from disk)
         if self.dry.get():
             env["CHAND_AUTOSTART"] = "1"
+        env["CHAND_COMPETITION"] = "1" if self.comp.get() else "0"
         self.logfile = open(LOGS / f"gui_{key}_{time.strftime('%Y%m%d_%H%M%S')}{'_dry' if self.dry.get() else ''}.log", "w")
         self.say(f"\n===== {g[1].replace(chr(10), ' — ')}   {' '.join(cmd[2:])}   (top share {self.top.get():.2f}, "
-                 f"{'slow' if self.slow.get() else 'normal'} speed)\n      -> press SPACE in the game window to start, Q there = safe stop")
+                 f"{'slow' if self.slow.get() else 'normal'} speed, {'COMPETITION freeze' if self.comp.get() else 'learning ON'})\n      -> press SPACE in the game window to start, Q there = safe stop")
         self.proc = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1, start_new_session=True)
         self.t0, self.limit, self.game = time.time(), g[2], key

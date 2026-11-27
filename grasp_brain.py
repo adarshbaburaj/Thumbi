@@ -98,7 +98,12 @@ class GraspBrain:
         """Style for the next try on this object (Thompson sampling); styles tried twice on it are skipped."""
         tried = tried or {}
         a, b = self.posterior(arm, shape, size)
-        opts = [s for s in (allowed or STYLES) if tried.get(s, 0) < 2] or list(allowed or STYLES)
+        # allowed=None = unrestricted; an explicit EMPTY list = nothing is feasible -> None (the caller treats it as
+        # crowded). Never fall back to the full style list: that restored styles the clearance check had blocked.
+        base = list(STYLES) if allowed is None else [s for s in allowed if s in STYLES]
+        if not base:
+            return None
+        opts = [s for s in base if tried.get(s, 0) < 2] or base   # all tried twice -> reuse the permitted ones (as before)
         # user mix (2026-11-24 "most from the top, some from the side"): CHAND_TOP_SHARE=0.75 -> each choice first draws
         # the family (top = vertical_*, side = tilted/low_side), then Thompson sampling inside it (falls back if empty)
         share = os.environ.get("CHAND_TOP_SHARE")
@@ -112,6 +117,11 @@ class GraspBrain:
     def record(self, **t):
         t.setdefault("t", time.strftime("%Y-%m-%d %H:%M:%S"))
         t["reward"] = REWARD.get(t.get("outcome"))
+        if os.environ.get("CHAND_COMPETITION") == "1":   # competition freeze: logged, but never changes the next choice
+            t["frozen"] = True
+            with open(self.path.with_name("grasp_brain_competition.jsonl"), "a") as f:
+                f.write(json.dumps(t) + "\n")
+            return
         self.tries.append(t)
         with open(self.path, "a") as f:
             f.write(json.dumps(t) + "\n")
@@ -119,6 +129,8 @@ class GraspBrain:
     # ------------------------------------------------------------------ explaining
     def lessons(self):
         """Human-readable brain: what works per arm/shape/size, what fails, what not to do."""
+        if os.environ.get("CHAND_COMPETITION") == "1":   # frozen: nothing new was learned -> leave the file as it is
+            return LESSONS
         L = [f"# Grasp lessons (auto-written {time.strftime('%Y-%m-%d %H:%M')}, {len(self.tries)} tries in memory)", "",
              "Reward: binned +1, dropped on the way +0.4, missed 0, pushed until the guard stopped it -0.5.", "",
              "## Rules learned the hard way", *[f"- {x}" for x in STATIC_LESSONS], "",

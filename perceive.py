@@ -166,7 +166,11 @@ G1_BIN_PROMPT, G1_BIN_THRESHOLD = "plastic bin", 0.5    # SAM 3 finds all 4 bins
 G1_BIN_SAM_MIN_AREA = 8000                                # px; a toy block can also score ~0.4 as "plastic bin"
 # bin colour from the mean Lab (a*, b*) angle of the mask's not-black pixels (dark bins: HSV hue is noise at V 13-44)
 G1_BIN_HUE_DEG = {"red": 25, "yellow": 85, "green": 145, "blue": 280}
-G1_SIZE_SPLIT_PX = 1700          # SAM mask area: small 1000-1430 px, large 2000-2400 px (scatter 2, current camera)
+# SAM mask area split small/large. 27 Nov Malta: camera ~1.35x higher -> small 545-913 px, large 1047-1334 px (one table,
+# 16 objects; was 1700 for small 1000-1430 / large 2000-2400). Provisional 980, set before a run with CHAND_SIZE_SPLIT_PX.
+# Areas within +-CHAND_SIZE_BAND_PX of the split are flagged size_uncertain (still labelled by the split; logged, never silent).
+G1_SIZE_SPLIT_PX = float(os.environ.get("CHAND_SIZE_SPLIT_PX", "980"))
+G1_SIZE_BAND_PX = float(os.environ.get("CHAND_SIZE_BAND_PX", "50"))
 G1_ARM_ZONE_V = 70               # objects whose centre is above this image row are arm parts
 G1_TABLE_RING_PX = (4, 14)      # ring just outside an object's mask that must be TABLE (white) for the object to be pickable
 G1_TABLE_MIN_FRAC = 0.5          # >= this share of the ring (other objects' pixels left out) must be table-white
@@ -535,6 +539,7 @@ def segment_g1(img, bins=None, keep_out=None, rejected=None):
             continue
         cand.append({"colour": col, "u": round(cx), "v": round(cy), "angle_deg": round(ang, 1), "area_px": a,
                      "size": "large" if a > G1_SIZE_SPLIT_PX else "small", "score": round(r["score"], 2),
+                     "size_uncertain": bool(abs(a - G1_SIZE_SPLIT_PX) <= G1_SIZE_BAND_PX),
                      "box": [x0, y0, x1, y1], "contour": c, "table_frac": round(tf, 2),
                      "grasps": grasp_candidates(c)})
     return cand, bins
@@ -691,7 +696,7 @@ class G1World:
                                              "born": now, "moved": None}
                 used.add(best)
                 t.update({k: d[k] for k in ("colour", "u", "v", "angle_deg", "area_px", "size", "score", "box", "contour", "grasps")},
-                         seen=now, geom=_geom_shape(d["contour"]))
+                         size_uncertain=d.get("size_uncertain", False), seen=now, geom=_geom_shape(d["contour"]))
                 if t["shape"] is None and not t["pending"]:   # new, or the two wordings disagreed
                     t["pending"] = True
                     if self.vlm_ok:

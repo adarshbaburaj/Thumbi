@@ -79,11 +79,24 @@ def _spread(pts, n, skill, calib):
     return ok
 
 
+CUBE_V_MAX = 180   # 27 Nov: the pink fingertips pass red_mask (H 172-176) but are BRIGHT (V 210-231) vs the dark red cube
+                   # (V ~111). The higher camera puts the parked grips below G1_ARM_ZONE_V -> selfcal locked onto the
+                   # other arm's fingertips at every spot (logs/calib_BAD_selfcal_20261127_2039.json). Drop bright pixels.
+
+
+def cube_mask(img):
+    """red_mask without bright (pink fingertip) pixels."""
+    import cv2
+    m = perceive.red_mask(img)
+    m[cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[..., 2] > CUBE_V_MAX] = 0
+    return cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+
 def find_held_cube(img, prior_px, radius=110):
     """The calibration cube while the arm HOLDS it in the air: the red blob nearest prior_px (the flat calibration's
     guess, off by up to ~40 px at height). Small blobs (pink tape, specks) and the red bin are ignored."""
     import cv2
-    m = perceive.red_mask(img)
+    m = cube_mask(img)
     cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     red_bin = perceive.detect_bins(img).get("red")
     best = None
@@ -102,7 +115,7 @@ def find_held_cube(img, prior_px, radius=110):
 
 def find_cube(img):
     """Largest red blob outside the bin box, anywhere in the image (the calibration cube is the only one)."""
-    m = perceive.red_mask(img)
+    m = cube_mask(img)
     import cv2
     cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     x0, y0, x1, y1 = perceive.bin_roi() if not NEWCAM else (-1, -1, -1, -1)
