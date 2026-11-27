@@ -712,7 +712,7 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         raise ValueError(f"no smooth straight-line grasp (IK/posture error {err:.1f})")
     q_pre, q_lift = descend[0], lift[-1]
     if bin_xy is not None:              # Game 1: carry to a LIVE bin position (any of the 4 bins, they can move)
-        g1 = plan_bin_carry(calib, bin_xy, q_lift, drop_h=rock.get("drop_h_mm"),
+        g1 = plan_near_drop(calib, bin_xy, q_lift, drop_h=rock.get("drop_h_mm"),
                             extra_clear=LARGE_CLEAR_MM if rock.get("size") == "large" else 0.0)
         return dict(q_pre=q_pre, q_grasp=q_grasp, q_lift=q_lift, descend=descend, lift=lift, tip=tip.round(1).tolist(),
                     ik_err=round(err, 1), tilt_blend=blend, pre_tip=(tip - APPROACH_MM * axis), axis=axis,
@@ -808,6 +808,37 @@ def _ik_any(p, seed, axes):
 
 CARRY_DEG_S = 15.0         # carry speed with an object (~60 % of the 25 deg/s line speed; was the 40 deg/s big-move speed)
 LARGE_CLEAR_MM = 30.0      # extra carry height for large objects (a 45 mm cube hangs ~40 mm below the tip)
+
+
+# NEAR DROP (user 2026-11-28: "the bins go wherever the competition people put them; extend and drop; if you can't
+# reach the bin, drop as near to it as you can"). Only used when the normal bin plan FAILS (reach/IK), so every plan
+# that worked before is unchanged. 1) same point, released from transit height (no deep descent: it may sit over the
+# rim); 2) step the release point toward the base 10 mm at a time (max NEAR_DROP_MAX_MM), released from transit
+# height, which clears the 100 mm rims. CHAND_NEAR_DROP=0 turns it off.
+NEAR_DROP = __import__("os").environ.get("CHAND_NEAR_DROP", "1") == "1"
+NEAR_DROP_MAX_MM = 250.0
+
+
+def plan_near_drop(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
+    try:
+        return plan_bin_carry(calib, bin_xy, q_lift, drop_h=drop_h, extra_clear=extra_clear)
+    except ValueError as e:
+        if not NEAR_DROP:
+            raise
+        first = e
+    b = np.asarray(bin_xy, float); r = float(np.hypot(*b)); u = b / max(r, 1e-6)
+    for back in np.arange(0.0, NEAR_DROP_MAX_MM + 1, 10.0):
+        if r - back < REACH_MM[0] + 40:
+            break
+        p = (r - back) * u
+        try:
+            g1 = plan_bin_carry(calib, p, q_lift, drop_h=G1_TRANSIT_MM + float(extra_clear), extra_clear=extra_clear)
+        except ValueError:
+            continue
+        g1["near_drop"] = dict(bin_xy=[round(float(v), 1) for v in b], drop_xy=[round(float(v), 1) for v in p],
+                               short_mm=round(float(back), 1), why=str(first)[:80])
+        return g1
+    raise first
 
 
 def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
@@ -1202,7 +1233,7 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
             new = rebin(plan)
             if new is not None:                       # the judge moved the bin: re-aim from where we are
                 rk = plan.get("rock") or {}
-                g1 = plan_bin_carry(plan["calib"], new, mv.q, drop_h=rk.get("drop_h_mm"),
+                g1 = plan_near_drop(plan["calib"], new, mv.q, drop_h=rk.get("drop_h_mm"),
                                     extra_clear=LARGE_CLEAR_MM if rk.get("size") == "large" else 0.0)
                 print(f"  bin moved -> re-aim to ({new[0]:.0f},{new[1]:.0f})", flush=True); viz.text("bin moved: re-aim")
                 mv.follow(g1["carry"][2:]); plan = {**plan, **g1, "bin_xy": list(new)}; out["rebinned"] = list(new)

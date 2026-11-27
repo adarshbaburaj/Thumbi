@@ -161,6 +161,10 @@ def draw(img, objs, bin_box):
 # =====================================================================================================
 import os
 G1_PROMPT = "toy block on the table"
+# 2026-11-28 live: a LONE red cylinder scored 0.08 for "toy block on the table" (prompt = blocks; nothing else on the
+# table) but 0.53 for "toy" -> a second prompt in the same SAM pass; its masks are only ADDED where no block mask is
+# (IoU < 0.3), so every object found before is found exactly as before. Same threshold and all filters still apply.
+G1_EXTRA_PROMPT = "toy"
 G1_SAM_THRESHOLD = 0.25         # 0.3 dropped a large green cylinder (score 0.32 -> sometimes below) 2026-11-20
 G1_BIN_PROMPT, G1_BIN_THRESHOLD = "plastic bin", 0.5    # SAM 3 finds all 4 bins whole (0.87-0.91), even the dark red/blue
 G1_BIN_SAM_MIN_AREA = 8000                                # px; a toy block can also score ~0.4 as "plastic bin"
@@ -424,7 +428,7 @@ GRASP_TOL_PX = 2.5          # contour points this close to a jaw line count as t
 GRASP_MIN_SEP_DEG = 25      # top-3 grasps must differ by at least this much in angle
 
 
-def grasp_candidates(contour, top=3):
+def grasp_candidates(contour, top=3, diagnostics=False):
     """Top-down parallel-jaw grasps from the object's top-view outline (SAM 3 mask contour), no depth needed.
     For every jaw closing direction n (5 deg steps): the two jaw lines touch the outline at its extremes along n;
     each touching set spans an interval along the jaw (t). A grasp is STABLE when the two intervals overlap (flat face
@@ -463,6 +467,16 @@ def grasp_candidates(contour, top=3):
         cands.append({"u": round(float(c[0]), 1), "v": round(float(c[1]), 1), "close_dir_px": [round(float(n[0]), 4), round(float(n[1]), 4)],
                       "width_px": round(float(hi - lo), 1), "contact_px": round(float(max(0.0, ov_hi - ov_lo)), 1),
                       "stable": bool(stable), "score": round(float(score), 3), "angle_deg": int(th)})
+        if diagnostics:
+            # Silhouette support lines only: these are NOT measured 3D contacts or force closure.
+            cands[-1].update(contact_a_px=(n * lo + t * tc).tolist(),
+                             contact_b_px=(n * hi + t * tc).tolist(),
+                             contact_region_width_px=[float(la), float(lb)],
+                             contact_overlap_px=float(max(0.0, ov_hi - ov_lo)),
+                             support_normals_px=[(-n).tolist(), n.tolist()],
+                             surface_normals_3d=None, jaw_centre_px=c.tolist(),
+                             object_outline_angle_deg=float(cv2.minAreaRect(np.asarray(contour, np.float32))[2]),
+                             contact_geometry_uncertainty="silhouette only; slopes and contact height unknown")
     sc = np.array([g["score"] for g in cands]); wd = np.array([g["width_px"] for g in cands])
     is_round = bool((sc.max() - sc.min()) < 0.2 * sc.max() and (wd.max() - wd.min()) < 0.15 * wd.max())
     aspect = round(float(wd.max() / max(1.0, wd.min())), 2)   # outline length / width
@@ -479,7 +493,7 @@ def grasp_candidates(contour, top=3):
     return out
 
 
-def segment_g1(img, bins=None, keep_out=None, rejected=None):
+def segment_g1(img, bins=None, keep_out=None, rejected=None, diagnostics=False):
     """SAM 3 objects for Game 1 WITHOUT shapes: list of {colour, u, v, angle_deg, area_px, size, score, box, contour}.
     One SAM vision pass, two prompts: objects + "plastic bin" (bins from SAM; colour thresholds only fill in a bin SAM
     missed). Objects inside a bin (mask, grown 8 px), cut by the image edge or in the arm zone are dropped.
@@ -489,8 +503,13 @@ def segment_g1(img, bins=None, keep_out=None, rejected=None):
     Returns (objects, bins)."""
     import sam3_detect
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    many = sam3_detect.segment_many(img, {G1_PROMPT: G1_SAM_THRESHOLD, G1_BIN_PROMPT: G1_BIN_THRESHOLD}) or {}
-    res = many.get(G1_PROMPT, [])
+    many = sam3_detect.segment_many(img, {G1_PROMPT: G1_SAM_THRESHOLD, G1_EXTRA_PROMPT: G1_SAM_THRESHOLD,
+                                          G1_BIN_PROMPT: G1_BIN_THRESHOLD}) or {}
+    res = list(many.get(G1_PROMPT, []))
+    for r_ in many.get(G1_EXTRA_PROMPT, []):
+        m_ = r_["mask"].astype(bool)
+        if all(np.count_nonzero(m_ & r0["mask"].astype(bool)) < 0.3 * np.count_nonzero(m_ | r0["mask"].astype(bool)) for r0 in res):
+            res.append(r_)
     sam_bins = _bins_from_sam(img, many.get(G1_BIN_PROMPT))
     if bins is None:
         bins = detect_bins(img)
@@ -541,16 +560,18 @@ def segment_g1(img, bins=None, keep_out=None, rejected=None):
                      "size": "large" if a > G1_SIZE_SPLIT_PX else "small", "score": round(r["score"], 2),
                      "size_uncertain": bool(abs(a - G1_SIZE_SPLIT_PX) <= G1_SIZE_BAND_PX),
                      "box": [x0, y0, x1, y1], "contour": c, "table_frac": round(tf, 2),
-                     "grasps": grasp_candidates(c)})
+                     "grasps": grasp_candidates(c, diagnostics=diagnostics)})
+        if diagnostics:
+            cand[-1]["mask"] = m.astype(bool).copy()
     return cand, bins
 
 
-def detect_g1(img, classify=True, url=None):
+def detect_g1(img, classify=True, url=None, diagnostics=False):
     """Game 1 scene, one shot: (objects, bins, timing). Objects sorted by points (highest first).
     object = {id, colour, shape, size, points, u, v, angle_deg, area_px, score, shape_src, box, contour}"""
     import time
     t0 = time.time()
-    cand, bins = segment_g1(img)
+    cand, bins = segment_g1(img, diagnostics=diagnostics)
     t_sam = time.time() - t0
     t1 = time.time()
     shapes = classify_shapes([_crop_for_vlm(img, o["box"]) for o in cand], url) if classify and cand and vlm_up(url) \

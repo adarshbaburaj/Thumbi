@@ -488,6 +488,21 @@ from perceive import ZONE_E, ZONE_F, ZONE_W_MIN, ZONE_NUDGE_MAX, ZONE_NUDGES, gr
 LOW_SIDE_MIN_R_MM = 225.0   # low side grasp only plannable this far out (offline IK check 2026-11-22)
 APPROACH_CLEAR_MM = {"tilted": 70.0, "low_side": 100.0}   # corridor length the hand sweeps low, from the arm's side
 JAW_SPAN_MM = 75.0                                        # open jaws incl. fingers, across the approach
+# SHAPE STYLE (user 2026-11-28, opt-in CHAND_SHAPE_STYLE=1): every shape from the TOP (vertical_1/2, cubes keep the demo
+# grasp when CHAND_DEMO_GRASP=1), except the pentagonal prism: picked LAST, from DOWN (low_side; vertical if low_side
+# is not permitted there). Off = unchanged behaviour (golden grasp).
+SHAPE_STYLE = __import__("os").environ.get("CHAND_SHAPE_STYLE") == "1"
+PRISM = "pentagonal prism"
+LOW_SIDE_MAX_R_MM = 350.0   # smoke test 28 Nov: prism at r 362 -> low_side rock at 376 mm = outside REACH_MM -> top instead
+
+
+def shape_styles(shape, allowed):
+    """CHAND_SHAPE_STYLE: restrict the permitted styles by shape; never adds a style the clearance checks removed."""
+    top = [s for s in allowed if s.startswith("vertical")]
+    pref = (["low_side"] if "low_side" in allowed else top) if shape == PRISM else top
+    return pref or list(allowed)
+
+
 NEAR_BIN_PX = 45       # objects this close to a bin outline: no tilted (side) grasp
 NEAR_TIP_PX = 8        # planned fingertips this close to / inside a bin outline: do not descend
 MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it) need the shared-zone lock (70 -> 100,
@@ -600,6 +615,8 @@ def g1_main():
     # user 2026-11-22 (live 4): the left arm's level-jaw predictor grasp was right, the right arm's demo grasps all stopped
     # short -> demo GRASPS are opt-in (CHAND_DEMO_GRASP=1); the demo DROP style stays on
     DEMO_GRASP = os.environ.get("CHAND_DEMO_GRASP") == "1"
+    if SHAPE_STYLE:
+        print("shape style ON: non-prism shapes from the TOP (cubes: demo grasp if on), pentagonal prism LAST from DOWN (low_side)", flush=True)
     print("demo grasps:", ({a_: len(d_["demos"]) for a_, d_ in DEMOS.items()} or "none") if DEMO_GRASP else "off (predictor)",
           "| demo drop style:", {a_: sorted(d_.get("drop_style", {})) for a_, d_ in DEMOS.items()}, flush=True)
 
@@ -667,7 +684,7 @@ def g1_main():
     def g_rock(a, o):
         """Rock for the planner from the grasp predictor (perceive.grasp_candidates): try #k = number of failed tries
         on this object, so a miss is retried with the next-best grasp angle/point. Falls back to the mask centre."""
-        dms = demo_rank(a, o) if DEMO_GRASP else []
+        dms = demo_rank(a, o) if DEMO_GRASP and (not SHAPE_STYLE or o.get("shape") == "cube") else []
         if dms:                                                   # grasp like the user: k-th most similar demo
             k = info["failed"].get(o["tid"], 0) % len(dms)
             rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k, "demo": dms[k],
@@ -703,6 +720,8 @@ def g1_main():
                        and not (st == "low_side" and r_o < LOW_SIDE_MIN_R_MM)]   # low grasp folds the arm closer in
             if not allowed:    # 27 Nov: blocked + near-bin/low-side exclusions left nothing -> same 'crowded' path (3 s re-check)
                 raise ValueError(f"crowded: no permitted grasp style (blocked {blocked}, near bin {near_bin}, r {r_o:.0f} mm)")
+            if SHAPE_STYLE:
+                allowed = shape_styles(o.get("shape"), [st for st in allowed if not (st == "low_side" and r_o > LOW_SIDE_MAX_R_MM)])
             info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"],              # next to the green bin
                                                     tried=info["styles"].get(o["tid"], {}), allowed=allowed)   # landed on it
         style = info["style_pick"][key_]
@@ -1018,10 +1037,12 @@ def g1_main():
             x, y = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0)); bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
             r = np.hypot(x, y)
             info["handoff"][(a, o["tid"])] = (bp if handoff else None)
-            if not execute.REACH_MM[0] <= r <= execute.REACH_MM[1] or np.hypot(bx, by) > execute.REACH_MM[1] + 60:
+            if not execute.REACH_MM[0] <= r <= execute.REACH_MM[1] or (np.hypot(bx, by) > execute.REACH_MM[1] + 60 and not execute.NEAR_DROP):
                 continue
             cost = r + np.hypot(bx - x, by - y) + (150 if side(a, o["u"], o["v"]) < 0 else 0)
             score = (o["points"] if rnd > 1 else (2 if o["size"] == "large" else 1)) * 1000 - cost
+            if SHAPE_STYLE and o.get("shape") == PRISM:
+                score -= 20000                         # user 2026-11-28: the prism LAST (after everything else)
             if handoff or cross:
                 score -= 10000                         # own-side work first; handovers when nothing else is left
             cands.append((score, o, bp))
@@ -1113,6 +1134,9 @@ def g1_main():
                 shift = (0.0, 0.0) if rock.get("demo") is not None else execute.rt_to_world(rt, np.arctan2(y, x))
                 plan = execute.plan_pick(rock, sk, cal[a], shift=shift, dz=dz, bin_xy=(bx, by))
             rec["plan_s"] = round(time.time() - t_job, 2)
+            if plan.get("near_drop"):
+                rec["near_drop"] = plan["near_drop"]
+                print(f"  [{a}] {o['id']}: bin out of reach -> NEAR DROP {plan['near_drop']['short_mm']:.0f} mm short of the bin point", flush=True)
             # SAFETY (live 12): never descend with the fingertips onto a bin - project the planned grasp tip into the
             # top image (inverse flat calibration) and check it against every bin outline (grown NEAR_TIP_PX)
             tip_ = kin.fk_xyz(plan["q_grasp"]); u_, v_ = to_px(a, tip_[0], tip_[1])
@@ -1267,7 +1291,7 @@ def g1_main():
                             bp2 = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
                             bx2, by2 = drop_target(a, nd, *to_mm(a, *bp2, BIN_PX_Z_MM), rock)
                             try:
-                                plan.update(execute.plan_bin_carry(cal[a], (bx2, by2), q_now, drop_h=rock.get("drop_h_mm"), extra_clear=ex_),
+                                plan.update(execute.plan_near_drop(cal[a], (bx2, by2), q_now, drop_h=rock.get("drop_h_mm"), extra_clear=ex_),
                                             bin_xy=[bx2, by2])
                                 rec.update(bin=nd, rerouted=new); o["points"] = perceive.POINTS.get((new, o["size"]), 0)
                                 print(f"  [{a}] REROUTE {o['id']}: really a {new} -> {nd} bin", flush=True)

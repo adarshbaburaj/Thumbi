@@ -6,6 +6,8 @@ Project folder: `~/chand/`. All new code goes here. Nothing in `~/so101_*` or `~
 
 **Next-version design (two arms, progress monitor, VLA/FineART data path): see `PLAN_V2.md`.**
 
+**Malta competition (25 Nov 2026): start everything from `~/chand/launcher.py` (one button per game, see ~/SO101_handoff.md top section). Golden grasp = git tag `golden-grasp-20261124`.**
+
 ## FOR ANY AI ASSISTANT PICKING THIS UP (kept current, 2026-11-05 01:15 Dubai)
 Several AI assistants help build this. Read this section, then `## User requirements`, then the code. Run everything in
 `source ~/workspaces/lerobot_v061_env/bin/activate` (torch 2.11.0 + CUDA must stay; check `python -c "import torch;print(torch.__version__, torch.cuda.is_available())"` before/after any install).
@@ -93,6 +95,7 @@ Story: an astronaut teaches it **once** from Earth (one leader-arm demo), then t
 3. Use the arm names and aliases exactly (below). Never use `ttyCH341USBn` or `videoN`.
 4. Never read the motors while a lerobot process holds the port. Kill by pid, not `pkill -f`.
 5. **Gripper overload lesson:** the STS3215 gripper trips "Overload error" (Overload_Torque 25) if it squeezes for a long time. Command the close to just past the object width, not to 0, and open before any long wait.
+   **2026-11-24 update:** the mission now commands the FULL close after contact and caps the force with the gripper RAM Torque_Limit (`tune` grip_force_pct, 20 %), with Overload_Torque 80 set by `execute.boost_gripper` (call it after every connect). That is safe ONLY with boost_gripper applied; plain lerobot-record/rollout still runs Overload_Torque 25. Check with `python grip_probe.py audit` (read-only).
 6. Log every check/test in `~/so101_daily/checks_log.md` (prefix `[CHAND]`) and keep this file current.
 7. No duplicate scripts. One file per job, as listed below.
 

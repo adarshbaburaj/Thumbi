@@ -744,8 +744,12 @@ def gauge_main():
     import two_arm
     f = two_arm.connect(ARM); execute.smooth_servos(f)
     mv = Mover(f, lambda: False, name=ARM); rest = mv.q.copy()
-    mv.gripper(0.0, wait=0.6); mv.bias_limit = 0.0
     say = lambda m: print(m, flush=True)
+    rest_skill = np.array(json.loads((HERE / "skill.json").read_text())["rest_q_deg"], float)
+    if np.abs(rest[:4] - rest_skill[:4]).max() > 15:          # 27 Nov: USB pulled mid-run -> arm left out on the table
+        say(f"  arm NOT at rest at connect (q {np.round(rest, 1).tolist()}) -> home = skill rest {rest_skill.round(1).tolist()}")
+        rest = rest_skill
+    mv.gripper(0.0, wait=0.6); mv.bias_limit = 0.0
     try:
         for k, (p, role) in enumerate(spots, 1):
             if k < k0:
@@ -753,7 +757,7 @@ def gauge_main():
             sd = seed.copy(); sd[0] = -np.degrees(np.arctan2(p[1], p[0]))
             q, e = kin.ik(np.array([p[0], p[1], TZ + PROBE_ABOVE + 40]), sd, down=True); mv.move(q, settle_s=2.0)
             say(f"\n=== spot {k}/{len(spots)} ({role}) [{p[0]:.0f}, {p[1]:.0f}] r {np.hypot(*p):.0f}: guarded descent to +{H:.0f}")
-            c, kind = _feel_down(mv, p, TZ, PROBE_ABOVE, H, say)
+            c, kind = _feel_down(mv, p, TZ, max(PROBE_ABOVE, H), H, say)   # hover above +30: one step straight to it
             rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "run": run, "arm": ARM, "k": k, "role": role,
                    "p": [round(float(v), 1) for v in p], "TZ": TZ, "rock_top_z_mm": calib["rock_top_z_mm"], "hover": H,
                    "camera_fp": calib.get("A_px_to_mm")}
