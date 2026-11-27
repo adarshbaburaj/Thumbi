@@ -1,0 +1,49 @@
+# Thumbi ROS 2 Game 1 Round 1
+
+The `ros2-game1-r1` branch adds a ROS 2 action server around the one-arm Round 1 worker. The worker owns its camera streams, CUDA models, planner and existing arm controller. The server runs under Humble's system Python 3.10 and relays JSON scene and attempt events from the Python 3.12 worker. Camera frames and the 50 Hz servo loop stay in the worker. The coordinator and arm execution are co-located in this first version so the existing scheduler and controller can be reused.
+
+Use the existing `/home/thumbi/chand` checkout for the legacy launcher. The rollback tag is `pre-ros2-20261128`. The rig's local runtime backup (including ignored tune and motor calibration) is at `/home/thumbi/chand/snapshots/pre-ros2-20261128`. The ROS worktree is `/home/thumbi/chand-ros2`. Run one robot process at a time.
+
+## Build and exercise the action
+
+Install ROS 2 Humble ROS Base and Colcon using the [official Jammy instructions](https://raw.githubusercontent.com/ros2/ros2_documentation/humble/source/Installation/Ubuntu-Install-Debs.rst). The build uses `rosidl_default_generators` and `ament_cmake`. If either is missing, install the corresponding `ros-humble-rosidl-default-generators` or `ros-humble-ament-cmake` package. Keep the robot virtual environment separate from the ROS shell.
+
+```bash
+cd /home/thumbi/chand-ros2/ros2_ws
+source /opt/ros/humble/setup.bash
+colcon build --packages-select thumbi_r1
+source install/setup.bash
+ros2 launch thumbi_r1 round1.launch.py
+```
+
+In a second system shell:
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/thumbi/chand-ros2/ros2_ws/install/setup.bash
+export ROS_LOCALHOST_ONLY=1
+ros2 action send_goal /thumbi/run_round thumbi_r1/action/RunRound \
+  '{dry_run: true, timeout_seconds: 30, max_attempts: 1}' --feedback
+```
+
+`max_attempts: 0` gives the full time budget to the round. The server accepts one goal at a time. `/thumbi/scene` uses sensor-data QoS. `/thumbi/attempt_events` carries stages, attempt records, and the summary. Each goal returns a worker or round log path. Dry runs report simulated and verified deliveries separately.
+
+## First supervised live goal
+
+Use a single isolated object and a reachable matching bin. Keep the other arm parked, the workspace clear, and the operator at the stop control. Verify the current camera view, calibration, planned path and drop location on the Jetson. Start the same launch with `allow_live:=true` and send the same goal with `dry_run: false` and `max_attempts: 1`. The accepted live action dispatches automatically. Cancellation requests a stop in the worker. During active motion the worker finishes the current controller segment and checks cancellation at the next phase boundary. Use the hardware stop for immediate interruption.
+
+The worker tries vertical approaches first. Two failed top attempts move a tracked object to the deferred queue. Once ordinary work is exhausted, it can take one feasible side approach. A contact fault excludes the track. Alignment uses existing wrist centring and IK. The worker rejects missing final wrist evidence and checks near-vertical tool angle. Near-bin releases are disabled in this launch.
+
+Before opening the gripper the worker requires force and wrist evidence that it holds an object and projects the measured jaw centre into the inset of the current matching bin. The inset is a proxy for the opening based on the camera contour. Occlusion and same-colour segmentation can leave delivery unverified. A fresh post-release image must show one new object inside the inset before it scores. Diagnostic images go in `logs/ros2`; Round 1 JSON goes in `logs`. Review any stop with the operator on the rig. The initial release geometry and same-colour recognition need physical validation.
+
+## Camera-only worker check before ROS is installed
+
+```bash
+cd /home/thumbi/chand-ros2
+CHAND_ROS_R1=1 CHAND_NEAR_DROP=0 CHAND_COMPETITION=1 CHAND_GUARD=on \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  /home/thumbi/workspaces/lerobot_v061_env/bin/python -B -u mission.py \
+  --g1 --round 1 --one-arm --no-viz --offline --autostart --max-s 20 --dry
+```
+
+Compare scene age, vision processing time, attempt time and verified bin deliveries against the legacy run before making a speed or reliability claim.

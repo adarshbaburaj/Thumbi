@@ -32,6 +32,7 @@ if "--offline" in ARGS:
 import cv2
 import kin, perceive, brain, execute, judge, cams, viz, two_arm, assist, cost, autotune, autocal
 from execute import Mover
+from ros_round1 import DeliveryFault
 
 FOLLOWER_PORT, ARM_ID = two_arm.RIGHT_PORT, two_arm.RIGHT_ID
 
@@ -566,6 +567,12 @@ def g1_main():
     os.environ["HF_HUB_OFFLINE"] = "1"; os.environ["TRANSFORMERS_OFFLINE"] = "1"   # rules: no cloud during runs
     rnd = int(ARGS[ARGS.index("--round") + 1]) if "--round" in ARGS else 1
     DRY = "--dry" in ARGS
+    ros_round = os.environ.get("CHAND_ROS_R1") == "1"
+    if ros_round:
+        import ros_round1 as ros
+        import grasp_inspect
+        if rnd != 1 or "--one-arm" not in ARGS or execute.NEAR_DROP or execute.GUARD_MODE != "on":
+            raise ValueError("ROS worker requires Round 1, one arm, near-drop disabled, and guard on")
     names = ["right"] if "--one-arm" in ARGS else ["right", "left"]
     skill = json.load(open(HERE / "skill.json"))
     cal = {a: two_arm.calib(a) for a in names}
@@ -684,7 +691,7 @@ def g1_main():
     def g_rock(a, o):
         """Rock for the planner from the grasp predictor (perceive.grasp_candidates): try #k = number of failed tries
         on this object, so a miss is retried with the next-best grasp angle/point. Falls back to the mask centre."""
-        dms = demo_rank(a, o) if DEMO_GRASP and (not SHAPE_STYLE or o.get("shape") == "cube") else []
+        dms = demo_rank(a, o) if not ros_round and DEMO_GRASP and (not SHAPE_STYLE or o.get("shape") == "cube") else []
         if dms:                                                   # grasp like the user: k-th most similar demo
             k = info["failed"].get(o["tid"], 0) % len(dms)
             rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k, "demo": dms[k],
@@ -720,9 +727,18 @@ def g1_main():
                        and not (st == "low_side" and r_o < LOW_SIDE_MIN_R_MM)]   # low grasp folds the arm closer in
             if not allowed:    # 27 Nov: blocked + near-bin/low-side exclusions left nothing -> same 'crowded' path (3 s re-check)
                 raise ValueError(f"crowded: no permitted grasp style (blocked {blocked}, near bin {near_bin}, r {r_o:.0f} mm)")
-            if SHAPE_STYLE:
+            if ros_round:
+                allowed = [style for style in allowed if
+                           (style not in ("vertical_1", "vertical_2") or len(gs_) > (style == "vertical_2"))
+                           and (style != "low_side" or r_o <= LOW_SIDE_MAX_R_MM)]
+                selection = ros.select_style(allowed, n_f, info["styles"].get(o["tid"], {}))
+                if selection is None:
+                    raise ValueError("no feasible grasp style for this attempt tier")
+                info["style_pick"][key_] = selection
+            elif SHAPE_STYLE:
                 allowed = shape_styles(o.get("shape"), [st for st in allowed if not (st == "low_side" and r_o > LOW_SIDE_MAX_R_MM)])
-            info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"],              # next to the green bin
+            if not ros_round:
+                info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"],              # next to the green bin
                                                     tried=info["styles"].get(o["tid"], {}), allowed=allowed)   # landed on it
         style = info["style_pick"][key_]
         if style == "low_side":                                  # low, almost flat approach (execute.plan_pick)
@@ -747,13 +763,16 @@ def g1_main():
         rock["grasp"] = {kk: g[kk] for kk in ("angle_deg", "score", "stable")} | {"round": g.get("round", False), "style": style}
         # (tried 2026-11-22: 'cylinder + aspect < 1.5 = standing' -> standing small 1.46-1.56 vs lying large 1.50:
         #  the top view cannot tell them apart; across the narrow width is right for both, so no special case)
-        if not rock["grasp"]["round"]:   # round outline (standing cylinder): every angle is equal -> keep the natural
+        if ros_round or not rock["grasp"]["round"]:   # round outline (standing cylinder): every angle is equal -> keep the natural
             rock["close_dir_mm"] = (n / np.linalg.norm(n)).tolist()      # wrist angle, no pointless wrist turn
         return rock
 
     def drop_target(a, dest, bx, by, rock):
         """User's drop style for this bin colour (demo median): tip height + offset from the bin centre (radial =
         away from this arm's base)."""
+        if ros_round:
+            rock["drop_h_mm"] = execute.G1_BIN_RIM_MM + execute.G1_DROP_CLEAR_MM
+            return bx, by
         st_ = (DEMOS.get(a) or {}).get("drop_style", {}).get(dest)
         if not st_:
             return bx, by
@@ -818,10 +837,29 @@ def g1_main():
                 _, pl, err = f.result()
             except Exception as e:
                 pl, err = None, f"planner crashed: {e}"
+            if ros_round and pl is not None:
+                checks, _ = grasp_inspect.plan_checks(pl, deliver=True)
+                if pl["rock"]["style"].startswith("vertical"):
+                    checks["vertical"] = kin.fk(pl["q_grasp"])[2, 2] <= -np.cos(np.radians(12))
+                if not all(checks.values()):
+                    pl, err = None, f"ROS plan rejected: {checks}"
             plans[k] = (pl, err)
 
     # ---------------------------------------------------------------- hardware
-    cam = cams.Cams.start(("top",) if DRY else ("top", "right_wrist", "left_wrist"))
+    cam = cams.Cams.start(("top",) if DRY else ("top", "right_wrist") if ros_round else ("top", "right_wrist", "left_wrist"))
+    if ros_round:
+        try:
+            cam.fresh("top", settle_frames=0)
+            if not DRY:
+                cam.fresh("right_wrist", settle_frames=0)
+            import sam3_detect
+            if not sam3_detect.available():
+                raise RuntimeError("SAM unavailable")
+            sam3_detect.warm_up(cam.fresh("top"), perceive.G1_PROMPT)
+        except BaseException:
+            cam.stop()
+            planner.shutdown(wait=False, cancel_futures=True)
+            raise
     arms = {}
     if not DRY:
         for a in names:
@@ -845,7 +883,7 @@ def g1_main():
     def near_busy_tip(u, v, r=CARRY_IGNORE_PX):
         return any(arms[a]["job"] is not None and np.hypot(*(tip_px(a) - [u, v])) < r for a in names)
 
-    if True:
+    if not ros_round:
         import sam3_detect
         t0 = time.time(); sam3_detect.warm_up(cam.fresh("top"), perceive.G1_PROMPT)
         print(f"SAM 3 ready ({time.time() - t0:.0f} s); VLM {'up' if perceive.vlm_up() else 'DOWN (shapes from outline geometry!)'}", flush=True)
@@ -855,18 +893,33 @@ def g1_main():
     world = perceive.G1World(lambda: cam.fresh_full("top", settle_frames=0), vote=rnd > 1,
                              occluded=lambda u, v: near_busy_tip(u, v, 110),
                              ignore=lambda u, v: near_busy_tip(u, v) or any(np.hypot(u - g[0], v - g[1]) < 15 for g in sim_gone))
+    if ros_round and os.environ.get("CHAND_ROS_SHAPE_VLM") != "1":
+        world.vlm_ok = False                    # Round 1 routing uses colour; keep optional shape inference off the hot path.
     world.look()                                # first look now (shapes start in the background)
 
     # ---------------------------------------------------------------- UI
-    root = tk.Tk(); root.title(f"chand GAME 1 round {rnd}")
-    lab = tk.Label(root, font=("Sans", 14), width=110, height=12, justify="left"); lab.pack()
+    root = None if ros_round else tk.Tk()
+    if root is not None: root.title(f"chand GAME 1 round {rnd}")
+    if root is not None:
+        lab = tk.Label(root, font=("Sans", 14), width=110, height=12, justify="left"); lab.pack()
     st = {"pause": "--autostart" not in ARGS, "quit": False}       # --autostart only for --dry tests
     max_s = float(ARGS[ARGS.index("--max-s") + 1]) if "--max-s" in ARGS else 1e9
+    max_jobs = int(ARGS[ARGS.index("--max-jobs") + 1]) if ros_round and "--max-jobs" in ARGS else 0
     def key(e):
         if e.char == " ": st["pause"] = not st["pause"]
         if e.char and e.char.lower() == "q": st["quit"] = True; st["pause"] = False
-    root.bind("<Key>", key)
-    root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True, pause=False))
+    if root is not None:
+        root.bind("<Key>", key)
+        root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True, pause=False))
+    if ros_round:
+        import signal
+        def stop_round(*_):
+            st.update(quit=True, pause=False)
+            if any(arm["job"] is not None for arm in arms.values()):
+                st["preserve_pose"] = True
+
+        signal.signal(signal.SIGINT, stop_round)
+        signal.signal(signal.SIGTERM, stop_round)
     for a in names:
         if not DRY: arms[a]["mv"].hold = lambda: st["pause"]
     info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None, "style_pick": {}, "styles": {},
@@ -884,6 +937,15 @@ def g1_main():
         # 2026-11-23 (user: "the board was flickering"): the main loop called this hundreds of times a second and
         # re-set the label every time -> redraw at most UI_HZ and only when the text changed; keys are polled always
         now = time.time()
+        if ros_round:
+            if now - ui_last["t"] >= 0.5:
+                ui_last["t"] = now
+                objects, bins = world.snapshot()
+                ros.event("scene", frame_time=getattr(world, "frame_t", None), perception=world.stats.copy(), dry=DRY,
+                          objects=[{k: obj.get(k) for k in ("tid", "id", "colour", "shape", "u", "v", "seen")} for obj in objects],
+                          bins={c: {k: b.get(k) for k in ("u", "v", "box")} for c, b in bins.items()},
+                          status=arms["right"]["status"])
+            return
         if now - ui_last["t"] < 1.0 / UI_HZ and not extra:
             try: root.update()
             except tk.TclError: st["quit"] = True
@@ -910,12 +972,15 @@ def g1_main():
     MAX_TRIES, HARD_EXTRA = 3, 2     # user 2026-11-23: 3 failed tries -> the object goes to the BACK of the queue (HARD:
                                      # skipped while anything else is left; at the end HARD_EXTRA more tries)
                                      # (was 5: 2026-11-22 grasp #1 x2, #2 x2, push, #1 again)
+    if ros_round: MAX_TRIES, HARD_EXTRA = 2, 1
     NUDGE_AFTER = 3                  # on the 3rd miss the arm pushes the object to an easier spot for its later tries
 
     def eligible(o, allow_hard=False):
         if rnd > 1 and not (o["verified"] and o["shape"] in SHAPE_BIN):
             return False
         n = info["failed"].get(o["tid"], 0)
+        if ros_round and o["tid"] in info.get("unsafe_tracks", set()):
+            return False
         if n >= MAX_TRIES and not allow_hard:
             return False
         return n < MAX_TRIES + HARD_EXTRA and _dest(o, rnd) is not None
@@ -990,6 +1055,8 @@ def g1_main():
             if any(k[0] == a and k[1] == o["tid"] and v[0] is None for k, v in plans.items() if
                    k[2:4] == (round(o["u"] / 4), round(o["v"] / 4))):
                 continue                                 # this arm can't do it from here (planner said so)
+            if ros_round and time.time() - o.get("seen", 0) > 1.5:
+                continue
             if _dest(o, rnd) in arms[a]["bad_bins"]:
                 continue                                 # this arm found that bin out of its reach this round
             b = bins.get(_dest(o, rnd))
@@ -1160,9 +1227,39 @@ def g1_main():
                         raise _JobAbort(f"(dry) shape corrected to {new_}")
                     res = {"held": True, "at_drop": {"held": True}}
                 else:
+                    evidence_dir = HERE / "logs" / "ros2" / f"{time.time_ns()}_{a}_{o['tid']}"
+                    if ros_round:
+                        evidence_dir.mkdir(parents=True, exist_ok=False)
+                        rec["evidence_dir"] = str(evidence_dir)
+                        initial_bin_frame = cam.fresh("top", settle_frames=0)
+                        cv2.imwrite(str(evidence_dir / "before.jpg"), initial_bin_frame)
+                        bin_before = perceive.detect_bins(initial_bin_frame).get(dest)
+                        if bin_before is None:
+                            arms[a]["bad_bins"].add(dest)
+                            raise ValueError("pre-approach view lacks the destination bin")
+                        top_pose = kin.fk(plan["drop"])
+                        width = float(rock.get("width_mm") or OBJ_W_MM[o["size"]])
+                        jaw_xy = (top_pose[:3, 3] - top_pose[:3, 0] * width / 2)[:2]
+                        rim_z = tz[a] + execute.G1_BIN_RIM_MM
+                        release = grasp_inspect.to_px([*jaw_xy, rim_z], cal[a])
+                        if cv2.pointPolygonTest(bin_before["contour"].astype(np.float32),
+                                                tuple(map(float, release)), True) < 12:
+                            arms[a]["bad_bins"].add(dest)
+                            raise ValueError("planned jaw centre misses the inset of the destination bin")
                     def step(name):
                         if st["quit"]: raise KeyboardInterrupt
+                        if ros_round:
+                            ros.event("phase", phase=name, object=o["id"], bin=dest, style=rock.get("style"))
+                            if name == "drop":
+                                verify_release()
+                            if name == "carry":
+                                hold = mv.holding()
+                                rec["post_lift_hold"] = list(hold)
+                                if not hold[0] or not np.isfinite(hold[1:]).all() or hold[3] < 0:
+                                    raise DeliveryFault("hold evidence unavailable before carry")
                         arms[a]["status"] = f"{o['id']} -> {dest} bin: {name}"
+                        if ros_round and name.startswith("close"):
+                            rec["descent_completed"] = True
                         if name.startswith("close"):        # 2026-11-22: photo of every grasp (where the object sits vs
                             try:                            # the fingers), to diagnose misses instead of guessing
                                 gdir = HERE / "logs" / "grasp_frames"; gdir.mkdir(parents=True, exist_ok=True)
@@ -1174,11 +1271,17 @@ def g1_main():
                             except Exception as e_:
                                 w_img = None
                                 print("  grasp photo failed:", e_, flush=True)
+                            if ros_round and w_img is None:
+                                raise _JobAbort("grasp zone: wrist frame unavailable")
                             if GRASP_ZONE and w_img is not None:
                                 z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone.jpg")
                                 rec.setdefault("zone", []).append(z_)
                                 print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
-                                for k_ in range(ZONE_NUDGES):
+                                if ros_round:
+                                    rec["preclose_joints_deg"] = mv.read().tolist()
+                                    if not z_.get("ok") or "e" not in z_:
+                                        raise _JobAbort(f"grasp zone: {z_['why']}")
+                                for k_ in range(0 if ros_round else ZONE_NUDGES):
                                     if z_["ok"] or not z_.get("across_only"):
                                         break
                                     # NUDGE at the grasp height: object width gives mm per gap; image-right grip = tool -x
@@ -1201,6 +1304,14 @@ def g1_main():
                             raise _JobAbort("shape corrected before the grasp")
                         if name == "descend":
                             wrist_centre()
+                            if ros_round:
+                                checks, _ = grasp_inspect.plan_checks(plan, deliver=True)
+                                if not all(checks.values()):
+                                    raise _JobAbort("grasp zone: corrected path rejected")
+                                if rock.get("style", "").startswith("vertical"):
+                                    tool_z = kin.fk(plan["q_grasp"])[:3, 2]
+                                    if tool_z[2] > -np.cos(np.radians(12)):
+                                        raise _JobAbort("grasp zone: top approach tilt exceeds 12 degrees")
                         if name == "carry":
                             new = shape_check("carry", 2.0)
                             if new is not None:
@@ -1258,8 +1369,18 @@ def g1_main():
                                     log.append({"it": it, "note": "kept the pose: " + why_})
                                     print(f"  [{a}] wrist centring: would re-orient the gripper ({why_}) -> kept the pose", flush=True)
                                     break
+                                if ros_round:
+                                    checks, _ = grasp_inspect.plan_checks(new, deliver=True)
+                                    clear, _ = approach_clear(a, {**o, "u": o["u"] + (to_px(a, x + sh[0], y + sh[1]) - to_px(a, x, y))[0],
+                                                                 "v": o["v"] + (to_px(a, x + sh[0], y + sh[1]) - to_px(a, x, y))[1]},
+                                                              rock["style"], rock.get("close_dir_mm"))
+                                    if not clear or not all(checks.values()):
+                                        break
                                 plan.update(new); total += d
                                 mv.move(plan["q_pre"], grip=g_o, settle_s=0.4)
+                            if ros_round:
+                                rec["servo_total_mm"] = np.round(total, 1).tolist()
+                                return
                             img_w = cam.fresh(f"{a}_wrist", settle_frames=1)
                             ans = perceive.vlm_yesno(img_w, f"Is the {o['colour']} toy block between the two pink gripper fingers, "
                                                              f"in the middle? Answer yes or no.")
@@ -1308,12 +1429,49 @@ def g1_main():
                         nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))), BIN_PX_Z_MM)
                         nb = drop_target(a, dest, nb[0], nb[1], {})     # same user drop offset as the plan
                         return nb if np.hypot(nb[0] - p["bin_xy"][0], nb[1] - p["bin_xy"][1]) > BIN_MOVED_MM else None
+                    def verify_release():
+                        frame = cam.fresh("top", settle_frames=1)
+                        wrist = cam.fresh(f"{a}_wrist", settle_frames=1)
+                        cv2.imwrite(str(evidence_dir / "pre_release_top.jpg"), frame)
+                        cv2.imwrite(str(evidence_dir / "pre_release_wrist.jpg"), wrist)
+                        bn = perceive.detect_bins(frame).get(dest)
+                        if not bn or np.hypot(bn["u"] - bin_before["u"], bn["v"] - bin_before["v"]) > 6:
+                            raise ros.DeliveryFault("cannot verify the intended stationary bin")
+                        measured = mv.read()
+                        held, pos, load, current = mv.holding()
+                        rec["pre_release"] = dict(joints=measured.tolist(), held=bool(held), position=pos, load=load, current=current)
+                        zone_ = grasp_zone(wrist, o["colour"], evidence_dir / "pre_release_zone.jpg")
+                        rec["release_wrist"] = zone_
+                        if not held or not np.isfinite([pos, load, current]).all() or current < 0 or not zone_.get("ok") or "e" not in zone_:
+                            raise ros.DeliveryFault("held object cannot be verified in the release view")
+                        tool = kin.fk(measured)
+                        width = float(rock.get("width_mm") or OBJ_W_MM[o["size"]])
+                        jaw = tool[:3, 3] - tool[:3, 0] * width / 2
+                        rim_z = tz[a] + execute.G1_BIN_RIM_MM
+                        pixel = grasp_inspect.to_px([jaw[0], jaw[1], rim_z], cal[a])
+                        px, py = np.rint(pixel).astype(int)
+                        interior = ros.interior_mask(frame, bn)
+                        if tool[2, 3] < rim_z + 15 or not (0 <= px < frame.shape[1] and 0 <= py < frame.shape[0] and interior[py, px]):
+                            raise ros.DeliveryFault("measured release is outside the inset bin area or below clearance")
+                        rec["release_pixel"] = pixel.tolist()
+
                     plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
                     res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
-                                             rebin=None if rock.get("handoff") else rebin, ladder="g1")
+                                             rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round else "g1")
+                    if ros_round and "release_pixel" in rec:
+                        frame = cam.fresh("top", settle_frames=2)
+                        cv2.imwrite(str(evidence_dir / "after.jpg"), frame)
+                        prior = bin_before
+                        after = perceive.detect_bins(frame).get(dest)
+                        if prior and after and np.hypot(after["u"]-prior["u"], after["v"]-prior["v"]) <= 6:
+                            before_objects = ros.bin_objects(initial_bin_frame, ros.interior_mask(initial_bin_frame, prior), dest)
+                            after_objects = ros.bin_objects(frame, ros.interior_mask(frame, after), dest)
+                            rec["delivery_verified"] = ros.new_bin_object(before_objects, after_objects, rec["release_pixel"])
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
+            if ros_round and not DRY:
+                ok = ok and rec.get("delivery_verified") is True
             if res_flags["returned"] and ok:                # wrong shape, its bin across the border: put back down
                 rec.update(result="put back (shape corrected)", grasps=res.get("grasps"))
                 ok = False; res["returned"] = True
@@ -1341,7 +1499,10 @@ def g1_main():
                     execute.memory_put(o.get("shape") or "_other", tuple(rt0), True, arm=a)   # remember what worked
                 except Exception as e_:
                     print("  shift memory failed:", e_, flush=True)
-            if ok:
+            if ros_round and not DRY and "release_pixel" in rec and not ok:
+                rec["result"] = "placement unverified"
+                info["failed"][o["tid"]] = MAX_TRIES + HARD_EXTRA
+            elif ok:
                 with lock:
                     info["binned"].append(o["id"]); info["points"] += o["points"] if rnd > 1 else perceive.POINTS.get((o.get("shape"), o["size"]), 0)
                 world.forget(o["tid"])
@@ -1355,7 +1516,7 @@ def g1_main():
                 if DRY: sim_gone.append((o["u"], o["v"]))
             else:
                 info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
-                if not DRY and info["failed"][o["tid"]] == NUDGE_AFTER:     # last option failed twice: move the object
+                if not ros_round and not DRY and info["failed"][o["tid"]] == NUDGE_AFTER:     # last option failed twice: move the object
                     try:
                         r_ = np.hypot(x, y); target = np.array([x, y]) * (240.0 / max(1.0, r_))
                         execute.nudge_object(mv, cal[a], (x, y), target, step=lambda n: arms[a].update(status=f"{o['id']}: {n}"))
@@ -1376,25 +1537,42 @@ def g1_main():
                         time.sleep(0.1)                       # a SAM look taken with the arm out of the view
                 if info["failed"][o["tid"]] == MAX_TRIES:
                     print(f"  [{a}] {o['id']}: {MAX_TRIES} tries failed -> HARD, skipped until nothing else is left", flush=True)
+        except DeliveryFault as e:
+            rec["result"] = f"delivery requires operator: {e}"
+            st.update(quit=True, preserve_pose=True)
         except execute.Contact as e:                  # GUARD: arm blocked -> it is frozen; back out the way it came
             rec["result"] = f"contact stop: {e}"
             arms[a]["status"] = f"CONTACT: {e} -> backing off"
             info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
+            if ros_round:
+                info.setdefault("unsafe_tracks", set()).add(o["tid"])
             try:
                 mv.back_off()
             except execute.Contact as e2:            # blocked again while backing off -> stop everything, call the human
                 rec["result"] += f"; blocked again backing off: {e2}"
-                st["pause"] = True
+                if ros_round:
+                    st.update(quit=True, preserve_pose=True)
+                else:
+                    st["pause"] = True
                 arms[a]["status"] = f"PAUSED: {a} arm blocked twice ({e2.joint}). Free it, then SPACE"
         except _JobAbort as e:
             rec["result"] = f"aborted: {e}"
-            if not DRY: execute._retreat(mv, plan)
+            if not DRY:
+                if ros_round and not rec.get("descent_completed"):
+                    pass   # Still at the pre-grasp pose.
+                else:
+                    execute._retreat(mv, plan)
+                if ros_round:
+                    home(a)
+                    arms[a]["at_rest"] = True
             if str(e).startswith("grasp zone"):           # jaws NOT closed (object off the dot): counts as a try
                 info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
                 if info["failed"][o["tid"]] == MAX_TRIES:
                     print(f"  [{a}] {o['id']}: {MAX_TRIES} tries failed -> back of the queue", flush=True)
         except ValueError as e:
-            rec["result"] = f"cannot plan: {e}"; info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1   # next grasp may be reachable
+            rec["result"] = f"cannot plan: {e}"
+            if not ros_round:
+                info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1   # next grasp may be reachable
             if "bin at" in str(e) and "out of reach" in str(e):   # live 7: right arm wasted 37 s on the left's blue bin
                 arms[a]["bad_bins"].add(dest)
         rec["t_job"] = round(time.time() - t_job, 1)
@@ -1407,6 +1585,7 @@ def g1_main():
                              outcome=out_, r_mm=round(float(np.hypot(x, y))), photo=rec.get("grasp_frame"),
                              note=str(rec.get("result"))[:90], run=time.strftime("%Y%m%d_%H%M"))
         info["log"].append(rec)
+        if ros_round: ros.event("attempt", **rec)
         print(f"  [{a}] {rec['obj']} -> {dest}: {rec['result']} ({rec['t_job']} s)", flush=True)
         if giving:                                     # back over the border to home BEFORE the receiver moves
             try:
@@ -1424,6 +1603,9 @@ def g1_main():
             except KeyboardInterrupt:
                 pass
             except Exception as e:
+                if ros_round:
+                    st.update(quit=True, preserve_pose=True)
+                    ros.event("fault", detail=str(e))
                 import traceback; traceback.print_exc(); print(f"  [{a}] job error: {e}", flush=True)
             finally:
                 arms[a]["claim"] = None; arms[a]["job"] = None
@@ -1508,7 +1690,7 @@ def g1_main():
     try:
         while not st["quit"]:
             ui()
-            if time.time() - info["t0"] > max_s:
+            if time.time() - info["t0"] > max_s or (max_jobs and len(info["log"]) >= max_jobs):
                 break
             if st["pause"]:
                 time.sleep(0.05); continue
@@ -1548,7 +1730,7 @@ def g1_main():
         st["quit"] = True; world.stop(); planner.shutdown(wait=False, cancel_futures=True)
         for a in names:
             if arms[a]["job"] is not None: arms[a]["job"].join(timeout=60)
-        if not DRY:
+        if not DRY and not (ros_round and (st.get("preserve_pose") or any(arms[a]["job"] for a in names))):
             for a in names:
                 try:
                     mv = arms[a]["mv"]; mv.hold = None
@@ -1583,6 +1765,10 @@ def g1_main():
             print("grasp lessons failed:", e_, flush=True)
         print(f"GAME 1 ROUND {rnd} END: binned {len(info['binned'])}, points if all correct {info['points']}, "
               f"{el:.0f} s. Log: {out}", flush=True)
+        if ros_round:
+            ros.event("summary", dry=DRY, verified_deliveries=0 if DRY else len(info["binned"]),
+                      simulated_deliveries=len(info["binned"]) if DRY else 0,
+                      attempts=len(info["log"]), report=str(out), fault=bool(st.get("preserve_pose")))
         try: root.destroy()
         except Exception: pass
         cam.stop()

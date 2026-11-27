@@ -1,0 +1,12 @@
+bool dry_run
+uint16 timeout_seconds
+uint16 max_attempts
+---
+bool completed
+uint32 verified_deliveries
+uint32 simulated_deliveries
+string report_path
+string detail
+---
+string phase
+string detail
