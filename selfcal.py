@@ -475,7 +475,7 @@ class _ProbeAbort(Exception):
 def _feel_down(mv, p, TZ, z_start, z_stop, say):
     """Guarded descent at spot p from z_start down to z_stop (mm vs the model table), 2 mm steps. Touch = joint load or
     lag off its free-air value on 2 steps, or a hard jump (unchanged 23 Nov rule). -> contact z or None."""
-    hist, hits, z = [], 0, z_start
+    hist, lags0, hits, z = [], [], 0, z_start
     while z >= z_stop - 1e-6:
         q, e = kin.ik(np.array([p[0], p[1], TZ + z]), mv.q, down=True)
         if e > 3:
@@ -486,10 +486,13 @@ def _feel_down(mv, p, TZ, z_start, z_stop, say):
         if any(l_ is None for l_ in lds) or not np.all(np.isfinite(qm)):
             raise _ProbeAbort("invalid telemetry")
         ld = np.mean(lds, axis=0); lag = float(np.abs(q - qm)[1:4].max())
-        if len(hist) < 3:                                 # free-air reference: FROZEN after the first 3 steps (27 Nov:
-            hist.append((ld, lag)); z -= PROBE_STEP; continue   # a rolling one swallowed the +0.5 deg touch step)
+        if len(hist) < 3:
+            hist.append((ld, lag)); lags0.append(lag); z -= PROBE_STEP; continue
+        # LOAD reference ROLLS (the arm's own weight shifts smoothly with the pose: 27 Nov 21:39 a frozen load reference
+        # crossed 6 % ~8 mm ABOVE the table at every spot = false touches). LAG reference is FROZEN (the first 3 steps:
+        # a rolling one swallowed the real +0.5 deg touch step at 21:25).
         base = np.mean([h[0] for h in hist], axis=0); noise = float(np.std([h[0] for h in hist], axis=0).max())
-        lag0 = float(np.mean([h[1] for h in hist]))
+        lag0 = float(np.mean(lags0))
         dl = float(np.abs(ld - base).max()); dlag = lag - lag0
         hard = dl > 15.0 or dlag > 4.0
         hit = hard or dl > max(6.0, 3 * noise) or dlag >= PROBE_LAG_TOUCH
@@ -497,6 +500,8 @@ def _feel_down(mv, p, TZ, z_start, z_stop, say):
         say(f"    z {z:+.0f}: load {dl:.1f}% lag +{dlag:.1f}{' <- touch' if hit else ''}{' HARD' if hard else ''}")
         if hard or hits >= 2:
             return z + (0 if hard else PROBE_STEP)
+        if not hit:
+            hist = hist[1:] + [(ld, lag)]
         z -= PROBE_STEP
     return None
 
@@ -589,7 +594,7 @@ def probe_main():
                 if c is not None:
                     reps.append(c)
                     for k in range(n_rep - 1):
-                        up, _ = kin.ik(np.array([p[0], p[1], TZ + c + PROBE_REPEAT_MM]), mv.q, down=True); mv.move(up, settle_s=0.4)
+                        up, _ = kin.ik(np.array([p[0], p[1], TZ + c + PROBE_REPEAT_MM]), mv.q, down=True); mv.move(up, settle_s=2.0)  # shoulder needs ~2 s after a retract (27 Nov) before the lag reference
                         c2 = _feel_down(mv, p, TZ, c + PROBE_REPEAT_MM, max(c - PROBE_REPEAT_MM, -below), say)
                         say(f"    repeat {k + 2}: {c2 if c2 is None else f'{c2:+.0f}'} mm")
                         if c2 is None:
