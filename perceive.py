@@ -370,8 +370,10 @@ def _geom_shape(c):
     return {4: "cube", 5: "pentagonal prism"}.get(n, "cylinder" if n > 8 else "dodecahedron" if n >= 6 else "other")
 
 
-def _lab_colour(img, mask):
-    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+def _lab_colour(img, mask, lab=None):
+    """lab: the image already converted (float32 LAB) - pass it when classifying several masks of one image."""
+    if lab is None:
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
     sel = mask & (lab[..., 0] > 15)
     if sel.sum() < 50:
         return None, None
@@ -385,11 +387,14 @@ def _bins_from_sam(img, res):
     """{colour: bin} from SAM 'plastic bin' masks (biggest per colour). bin = u, v (mask centroid), box, area, contour
     (convex hull), mask, src."""
     out = {}
+    lab_ = None                                         # 28 Nov (review): LAB once per image, only if a mask needs it
     for r in res or []:
         m = r["mask"]; a = int(m.sum())
         if a < G1_BIN_SAM_MIN_AREA:
             continue
-        c, ang = _lab_colour(img, m)
+        if lab_ is None:
+            lab_ = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+        c, ang = _lab_colour(img, m, lab_)
         if c is None or (c in out and out[c]["area"] >= a):
             continue
         cs, _ = cv2.findContours(m.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -506,9 +511,19 @@ def segment_g1(img, bins=None, keep_out=None, rejected=None, diagnostics=False):
     many = sam3_detect.segment_many(img, {G1_PROMPT: G1_SAM_THRESHOLD, G1_EXTRA_PROMPT: G1_SAM_THRESHOLD,
                                           G1_BIN_PROMPT: G1_BIN_THRESHOLD}) or {}
     res = list(many.get(G1_PROMPT, []))
-    for r_ in many.get(G1_EXTRA_PROMPT, []):
-        m_ = r_["mask"].astype(bool)
-        if all(np.count_nonzero(m_ & r0["mask"].astype(bool)) < 0.3 * np.count_nonzero(m_ | r0["mask"].astype(bool)) for r0 in res):
+    area_ = {}                                          # 28 Nov (review): no mask copies, each area counted once;
+    for r_ in many.get(G1_EXTRA_PROMPT, []):            # union = a + b - intersection (same IoU < 0.3 rule, same order)
+        m_ = np.asarray(r_["mask"], bool); a_ = np.count_nonzero(m_)
+        ok_ = True
+        for r0 in res:
+            m0 = np.asarray(r0["mask"], bool)
+            if id(r0) not in area_:
+                area_[id(r0)] = np.count_nonzero(m0)
+            inter = np.count_nonzero(m_ & m0)
+            if not inter < 0.3 * (a_ + area_[id(r0)] - inter):
+                ok_ = False
+                break
+        if ok_:
             res.append(r_)
     sam_bins = _bins_from_sam(img, many.get(G1_BIN_PROMPT))
     if bins is None:
@@ -960,12 +975,15 @@ def wrist_object(img, colour, fingers, pink_mask):
     a, b = np.asarray(fingers[0], float), np.asarray(fingers[1], float)
     lat = (b - a) / max(1e-6, np.linalg.norm(b - a)); mid = (a + b) / 2
     best = None
+    lab_w = None                                        # 28 Nov (review): LAB once per wrist image
     for d in r.get(G1_PROMPT) or []:
         mk = d["mask"].astype(bool)
         area = int(mk.sum())
         if area < 800 or area > 0.25 * mk.size or (mk & (pink_mask > 0)).sum() > 0.3 * area:
             continue
-        col, _ = _lab_colour(img, mk)
+        if lab_w is None:
+            lab_w = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+        col, _ = _lab_colour(img, mk, lab_w)
         if colour and col not in (colour, None):          # dark blue often reads as no colour -> allowed
             continue
         ys, xs = np.nonzero(mk)

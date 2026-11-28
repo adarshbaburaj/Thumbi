@@ -103,8 +103,11 @@ def segment_many(img_bgr, prompts):
             out = m(vision_embeds=ve, **kw)
             res = proc.post_process_instance_segmentation(out, threshold=thr, mask_threshold=0.5,
                                                           target_sizes=inp.get("original_sizes").tolist())[0]
-            out_all[prompt] = [{"mask": mk.cpu().numpy().astype(bool), "box": [float(v) for v in b.float().cpu().tolist()],
-                                "score": float(sc)} for mk, b, sc in zip(res["masks"], res["boxes"], res["scores"])]
+            # 28 Nov (review): ONE GPU->CPU transfer per prompt (was one per detection, all inside the shared lock)
+            masks_ = res["masks"].cpu().numpy().astype(bool) if len(res["masks"]) else []
+            boxes_ = res["boxes"].float().cpu().tolist(); scores_ = res["scores"].float().cpu().tolist()
+            out_all[prompt] = [{"mask": masks_[i], "box": [float(v) for v in boxes_[i]], "score": float(scores_[i])}
+                               for i in range(len(boxes_))]
     return out_all
 
 
