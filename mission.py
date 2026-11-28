@@ -489,6 +489,8 @@ ALONG_NUDGE = __import__("os").environ.get("CHAND_ALONG_NUDGE") == "1"     # tes
 TRY_CLOSE = __import__("os").environ.get("CHAND_TRY_CLOSE") == "1"    # user 06:30: off the dot -> close anyway, force decides
 BIN_LINE = __import__("os").environ.get("CHAND_BIN_LINE") == "1"      # user 06:30: split line between the 4 bins (2 + 2); no
                                                                         # shared-zone waiting unless a job CROSSES the line
+PICK_RULES = __import__("os").environ.get("CHAND_PICK_RULES") == "1"   # user 07:25: 4 colours only, nearest first,
+                                                                        # 3 tries (normal / side / again) then next object
 IGNORE_NEIGHBOURS = __import__("os").environ.get("CHAND_IGNORE_NEIGHBOURS") == "1"
 BIN_KEEP_PX = 20                                                        # jaws stay this far from every bin outline (px)   # user 07:15: just grab it
 SPEED_RAMP = __import__("os").environ.get("CHAND_SPEED_RAMP") == "1"      # user 07:05: start at 60 deg/s travel, +20 per
@@ -788,6 +790,10 @@ def g1_main():
                 if SHAPE_STYLE:                                  # tests 28 Nov: shape rule in ROS too (cylinder -> side)
                     pref_ = shape_styles(o.get("shape"), allowed)
                     tried_ = info["styles"].get(o["tid"], {})
+                    if PICK_RULES and n_f == 1 and pref_:        # user 07:25: 2nd try = the other family (side <-> top)
+                        fam_ = (lambda st: st.startswith("vertical"))
+                        other_ = [st for st in pref_ if fam_(st) != fam_(pref_[0])]
+                        pref_ = other_ + [st for st in pref_ if st not in other_]
                     selection = min(pref_, key=lambda st: (tried_.get(st, 0), pref_.index(st))) if pref_ else None
                 else:
                     selection = ros.select_style(allowed, n_f, info["styles"].get(o["tid"], {}))
@@ -1123,6 +1129,7 @@ def g1_main():
                                      # skipped while anything else is left; at the end HARD_EXTRA more tries)
                                      # (was 5: 2026-11-22 grasp #1 x2, #2 x2, push, #1 again)
     if ros_round: MAX_TRIES, HARD_EXTRA = 2, 1
+    if PICK_RULES: MAX_TRIES, HARD_EXTRA = 3, 0          # user 07:25: 3 tries (normal, side, again) then a new object
     if LEVEL == "okay": MAX_TRIES, HARD_EXTRA = 2, 0      # test matrix
     if LEVEL == "dumb": MAX_TRIES, HARD_EXTRA = 1, 0
     NUDGE_AFTER = 3                  # on the 3rd miss the arm pushes the object to an easier spot for its later tries
@@ -1230,6 +1237,9 @@ def g1_main():
         for o in objs:
             if not eligible(o, allow_hard) or any(o["tid"] == c["tid"] for c in other):
                 continue
+            if PICK_RULES and (o.get("colour") not in ("yellow", "green", "red", "blue")
+                               or not (12 <= o["u"] <= 628 and 12 <= o["v"] <= 468)):
+                continue                                 # user 07:25: only the 4 game colours, never edge blobs
             if any(k[0] == a and k[1] == o["tid"] and v[0] is None for k, v in plans.items() if
                    k[2:4] == (round(o["u"] / 4), round(o["v"] / 4))):
                 continue                                 # this arm can't do it from here (planner said so)
@@ -1294,8 +1304,9 @@ def g1_main():
                 sh_ = str(o.get("shape") or "")         # (prisms, lying cylinders)
                 if sh_ == PRISM or ("cylinder" in sh_ and _lying(o)):
                     score -= 20000
-                elif sh_ == "cube" or (("cylinder" in sh_ or "dodecahedron" in sh_) and not _lying(o)):
+                elif not PICK_RULES and (sh_ == "cube" or (("cylinder" in sh_ or "dodecahedron" in sh_) and not _lying(o))):
                     score += 3000                      # (standing cylinders are often named 'dodecahedron': round top)
+                                                       # PICK_RULES (07:25): NEAREST first among the non-hard shapes
             if handoff or cross:
                 score -= 10000                         # own-side work first; handovers when nothing else is left
             cands.append((score, o, bp))
