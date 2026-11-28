@@ -2020,7 +2020,7 @@ def g1_main():
                                 e_mm -= sgn * execute.FIXED_SHIFT_MM
                                 log.append({"it": it, "e_px": round(ob["e_px"]), "e_mm": round(e_mm, 1), "mm_per_px": round(mmpp, 3)})
                                 print(f"  [{a}] wrist centring {it}: object {e_mm:+.1f} mm across the jaws", flush=True)
-                                if SAFE_CENTRE and prev_e is not None and abs(e_mm) >= 4.0 and abs(e_mm) > 0.5 * abs(prev_e):
+                                if SAFE_CENTRE and prev_e is not None and abs(e_mm) >= 4.0 and abs(e_mm) > abs(prev_e) + 2.0:   # 13:15: only if WORSE (-6.5 -> -4.6 was reverted)
                                     # the reading did not halve after moving by it = it measures something else (a
                                     # neighbour, a grip shadow): go back to the uncorrected top-camera aim
                                     log.append({"it": it, "note": "not converging -> back to the top-camera aim"})
@@ -2052,7 +2052,7 @@ def g1_main():
                                     print(f"  [{a}] fixed jaw: shift {g_pre - FIXED_JAW_DESC_MM:.1f} mm before the descent", flush=True)
                                 else:
                                     d = -sgn * e_mm * xh               # image-right grip = moving finger = tool -x
-                                if np.linalg.norm(total + d) > (12.0 if SAFE_CENTRE else 40.0):
+                                if np.linalg.norm(total + d) > (25.0 if SAFE_CENTRE else 40.0):   # 13:15: left needed 24.7 mm, cap 12 cut it
                                     log.append({"it": it, "note": "correction too large, stop"}); break
                                 sh = np.asarray(plan.get("shift") or (0.0, 0.0), float) + d
                                 # re-plan the SAME grasp the hand is lined up for (plan['rock']): the job's fresh look can
