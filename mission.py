@@ -572,6 +572,8 @@ HIGH_SIDE_RETRY = __import__("os").environ.get("CHAND_HIGH_SIDE_RETRY", "1") != 
 # gripped on its two flat pentagon END faces (along its length), not across the slanted side faces
 BEST_GRASP = __import__("os").environ.get("CHAND_BEST_GRASP", "1") != "0"
 LYING_PRISM = __import__("os").environ.get("CHAND_LYING_PRISM", "1") != "0"
+LYING_CYL_TOP = __import__("os").environ.get("CHAND_LYING_CYL_TOP", "1") != "0"   # 17:50 user: lying cylinder from the TOP,
+                                # jaws across the ROLLING body (never on the flat round ends); beats CHAND_LYING_LOW
 LYING_PRISM_FILL = 0.85        # contour area / min-area-rectangle area: rectangle ~0.95, standing pentagon ~0.69
 RELOOK = __import__("os").environ.get("CHAND_RELOOK", "1") != "0"   # 17:30: closed on air -> re-open to 45 %, re-look + servo, close again in place (ROS)
 SERVO_WIN_E, SERVO_WIN_F, SERVO_WIN_W = 0.08, (-0.30, -0.05), 0.42
@@ -638,6 +640,8 @@ def shape_styles(shape, allowed, lying=False):
     pref = (side + top) if shape and "cylinder" in str(shape) else (top + side)
     if LYING_LOW and lying and shape and "cylinder" in str(shape):
         pref = [s for s in ("low_side", "tilted") if s in allowed] + top    # lying: low across the round side first
+    if LYING_CYL_TOP and lying and shape and "cylinder" in str(shape):
+        pref = top + [s for s in ("tilted", "low_side") if s in allowed]    # 17:50 user: lying -> TOP across the body first
     return pref or list(allowed)
 
 
@@ -1022,6 +1026,20 @@ def g1_main():
         gs = [g for g in base if wmm(g) <= JAW_MAX_MM]
         for g in gs:
             g["width_mm"] = round(wmm(g), 1)
+        if LYING_CYL_TOP and c_ is not None and gs and "cylinder" in str(o.get("shape") or "") and _lying(o):
+            cc = np.asarray(c_, np.float32).reshape(-1, 1, 2); bp_ = cv2.boxPoints(cv2.minAreaRect(cc))
+            ed_ = [bp_[(i + 1) % 4] - bp_[i] for i in range(4)]; lv_ = max(ed_, key=lambda v: float(np.hypot(*v)))
+            sa_ = (float(np.degrees(np.arctan2(lv_[1], lv_[0]))) + 90.0) % 180.0       # closing across = perpendicular to the length
+            adiff = lambda g: min(abs(g["angle_deg"] - sa_), 180.0 - abs(g["angle_deg"] - sa_))
+            body = sorted([g for g in gs if adiff(g) <= 15.0], key=adiff)
+            if body:
+                for g in body:
+                    g["lying_body"] = True
+                gs = body                                     # only across the rolling body: never the round ends
+                if info.setdefault("lying_said", {}).get(o["tid"]) is None:
+                    info["lying_said"][o["tid"]] = True
+                    print(f"  [{a}] {o['id']}: LYING cylinder -> from the TOP, jaws across the rolling body "
+                          f"({body[0]['width_mm']:.0f} mm, angle {body[0]['angle_deg']} deg)", flush=True)
         if LYING_PRISM and o.get("shape") == PRISM and c_ is not None and gs:
             cc = np.asarray(c_, np.float32).reshape(-1, 1, 2); rr_ = cv2.minAreaRect(cc); (rw, rh) = rr_[1]
             fill = float(cv2.contourArea(cc)) / max(1.0, rw * rh)
