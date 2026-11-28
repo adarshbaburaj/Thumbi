@@ -1903,6 +1903,8 @@ def g1_main():
                                 raise _JobAbort("grasp zone: wrist frame unavailable")
                             if GRASP_ZONE and w_img is not None:
                                 z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone.jpg")
+                                if "not judged" in z_.get("why", "") and execute.CENTRE_OPEN > 0:
+                                    z_ = dict(z_, ok=False)          # 14:25 user: blind is NOT ok (18 % vs 58 % when judged)
                                 rec.setdefault("zone", []).append(z_)
                                 print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
                                 if ros_round:

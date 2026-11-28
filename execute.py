@@ -1397,6 +1397,7 @@ def push_object(mv, calib, plan, step=lambda n: None):
 
 
 MAX_GRASPS = 4
+CENTRE_OPEN = float(os.environ.get("CHAND_CENTRE_OPEN") or 45.0)   # 14:25 user (0 = off): jaw % while descending + centring
 CONTACT_LOG = __import__("os").environ.get("CHAND_CONTACT_LOG", "1") != "0"   # 13:15 user: see what happens AT contact (grip trace per close)
 
 
@@ -1427,24 +1428,27 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         g_open = max(g_open, float(rk["open_pct"]))
     home = mv.q.copy() if end_pose is None or isinstance(end_pose, str) else np.asarray(end_pose, float)   # rest or scan pose
     out = {"aim": []}
+    # 14:25 user: come down and CENTRE with the grips visible (<= CENTRE_OPEN %; at 55 % the moving grip leaves the wrist
+    # view -> zone 'not judged' -> blind closes, 18 % vs 58 % binned), open to g_open only right before the close
+    g_desc = min(g_open, CENTRE_OPEN) if CENTRE_OPEN > 0 else g_open
     step("approach")
     hp_ = approach_high(mv.q, plan) if APPROACH_HIGH else None
     if hp_ is not None:                              # up, across high, straight down (no low sweep through objects)
         if hp_["lift"] is not None:
-            mv.follow(hp_["lift"][1:], grip=g_open, peak_deg_s=25)
-        mv.move(hp_["q_hi"], grip=g_open)
-        step("approach: straight down"); mv.follow(hp_["down"][1:], grip=g_open, peak_deg_s=30)
-        mv.move(plan["q_pre"], grip=g_open, settle_s=0.4)
+            mv.follow(hp_["lift"][1:], grip=g_desc, peak_deg_s=25)
+        mv.move(hp_["q_hi"], grip=g_desc)
+        step("approach: straight down"); mv.follow(hp_["down"][1:], grip=g_desc, peak_deg_s=30)
+        mv.move(plan["q_pre"], grip=g_desc, settle_s=0.4)
     else:
         if APPROACH_HIGH:
             print("  approach: no high up-across-down path -> direct move", flush=True)
         q_tr = transit_waypoint(mv.q, plan)
         if q_tr is not None:
-            mv.move(q_tr, grip=g_open)                   # leave the bin area high first (see transit_waypoint)
-        mv.move(plan["q_pre"], grip=g_open)
+            mv.move(q_tr, grip=g_desc)                   # leave the bin area high first (see transit_waypoint)
+        mv.move(plan["q_pre"], grip=g_desc)
     # (the wrist-camera jacobian self-calibration is no longer needed: depth/side come from Jev's 'where' choice)
     mv.bias_limit = MAX_BIAS_NEAR_TABLE              # near the table: never wind up into it
-    step("descend");  mv.follow(plan["descend"][1:], grip=g_open, peak_deg_s=25); mv.move(plan["q_grasp"], grip=g_open, settle_s=1.2)
+    step("descend");  mv.follow(plan["descend"][1:], grip=g_desc, peak_deg_s=25); mv.move(plan["q_grasp"], grip=g_desc, settle_s=1.2)
     # (user, 04:55: the arms were in a perfect position and the camera servo moved them away -> NO camera
     #  corrections before the first grasps; all troubleshooting starts only after 3 simple grasps failed)
     # ---- grasp ladder (user, 04:55): keep it simple first.
@@ -1456,6 +1460,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
 
     def close(label):
         step(f"close: {label}")
+        if g_desc < g_open and not out.get("widened"):   # centred at g_desc: now open fully (moving jaw only) and close
+            mv.gripper(g_open, wait=0.3); out["widened"] = [round(g_desc, 1), round(g_open, 1)]
         ff = mv.grasp_ff(GRIP_CLOSED)
         out["grasps"].append({kk: ff[kk] for kk in ("contact", "held", "pos", "load")} | {"how": label, "shift": plan.get("shift")}
                              | ({"cur": ff.get("cur"), "force": ff.get("force"), "trace": ff.get("trace", [])[::2]} if CONTACT_LOG else {}))
