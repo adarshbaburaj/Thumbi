@@ -754,6 +754,7 @@ LOW_DEEP_MM = 6.0                                  # fingertips this far past th
 G1_OPEN_LARGE = 45.0     # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
 G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
 TRAVEL_DEG_S = float(os.environ.get("CHAND_TRAVEL_DEG_S") or 0)   # review #6: fast travel only when asked (0 = tune.json)
+HOME_LIFT_FIRST = os.environ.get("CHAND_HOME_LIFT_FIRST") == "1"   # tests 28 Nov: straight up before any homing move
 SLOW_CAP_DEG_S = 60.0     # tests 28 Nov: grasp (descend/close/lift) and drop phases never faster than this
 CARRY_CAP_DEG_S = 100.0   # holding an object: fast, but not full travel speed (the object must stay in the jaws)
 G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
@@ -970,6 +971,16 @@ def fold_path(q_from, rest_q, calib, n=30):
 def go_home_safe(mv, rest_q, calib, step=lambda n: None, park=False):
     """Prefer the straight-line FOLD (fold_path); fall back to lift-straight-up + guarded fold below.
     park=True: straight retraction to park_q (no wrist flip) - used during rounds."""
+    if HOME_LIFT_FIRST:                       # user 07:22: the left arm dragged the yellow bin going home from a drop ->
+        tz_ = table_z(calib)                  # ALWAYS straight up to the clear height first, then any retraction/fold
+        T_ = kin.fk(mv.q); tip_ = T_[:3, 3]
+        if tip_[2] < tz_ + HOME_CLEAR_MM - 5:
+            path_, e_ = line(tip_, np.r_[tip_[:2], tz_ + HOME_CLEAR_MM], mv.q, T_[:3, 2], step_mm=10)
+            if e_ <= 6 and len(path_) > 1:
+                step("home: straight up first"); mv.follow(path_[1:], peak_deg_s=25)
+            else:
+                q_ = mv.q.copy(); q_[1] = max(q_[1] - 25.0, np.rad2deg(kin.LIMITS["shoulder_lift"][0]) + 2)
+                step("home: shoulder up first"); mv.move(q_)
     if park:
         qp = park_q(rest_q, calib)
         if qp is not None:

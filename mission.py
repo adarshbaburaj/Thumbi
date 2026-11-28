@@ -1337,6 +1337,10 @@ def g1_main():
         dz = execute.G1_DZ.get(o["size"], 0.0)
         rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
         bx, by = target_mm(a, o, bp, rock, dest)
+        if BIN_FALLBACK and np.hypot(bx, by) > G1_DROP_REACH_MM:      # 6C 07:20: the right arm sagged 28 mm at a 430 mm
+            k_ = G1_DROP_REACH_MM / np.hypot(bx, by)                    # drop -> never release beyond the reliable reach;
+            print(f"  [{a}] {dest} bin point at {np.hypot(bx, by):.0f} mm -> releasing at {G1_DROP_REACH_MM:.0f} mm (near edge)", flush=True)
+            bx, by = bx * k_, by * k_                                   # the near edge of a far bin (or just short of it)
         sk = skill_for(rock)
         if rock.get("demo") is not None:
             dz = 0.0
@@ -1741,7 +1745,8 @@ def g1_main():
                         if prior and after and np.hypot(after["u"]-prior["u"], after["v"]-prior["v"]) <= 6:
                             before_objects = ros.bin_objects(initial_bin_frame, ros.interior_mask(initial_bin_frame, prior), dest)
                             after_objects = ros.bin_objects(frame, ros.interior_mask(frame, after), dest)
-                            rec["delivery_verified"] = ros.new_bin_object(before_objects, after_objects, rec["release_pixel"])
+                            rec["delivery_verified"] = ros.new_bin_object(before_objects, after_objects, rec["release_pixel"],
+                                                                          window=70 if BIN_FALLBACK else 36)   # 6C: cube slid ~70 px in the bin
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
