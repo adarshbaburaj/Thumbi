@@ -628,7 +628,8 @@ def g1_main():
         import ros_round1 as ros
         import grasp_inspect
         # test matrix 28 Nov (user): ROS may drive BOTH arms (round_server arms:=both); still Round 1 + guard on
-        if rnd != 1 or (execute.NEAR_DROP and not BIN_FALLBACK) or execute.GUARD_MODE != "on":   # tests: near drop = put it down short of a far bin
+        if (rnd != 1 and os.environ.get("CHAND_ROS_SHAPE_VLM") != "1") or (execute.NEAR_DROP and not BIN_FALLBACK) or execute.GUARD_MODE != "on":
+            # user 09:20: Rounds 2/3 (shape -> bin) run in the ROS worker too when shapes come from the VLM   # tests: near drop = put it down short of a far bin
             raise ValueError("ROS worker requires Round 1, near-drop disabled, and guard on")
     # test matrix: the runtime checker (System 2 VLM + Laya System 1, advisory) also reads Python runs: phase/hold
     # events as THUMBI_EVENT lines on stdout + wrist frames in /dev/shm. Off unless CHAND_CHECK_EVENTS=1.
@@ -1903,8 +1904,8 @@ def g1_main():
                         prior = bin_before
                         after = perceive.detect_bins(frame).get(dest)
                         if prior and after and np.hypot(after["u"]-prior["u"], after["v"]-prior["v"]) <= 6:
-                            before_objects = ros.bin_objects(initial_bin_frame, ros.interior_mask(initial_bin_frame, prior), dest)
-                            after_objects = ros.bin_objects(frame, ros.interior_mask(frame, after), dest)
+                            before_objects = ros.bin_objects(initial_bin_frame, ros.interior_mask(initial_bin_frame, prior), o["colour"])
+                            after_objects = ros.bin_objects(frame, ros.interior_mask(frame, after), o["colour"])   # R2/3: object colour != bin
                             rec["delivery_verified"] = ros.new_bin_object(before_objects, after_objects, rec["release_pixel"],
                                                                           window=70 if BIN_FALLBACK else 36)   # 6C: cube slid ~70 px in the bin
             finally:
