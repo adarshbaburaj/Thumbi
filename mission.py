@@ -492,6 +492,7 @@ BIN_LINE = __import__("os").environ.get("CHAND_BIN_LINE") == "1"      # user 06:
 PICK_RULES = __import__("os").environ.get("CHAND_PICK_RULES") == "1"   # user 07:25: 4 colours only, nearest first,
                                                                         # 3 tries (normal / side / again) then next object
 IGNORE_NEIGHBOURS = __import__("os").environ.get("CHAND_IGNORE_NEIGHBOURS") == "1"
+TOP_TILT_DEG = 30.0 if __import__("os").environ.get("CHAND_PICK_RULES") == "1" else 12.0   # 6I: 12 deg idled far objects
 ORIENT_TOL_DEG = 15.0 if __import__("os").environ.get("CHAND_PICK_RULES") == "1" else 5.0   # 6G: 5 deg idled the right arm
 BIN_KEEP_PX = 20                                                        # jaws stay this far from every bin outline (px)   # user 07:15: just grab it
 SPEED_RAMP = __import__("os").environ.get("CHAND_SPEED_RAMP") == "1"      # user 07:05: start at 60 deg/s travel, +20 per
@@ -910,7 +911,7 @@ def g1_main():
             if ros_round and pl is not None:
                 checks, _ = grasp_inspect.plan_checks(pl, deliver=True, max_orientation_error_deg=ORIENT_TOL_DEG)
                 if pl["rock"]["style"].startswith("vertical"):
-                    checks["vertical"] = kin.fk(pl["q_grasp"])[2, 2] <= -np.cos(np.radians(12))
+                    checks["vertical"] = kin.fk(pl["q_grasp"])[2, 2] <= -np.cos(np.radians(TOP_TILT_DEG))
                 if not all(checks.values()):
                     pl, err = None, f"ROS plan rejected: {checks}"
             plans[k] = (pl, err)
@@ -1580,8 +1581,8 @@ def g1_main():
                                     raise _JobAbort("grasp zone: corrected path rejected")
                                 if rock.get("style", "").startswith("vertical"):
                                     tool_z = kin.fk(plan["q_grasp"])[:3, 2]
-                                    if tool_z[2] > -np.cos(np.radians(12)):
-                                        raise _JobAbort("grasp zone: top approach tilt exceeds 12 degrees")
+                                    if tool_z[2] > -np.cos(np.radians(TOP_TILT_DEG)):
+                                        raise _JobAbort(f"grasp zone: top approach tilt exceeds {TOP_TILT_DEG:.0f} degrees")
                         if name == "carry":
                             new = shape_check("carry", 2.0)
                             if new is not None:
