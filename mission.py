@@ -1302,7 +1302,12 @@ def g1_main():
                 # objects behind are not knocked over / do not block the jaws; easy/hard shape tiers below still dominate
             if SHAPE_STYLE:                            # user 06:40: EASY first (cubes, standing cylinders), HARD last
                 sh_ = str(o.get("shape") or "")         # (prisms, lying cylinders)
-                if sh_ == PRISM or ("cylinder" in sh_ and _lying(o)):
+                if PICK_RULES:                         # user 07:40: TOP-graspable first (cubes, then prisms), anything
+                    if "cylinder" in sh_:              # that needs a SIDE grasp (cylinders) LAST; nearest first in a tier
+                        score -= 20000
+                    elif sh_ == PRISM:
+                        score -= 5000
+                elif sh_ == PRISM or ("cylinder" in sh_ and _lying(o)):
                     score -= 20000
                 elif not PICK_RULES and (sh_ == "cube" or (("cylinder" in sh_ or "dodecahedron" in sh_) and not _lying(o))):
                     score += 3000                      # (standing cylinders are often named 'dodecahedron': round top)

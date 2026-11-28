@@ -566,6 +566,12 @@ def segment_g1(img, bins=None, keep_out=None, rejected=None, diagnostics=False):
         col = colour_of(hsv, m)
         if col is None:
             continue
+        if COLOUR_STRICT:     # 28 Nov 07:40 (user): the pink grippers were picked as 'red'; white/grey arm parts as red/blue
+            mb_ = m.astype(bool)
+            hm, sm, vm = hsv[..., 0][mb_], hsv[..., 1][mb_], hsv[..., 2][mb_]
+            pink_ = float(((hm >= 150) & (hm <= 178) & (sm >= 80) & (vm >= 170)).mean())
+            if col not in ("red", "green", "blue", "yellow") or pink_ > 0.4 or np.median(sm) < 50:
+                rej(m, x0, y0, x1, y1, f"not a game colour (pink {pink_:.2f}, sat {np.median(sm):.0f})"); continue
         cs, _ = cv2.findContours(m.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         c = max(cs, key=cv2.contourArea)
         (cx, cy), (w, h), ang = cv2.minAreaRect(c)
@@ -952,6 +958,7 @@ def scene(img, calib):
 # image" = centred between the jaws in the world (along the closing axis). SAM 3 finds the object (works on wrist
 # images: 2026-11-22 test), its colour must match the target's, the pink grips give the closing axis.
 PINK_HSV = ((158, 110, 120), (179, 255, 255))
+COLOUR_STRICT = os.environ.get("CHAND_COLOUR_STRICT") == "1"   # tests 28 Nov: drop bright-pink + colourless detections
 
 
 def wrist_fingers(img):
