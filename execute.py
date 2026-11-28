@@ -763,7 +763,7 @@ G1_DROP_CLEAR_MM = 35.0    # release tip this far above the rim: grasp is ~10 mm
                            # bottom hangs ~15 mm below the tip -> ~20 mm over the rim; tallest object (L cylinder) 8 cm
 G1_DROP_INTO_MM = 65.0     # release tip height above the table, INSIDE the bin (rim 100): user 2026-11-22 "go deep"
 G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
-LOW_GRASP_H_MM = {"small": 11.0, "large": 18.0}   # low side grasp: fingertip height = about the object's middle
+LOW_GRASP_H_MM = {"small": 7.5, "large": 14.5}   # user 10:55: 3.5 mm deeper (was 11 / 18)   # low side grasp: fingertip height = about the object's middle
 LOW_DEEP_MM = 6.0                                  # fingertips this far past the object centre (object deep in the jaws)
 G1_OPEN_LARGE = 45.0     # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
 G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
@@ -779,7 +779,8 @@ SLOW_CAP_DEG_S = float(os.environ.get("CHAND_SLOW_CAP_DEG_S") or 60.0)   # user 
 SLOW_CAP_DEG_S_DEFAULT = 60.0
 DESCEND_DEG_S = float(os.environ.get("CHAND_DESCEND_DEG_S") or 0)   # user 07:38: faster grasp/drop lines (0 = tune.json)    # tests 28 Nov: grasp (descend/close/lift) and drop phases never faster than this
 CARRY_CAP_DEG_S = 100.0   # holding an object: fast, but not full travel speed (the object must stay in the jaws)
-G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
+G1_DZ = {"small": 1.5, "large": 4.5}    # user 10:55: both arms missed by 3-4 mm -> 3.5 mm deeper (was 5 / 8)
+_G1_DZ_BEFORE_1055 = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
                                         # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
 
 
