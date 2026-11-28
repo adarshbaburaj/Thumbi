@@ -631,6 +631,8 @@ MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
+R3_PAUSE = __import__("os").environ.get("CHAND_R3_PAUSE", "1") != "0"   # 14:05 user: Round 3 pause-look-go before the drop
+R3_STILL_PX, R3_STILL_S, R3_FAR_S, R3_MAX_S = 8, 6.0, 8.0, 25.0   # bin 'stopped' = < 8 px between looks; max waits (s)
 OBJ_MOVED_PX = 12      # Round 3: object moved more than this before the descent -> abort and re-plan
 SIM_PICK_S = 6.0
 
@@ -2198,6 +2200,69 @@ def g1_main():
                         nb = to_mm(a, *_bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))), BIN_PX_Z_MM)
                         nb = drop_target(a, dest, nb[0], nb[1], {})     # same user drop offset as the plan
                         return nb if np.hypot(nb[0] - p["bin_xy"][0], nb[1] - p["bin_xy"][1]) > BIN_MOVED_MM else None
+                    def bin_wait(mv_, p):
+                        """ROUND 3 (user 14:05): object lifted -> PAUSE in the air, top camera finds where the bin is now;
+                        go only when 2 looks ~0.5 s apart agree (bin stopped; max R3_STILL_S, then the latest position).
+                        Bin unseen 1.5 s (the arm may hide it) -> pull back to the high standing pose and look again.
+                        Bin out of this arm's reach -> wait in the air up to R3_FAR_S, then HAND IT OVER (handover spot
+                        for the other arm). Returns a carry plan dict, or None = the originally planned bin."""
+                        step("R3: pause - looking for the bin")
+                        t0 = time.time(); last = None; pulled = False; far_t = None; stable_t = None
+                        while time.time() - t0 < R3_MAX_S and not st["quit"]:
+                            b_ = perceive.detect_bins(cam.fresh("top", settle_frames=1)).get(dest)
+                            if b_ is None:
+                                last = None
+                                if not pulled and time.time() - t0 > 1.5:
+                                    pulled = True
+                                    qs_ = execute.stand_q(arms[a]["rest"], cal[a])
+                                    P_ = None if qs_ is None else execute.fold_path(mv_.q, qs_, cal[a])
+                                    if P_ is not None:
+                                        step("R3: pull back to see the bin"); mv_.follow(P_, peak_deg_s=30); mv_.move(qs_, settle_s=0.2)
+                                time.sleep(0.2); continue
+                            moved_ = last is not None and np.hypot(b_["u"] - last["u"], b_["v"] - last["v"]) >= R3_STILL_PX
+                            if last is None or moved_:
+                                last = b_; stable_t = time.time(); time.sleep(0.5)
+                                if time.time() - t0 < R3_STILL_S:
+                                    continue                     # still moving (or first look): look again
+                            # stopped (or waited long enough): can this arm drop into it from here?
+                            nb = to_mm(a, *_bin_point(b_, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))), BIN_PX_Z_MM)
+                            nb = drop_target(a, dest, nb[0], nb[1], dict(rock))
+                            g1_ = None
+                            if side(a, b_["u"], b_["v"]) > -40:
+                                try:
+                                    g1_ = execute.plan_near_drop(cal[a], nb, mv_.q, drop_h=rock.get("drop_h_mm"),
+                                                                 extra_clear=execute.LARGE_CLEAR_MM if o["size"] == "large" else 0.0)
+                                    if (g1_.get("near_drop") or {}).get("short_mm", 0) > 40:
+                                        g1_ = None                # only the rim of a far bin: not really in reach
+                                except ValueError:
+                                    g1_ = None
+                            if g1_ is not None:
+                                BIN_MEM[dest] = dict(b_)
+                                rec.setdefault("r3", []).append({"t": round(time.time() - t0, 1), "bin_px": [b_["u"], b_["v"]], "go": True})
+                                print(f"  [{a}] R3: {dest} bin seen still at px ({b_['u']},{b_['v']}) after {time.time() - t0:.1f} s -> going", flush=True)
+                                return {**g1_, "bin_xy": [float(nb[0]), float(nb[1])]}
+                            far_t = far_t or time.time()
+                            if time.time() - far_t < R3_FAR_S:
+                                arms[a]["status"] = f"R3: {dest} bin out of reach - waiting in the air"
+                                last = None; time.sleep(0.4); continue
+                            # out of reach too long: hand it over to the other arm
+                            objs_, bins_ = world.snapshot(); b_arm_ = next(n_ for n_ in names if n_ != a)
+                            hp_ = handoff_spot(a, b_arm_, objs_, bins_) if len(names) == 2 else None
+                            if hp_ is not None:
+                                hx_, hy_ = to_mm(a, *hp_, OBJ_TOP_MM.get(o["size"], 30.0))
+                                try:
+                                    g1_ = execute.plan_bin_carry(cal[a], (hx_, hy_), mv_.q, drop_h=PLACE_H_MM.get(o["size"], 30.0))
+                                except ValueError:
+                                    g1_ = None
+                                if g1_ is not None:
+                                    res_flags["returned"] = True; rec["returned"] = f"R3 handover at px {[round(v) for v in hp_]}"
+                                    rec.setdefault("r3", []).append({"t": round(time.time() - t0, 1), "handover_px": list(hp_)})
+                                    print(f"  [{a}] R3: {dest} bin out of reach {R3_FAR_S:.0f} s -> HANDING OVER at px {[round(v) for v in hp_]}", flush=True)
+                                    return {**g1_, "bin_xy": [float(hx_), float(hy_)], "r3_handoff": True}
+                            far_t = None                         # no handover spot: keep waiting for the bin
+                        print(f"  [{a}] R3: no usable bin view in {R3_MAX_S:.0f} s -> planned bin", flush=True)
+                        return None
+
                     def verify_release():
                         frame = cam.fresh("top", settle_frames=1)
                         wrist = cam.fresh(f"{a}_wrist", settle_frames=1)
@@ -2255,7 +2320,8 @@ def g1_main():
 
                     plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
                     res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
-                                             rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round and not ROS_LADDER else "g1")
+                                             rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round and not ROS_LADDER else "g1",
+                                             bin_wait=bin_wait if (rnd == 3 and R3_PAUSE and not DRY and not rock.get("handoff")) else None)
                     if FAST_CHECKS and not DRY:
                         def _after_checks(img_w_=cam.fresh(f"{a}_wrist", settle_frames=0) if res.get("held") else None,
                                           prior=bin_before if ros_round else None, ib_frame=initial_bin_frame if ros_round else None):

@@ -1411,7 +1411,7 @@ def _retreat(mv, plan):
 
 
 def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, place=None, end_pose=None, rebin=None,
-               ladder=True):
+               ladder=True, bin_wait=None):
     """Executes a plan. step(name) is called before each phase (the mission uses it for step mode / HUD).
     vis (optional, see Vision) adds the camera checks: aim before closing, hold after lifting.
     Returns dict(held=bool, grip=value, aim=[...], hold=...).
@@ -1550,10 +1550,14 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     if held and place is not None:     # e.g. the left arm putting the object down at the handoff spot
         place(mv, plan)
     elif held:
+        if bin_wait is not None and "bin_xy" in plan:     # Round 3 (user 14:05): pause in the air, find where the bin is
+            g1w = bin_wait(mv, plan)                     # NOW (stopped), then carry there; None = the planned bin
+            if g1w:
+                plan = {**plan, **g1w}; out["rebinned"] = list(g1w.get("bin_xy", []))
         step("carry");  mv.follow(plan["carry"][1:], peak_deg_s=CARRY_DEG_S)   # holding an object: slower swing
         if FAST_TRAVEL:
             mv.wait_arrival()                         # really above the bin before the slow descent starts
-        if rebin is not None and "bin_xy" in plan:
+        if rebin is not None and "bin_xy" in plan and not plan.get("r3_handoff"):
             new = rebin(plan)
             if new is not None:                       # the judge moved the bin: re-aim from where we are
                 rk = plan.get("rock") or {}
