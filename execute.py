@@ -4,6 +4,7 @@ Mover.move(): minimum-jerk profile at 50 Hz, peak speed PEAK_DEG_S. Gravity sag 
 load, P gain 16) is handled by an integral bias that is blended in during the last part of each move and
 kept between moves, so there are no correction jumps at the end.
 """
+import os
 import time
 import numpy as np
 import viz
@@ -321,7 +322,7 @@ class Mover:
         grip = self.grip if grip is None else grip
         q_from, q_to = self.q.copy(), np.asarray(q_to, float)
         d = np.abs(q_to - q_from).max()
-        pk_ = tune.get("peak_deg_s")
+        pk_ = TRAVEL_DEG_S or tune.get("peak_deg_s")
         if getattr(self, "cap", None):            # tests 28 Nov (user): fast travel; grasp/drop/carry capped per phase
             pk_ = min(pk_, self.cap)
         T = max(tune.get("min_move_s"), 1.875 * d / pk_)   # min-jerk peak speed = 1.875 * d / T
@@ -362,7 +363,7 @@ class Mover:
         eased in/out over the whole length, same integral sag bias as move()."""
         grip = self.grip if grip is None else grip
         # explicit slow speeds (approach/lift lines, 12-25 deg/s) scale with the live 'descend_deg_s' (default 25)
-        peak_deg_s = tune.get("peak_deg_s") if peak_deg_s is None else peak_deg_s * tune.get("descend_deg_s") / 25.0
+        peak_deg_s = (TRAVEL_DEG_S or tune.get("peak_deg_s")) if peak_deg_s is None else peak_deg_s * tune.get("descend_deg_s") / 25.0
         if getattr(self, "cap", None):
             peak_deg_s = min(peak_deg_s, self.cap)
         KI = tune.get("sag_ki")
@@ -752,6 +753,7 @@ LOW_GRASP_H_MM = {"small": 11.0, "large": 18.0}   # low side grasp: fingertip he
 LOW_DEEP_MM = 6.0                                  # fingertips this far past the object centre (object deep in the jaws)
 G1_OPEN_LARGE = 45.0     # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
 G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
+TRAVEL_DEG_S = float(os.environ.get("CHAND_TRAVEL_DEG_S") or 0)   # review #6: fast travel only when asked (0 = tune.json)
 SLOW_CAP_DEG_S = 60.0     # tests 28 Nov: grasp (descend/close/lift) and drop phases never faster than this
 CARRY_CAP_DEG_S = 100.0   # holding an object: fast, but not full travel speed (the object must stay in the jaws)
 G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping

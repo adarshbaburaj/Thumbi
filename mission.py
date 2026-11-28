@@ -527,7 +527,7 @@ def shape_styles(shape, allowed):
     User 28 Nov 06:15 (replaces the earlier prism-from-down rule): ROUND shapes (cylinders: no sharp corners) from the
     SIDE (low_side, then tilted) across the round surface; shapes WITH sharp corners (cube, prisms) from the TOP."""
     top = [s for s in allowed if s.startswith("vertical")]
-    side = [s for s in ("low_side", "tilted") if s in allowed]
+    side = [s for s in ("tilted", "low_side") if s in allowed]    # user 07:00: a SLIGHT side grasp (tilted) first
     pref = (side + top) if shape and "cylinder" in str(shape) else (top + side)
     return pref or list(allowed)
 
