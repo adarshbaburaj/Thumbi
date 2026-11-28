@@ -559,6 +559,9 @@ assert DECLUSTER_ORDER in ("first", "last", "staged"), f"CHAND_DECLUSTER_ORDER m
 # arm's side; 3) everything else, objects next to a bin LAST
 PROX_WATCH = __import__("os").environ.get("CHAND_PROX_WATCH") == "1"   # user 07:35: proximity watch instead of the line
 PROX_PX = 110.0                                                         # ~13 cm in the top image
+FREE_FIRST = __import__("os").environ.get("CHAND_FREE_FIRST", "1") != "0"   # 18:55 user (crowded tables): live 13-18 h, 139 jobs:
+                                # target TOUCHING a neighbour (< 3 px) 76 jobs, held 39 % of closes / binned 16 % vs 3-35 px gap 55-60 % /
+                                # 21-27 %; 15-30 px from a bin held 22 %. -> within a points tier: clear > tight > touching (onion = tie-break)
 CROSS_TICKET = __import__("os").environ.get("CHAND_CROSS_TICKET", "1") != "0"   # 18:35 user: every crossing into the other
                                 # arm's half gets a numbered TICKET (log + ROS event); a crossing without one is logged. INFO ONLY.
 LINE_TOL_PX = 25.0                                                      # fingertips this far past the line = 'crossed'
@@ -1852,6 +1855,34 @@ def g1_main():
             # pile - objects on its side of the centre line (+ the centre band)
             own_ = {o_["tid"]: (o_["u"], o_["v"]) for o_ in objs if side(a, o_["u"], o_["v"]) > -CENTRE_PX}
             layers_ = onion_layers(own_) if own_ else {}
+        if FREE_FIRST:
+            # 18:55: gaps (px) target -> nearest other object / bin, from the outlines, once per camera look
+            ft_ = getattr(world, "frame_t", 0)
+            gc_ = info.get("gap_cache")
+            if gc_ is None or gc_[0] != ft_:
+                gaps_ = {}
+                _, bins_g = world.snapshot()
+                cts_ = {o_["tid"]: np.asarray(o_["contour"], np.float32).reshape(-1, 1, 2) for o_ in objs if o_.get("contour") is not None}
+                def cgap(c1, c2):                        # outline-to-outline gap via the corners of both (0 = touching/overlap)
+                    d1 = max(cv2.pointPolygonTest(c2, (float(p_[0][0]), float(p_[0][1])), True) for p_ in c1)
+                    d2 = max(cv2.pointPolygonTest(c1, (float(p_[0][0]), float(p_[0][1])), True) for p_ in c2)
+                    return max(0.0, -max(d1, d2))
+                cen_ = {o_["tid"]: (float(o_["u"]), float(o_["v"])) for o_ in objs}
+                for t1, c1 in cts_.items():
+                    u1, v1 = cen_[t1]
+                    go_ = min([cgap(c1, c2) for t2, c2 in cts_.items()
+                               if t2 != t1 and np.hypot(cen_[t2][0] - u1, cen_[t2][1] - v1) < 140] or [999.0])
+                    gb_ = min([cgap(c1, np.asarray(b_["contour"], np.float32).reshape(-1, 1, 2)) for b_ in bins_g.values()
+                               if b_.get("contour") is not None] or [999.0])
+                    gaps_[t1] = (go_, gb_)
+                info["gap_cache"] = gc_ = (ft_, gaps_)
+            def crowd_bucket(obj):
+                go_, gb_ = gc_[1].get(obj["tid"], (999.0, 999.0))
+                if go_ < 3.0 or gb_ < 15.0:
+                    return 2                             # touching a neighbour / against a bin
+                if go_ < 10.0 or gb_ < 30.0:
+                    return 1                             # tight
+                return 0                                 # clear
         if ISOLATED_FIRST:
             # Prefer fewer nearby objects; retain the existing score as the tiebreaker.
             def candidate_order(candidate):
@@ -1869,7 +1900,8 @@ def g1_main():
                     # 15:00 user: PRISMS first (5 points) within each ring, then the rest by points; easy rules after
                     pts_ = 5 if obj.get("shape") == PRISM else perceive.POINTS.get((obj.get("shape"), obj.get("size")), 0)
                     tier_ = POINT_TIER.get((obj.get("shape"), obj.get("size")), 1) if POINTS_FIRST else 0   # 17:05 points first
-                    return tries_, tier_, layers_.get(obj["tid"], 99), -pts_, neighbours > 0, twin_, -score
+                    crowd_ = crowd_bucket(obj) if FREE_FIRST else 0                     # 18:55: free space before rings
+                    return tries_, tier_, crowd_, layers_.get(obj["tid"], 99), -pts_, neighbours > 0, twin_, -score
                 if EASY_FIRST:                           # 13:20 user: the EASIER one first = alone, no same-colour object
                     centre_ = abs(side(a, obj["u"], obj["v"])) < MID_MARGIN_PX   # near (13:17 the wrist centring locked
                     twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")   # onto a
