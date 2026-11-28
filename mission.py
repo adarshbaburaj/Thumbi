@@ -532,6 +532,11 @@ ROS_LADDER = _E("CHAND_ROS_LADDER") == "1"             # golden in-place retry (
 HELD_COLOUR = _E("CHAND_HELD_COLOUR") == "1"           # after the lift: colour between the jaws must match
 NO_BLIND_DROP = _E("CHAND_NO_BLIND_DROP") == "1"       # a bin not seen at the job start = no job (no last-seen position)
 INDEPENDENT = _E("CHAND_INDEPENDENT") == "1"           # arms never wait for each other; handovers = normal jobs
+FAST_CHECKS = _E("CHAND_FAST_CHECKS") == "1"           # user 12:00 'too slow': checks after the drop run in the background,
+                                                       # no release-zone SAM when the colour was verified after the lift,
+                                                       # wrist centring max 2 looks
+ALONG_SIGN0 = float(_E("CHAND_ALONG_SIGN") or 1.0)     # 12:00: along nudges went the WRONG way 2/2 with +1 (R 11:00, L 11:09)
+NEAR_PX = 150                                          # INDEPENDENT: arms' targets / hands never closer than this (px)
 BIN_LOCK = _E("CHAND_BIN_LOCK") == "1"                 # user 11:52: Rounds 1+2 bins never move -> lock them, carry FAST
 BIN_LOCK_MOVED_PX, BIN_LOCK_LOOKS = 30, 3              # re-lock a bin only if it is seen >30 px away 3 looks running
 FAST_CARRY_DEG_S = 70.0                                # carry base with locked bins (x 35/25 = 98 deg/s, cap 100, clip 10)
@@ -1374,7 +1379,7 @@ def g1_main():
             return
         mv = arms[a]["mv"]
         mv.cap = None                                # travel home at full speed (only grasp / carry / drop are capped)
-        near = needs_zone(a, [tuple(tip_px(a))])
+        near = needs_zone(a, [tuple(tip_px(a))]) and not INDEPENDENT
         if near:
             while not ZONE.acquire(timeout=0.2):
                 if st["quit"]:
@@ -1575,6 +1580,14 @@ def g1_main():
             if any(np.hypot(o["u"] - c["u"], o["v"] - c["v"]) < CLAIM_PX or np.hypot(bp[0] - c["bu"], bp[1] - c["bv"]) < CLAIM_PX
                    for c in other):          # never both arms at the same spot or over the same bin
                 continue
+            if INDEPENDENT and len(names) == 2:
+                # 12:00 (right waited 25 s for the middle band): no band lock; instead this job's object + drop point must
+                # stay NEAR_PX from the other arm's object, drop point AND its hand right now (single dispatcher thread)
+                b_ = next(n_ for n_ in names if n_ != a)
+                theirs = [tuple(tip_px(b_))] if not arms[b_]["at_rest"] else []
+                theirs += [p_ for c in other for p_ in ((c["u"], c["v"]), (c["bu"], c["bv"]))]
+                if any(np.hypot(p_[0] - q_[0], p_[1] - q_[1]) < NEAR_PX for p_ in ((o["u"], o["v"]), tuple(bp)) for q_ in theirs):
+                    continue
             x, y = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0)); bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
             r = np.hypot(x, y)
             info["handoff"][(a, o["tid"])] = (bp if handoff else None)
@@ -1655,7 +1668,7 @@ def g1_main():
         if giving and not INDEPENDENT:
             info["assist"] = a; info["assist_req"] = None
         zone_pts = [(o["u"], o["v"]), bp]
-        zone = needs_zone(a, zone_pts)
+        zone = needs_zone(a, zone_pts) and not INDEPENDENT     # INDEPENDENT: distance rule in choose() instead
         dz = execute.G1_DZ.get(o["size"], 0.0)
         rock = g_rock(a, o); x, y = rock["x_mm"], rock["y_mm"]
         bx, by = target_mm(a, o, bp, rock, dest)
@@ -1847,7 +1860,7 @@ def g1_main():
                                         f_mm = (z_["f"] - ALONG_TARGET) * mm_per_gap
                                         Tq = kin.fk(mv.q); xh = Tq[:3, 0].copy(); xh[2] = 0.0; xh /= max(1e-6, np.linalg.norm(xh))
                                         yh = np.array([-xh[1], xh[0], 0.0])
-                                        sg = arms[a].setdefault("along_sign", 1.0)
+                                        sg = arms[a].setdefault("along_sign", ALONG_SIGN0)
                                         if abs(f_mm) > 60.0:              # implausible (wrong object / bad width) -> give up
                                             break
                                         f_mm = float(np.clip(f_mm, -15.0, 15.0))   # Q1 28 Nov: estimates ran 30-40 mm -> step + re-check
@@ -1982,7 +1995,7 @@ def g1_main():
                             sgn = arms[a].get("finger_sign") or 1.0
                             fj_pre = None
                             plan_c0, prev_e = dict(plan), None       # SAFE_CENTRE: undo a correction that did not help
-                            for it in range(4 if FIXED_JAW else 3):
+                            for it in range(4 if FIXED_JAW else 2 if FAST_CHECKS else 3):
                                 if SAFE_CENTRE:
                                     mv.wait_arrival(tol=1.5, max_s=2.0)   # 11:09: photos were taken 5-74 deg mid-move
                                 img_w = cam.fresh(f"{a}_wrist", settle_frames=2)
@@ -2141,7 +2154,11 @@ def g1_main():
                         rec["pre_release"] = dict(joints=measured.tolist(), held=bool(held), position=pos, load=load, current=current)
                         ros.event("hold", arm=a, stage="pre_release", object=o["id"], colour=o.get("colour"), held=bool(held),
                                   pos=pos, load=load, current=current)
-                        zone_ = grasp_zone(wrist, o["colour"], evidence_dir / "pre_release_zone.jpg")
+                        hc0_ = rec.get("held_colour") or {}
+                        if FAST_CHECKS and hc0_.get("colour") == o["colour"]:
+                            zone_ = {"ok": True, "e": 0.0, "why": "colour verified after the lift"}   # no 2nd SAM look
+                        else:
+                            zone_ = grasp_zone(wrist, o["colour"], evidence_dir / "pre_release_zone.jpg")
                         rec["release_wrist"] = zone_
                         if not held and (TRY_CLOSE or BIN_FALLBACK) and np.isfinite([pos, load, current]).all():
                             # 6C 07:13: the force sensor says EMPTY over the bin = nothing to drop -> an ordinary miss
@@ -2177,7 +2194,28 @@ def g1_main():
                     plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
                     res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
                                              rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round and not ROS_LADDER else "g1")
-                    if BIN_FALLBACK and res.get("held"):        # user 07:15: did it REALLY leave the jaws? (wrist camera)
+                    if FAST_CHECKS and not DRY:
+                        def _after_checks(img_w_=cam.fresh(f"{a}_wrist", settle_frames=0) if res.get("held") else None,
+                                          prior=bin_before if ros_round else None, ib_frame=initial_bin_frame if ros_round else None):
+                            try:                                  # 12:00: off the arm's critical path
+                                if img_w_ is not None:
+                                    zw_ = grasp_zone(img_w_, o.get("colour"), HERE / "logs" / "grasp_frames" / f"{time.strftime('%H%M%S')}_{a}_{o['id']}_after_drop.jpg")
+                                    rec["wrist_after_drop"] = zw_.get("why")
+                                if ros_round and "release_pixel" in rec:
+                                    time.sleep(1.5)                      # the arm has left the bin: unobstructed view
+                                    frame = cam.fresh("top", settle_frames=1)
+                                    cv2.imwrite(str(evidence_dir / "after.jpg"), frame)
+                                    after = perceive.detect_bins(frame).get(dest)
+                                    tol_ = BIN_LOCK_MOVED_PX if dest in info.get("bin_lock", {}) else 6
+                                    if prior and after and np.hypot(after["u"] - prior["u"], after["v"] - prior["v"]) <= tol_:
+                                        bo_ = ros.bin_objects(ib_frame, ros.interior_mask(ib_frame, prior), o["colour"])
+                                        ao_ = ros.bin_objects(frame, ros.interior_mask(frame, after), o["colour"])
+                                        rec["delivery_verified"] = ros.new_bin_object(bo_, ao_, rec["release_pixel"], window=70 if BIN_FALLBACK else 36)
+                                    print(f"  [{a}] {o['id']}: delivery check (background): verified={rec.get('delivery_verified')}", flush=True)
+                            except Exception as e_:
+                                print(f"  [{a}] background delivery check failed: {e_}", flush=True)
+                        threading.Thread(target=_after_checks, daemon=True).start()
+                    if BIN_FALLBACK and res.get("held") and not FAST_CHECKS:        # user 07:15: did it REALLY leave the jaws? (wrist camera)
                         try:
                             zw_ = grasp_zone(cam.fresh(f"{a}_wrist", settle_frames=1), o.get("colour"),
                                               HERE / "logs" / "grasp_frames" / f"{time.strftime('%H%M%S')}_{a}_{o['id']}_after_drop.jpg")
@@ -2186,7 +2224,7 @@ def g1_main():
                             print(f"  [{a}] wrist camera after the drop: {'jaws EMPTY (dropped)' if gone_ else 'CHECK: ' + str(zw_.get('why'))}", flush=True)
                         except Exception as e_:
                             print(f"  [{a}] wrist check after the drop failed: {e_}", flush=True)
-                    if ros_round and "release_pixel" in rec:
+                    if ros_round and "release_pixel" in rec and not FAST_CHECKS:
                         frame = cam.fresh("top", settle_frames=2)
                         cv2.imwrite(str(evidence_dir / "after.jpg"), frame)
                         prior = bin_before
@@ -2215,8 +2253,8 @@ def g1_main():
                         print("  FAST TRAVEL: object lost during carry -> carry back to the slow 15", flush=True)
                 if execute.TRAVEL_DEG_S != sp_:
                     print(f"  SPEED RAMP: travel {sp_:.0f} -> {execute.TRAVEL_DEG_S:.0f} deg/s ({'carried to the bin' if ok else 'lost during carry'})", flush=True)
-            if ros_round and not DRY and not rock.get("handoff"):
-                ok = ok and rec.get("delivery_verified") is True
+            if ros_round and not DRY and not rock.get("handoff") and not FAST_CHECKS:
+                ok = ok and rec.get("delivery_verified") is True       # FAST_CHECKS: held to the bin = binned; check runs behind
             if res_flags["returned"] and ok:                # wrong shape, its bin across the border: put back down
                 rec.update(result="put back (shape corrected)", grasps=res.get("grasps"))
                 ok = False; res["returned"] = True
