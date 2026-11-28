@@ -569,7 +569,7 @@ SERVO = __import__("os").environ.get("CHAND_SERVO", "1") != "0"
 SERVO_WIN_E, SERVO_WIN_F, SERVO_WIN_W = 0.08, (-0.30, -0.05), 0.42
 SERVO_TGT_F = -0.17                 # middle of the window = the user's demos (along median ~ -0.17, w ~0.5)
 SERVO_STEPS = int(__import__("os").environ.get("CHAND_SERVO_STEPS") or 5)
-SERVO_STEP_MM, SERVO_DOWN_STEP_MM, SERVO_DOWN_MAX_MM = 6.0, 2.5, 5.0   # down: never more than 5 mm below the plan
+SERVO_STEP_MM, SERVO_DOWN_STEP_MM, SERVO_DOWN_MAX_MM = 10.0, 2.5, 5.0   # 17:05: step 6 -> 10 mm (old along nudge used 15)   # down: never more than 5 mm below the plan
 assert LEVEL in ("smart", "okay", "dumb"), f"CHAND_LEVEL must be smart|okay|dumb, not {LEVEL!r}"
 if LEVEL == "dumb":
     GRASP_ZONE = False
@@ -640,7 +640,14 @@ MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
-ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 2)   # 15:30 user: handovers only after N own binned (0 = off)
+ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 6)   # 15:30 user: handovers only after N own binned (0 = off); 17:05 user: 2 -> 6
+ASSIST_IDLE_UNLOCK = __import__("os").environ.get("CHAND_ASSIST_IDLE_UNLOCK", "0") == "1"   # 16:10 early help when nothing own left; 17:15 user: STRICT 6 first -> off by default
+# 17:05 user: higher-point shapes first. Live 27-28 Nov points per attempt (held/attempt x points): prism S .87, dodeca S .86, dodeca L .82 |
+# prism L .62, cube L .52 | cyl S .35, cyl L .25, cube S .20 -> 3 tiers, ahead of the onion ring (ring order kept inside a tier)
+POINTS_FIRST = __import__("os").environ.get("CHAND_POINTS_FIRST", "1") != "0"
+POINT_TIER = {("pentagonal prism", "small"): 0, ("dodecahedron", "small"): 0, ("dodecahedron", "large"): 0,
+              ("pentagonal prism", "large"): 1, ("cube", "large"): 1,
+              ("cylinder", "small"): 2, ("cylinder", "large"): 2, ("cube", "small"): 2}
 BIN_TIP_TRY = __import__("os").environ.get("CHAND_BIN_TIP_TRY", "1") != "0"   # 16:20: ROS fingertip-on-bin refusal counts as a try
 # 15:55 user: manual drop nudge per arm + bin, mm in that arm's frame: CHAND_DROP_OFFSET="right:green:0,10;left:yellow:-5,0"
 DROP_OFFSETS = {(t_.split(":")[0], t_.split(":")[1]): tuple(float(v_) for v_ in t_.split(":")[2].split(","))
@@ -1665,7 +1672,7 @@ def g1_main():
             if handoff or cross:
                 score -= 10000                         # own-side work first; handovers when nothing else is left
             (locked_ if lock_ else cands).append((score, o, bp))
-        if not cands and locked_:                        # 16:10 (R2: right arm idle ~half the round, 5 cubes for the red
+        if not cands and locked_ and ASSIST_IDLE_UNLOCK:  # 16:10 (R2: right arm idle ~half the round, 5 cubes for the red
             cands = locked_                              # bin locked): ... unless it has NOTHING of its own left to try
             if info.setdefault("assist_unlock_said", {}).get(a) != len(locked_):
                 info["assist_unlock_said"][a] = len(locked_)
@@ -1715,7 +1722,8 @@ def g1_main():
                                 and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 130 for other_obj in objs)
                     # 15:00 user: PRISMS first (5 points) within each ring, then the rest by points; easy rules after
                     pts_ = 5 if obj.get("shape") == PRISM else perceive.POINTS.get((obj.get("shape"), obj.get("size")), 0)
-                    return tries_, layers_.get(obj["tid"], 99), -pts_, neighbours > 0, twin_, -score
+                    tier_ = POINT_TIER.get((obj.get("shape"), obj.get("size")), 1) if POINTS_FIRST else 0   # 17:05 points first
+                    return tries_, tier_, layers_.get(obj["tid"], 99), -pts_, neighbours > 0, twin_, -score
                 if EASY_FIRST:                           # 13:20 user: the EASIER one first = alone, no same-colour object
                     centre_ = abs(side(a, obj["u"], obj["v"])) < MID_MARGIN_PX   # near (13:17 the wrist centring locked
                     twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")   # onto a
@@ -2638,8 +2646,9 @@ def g1_main():
             if horiz:
                 e_mm = z_["e"] * mm_per_gap / sc["e"] if abs(z_["e"]) > SERVO_WIN_E / 2 else 0.0
                 f_mm = (z_["f"] - SERVO_TGT_F) * mm_per_gap / sc["f"] if not SERVO_WIN_F[0] <= z_["f"] <= SERVO_WIN_F[1] else 0.0
-                if np.hypot(e_mm, f_mm) > 45.0:                  # implausible (wrong object / bad width) -> stop
-                    log_.append({"k": k, "stop": f"implausible {e_mm:+.0f}/{f_mm:+.0f} mm"}); break
+                if abs(z_["e"]) > 0.6 or not -1.0 <= z_["f"] <= 0.6:   # 17:05: wrong object / detection (gap units); the old
+                    log_.append({"k": k, "stop": f"implausible e {z_['e']:+.2f} f {z_['f']:+.2f}"}); break   # 45 mm mm-estimate cap
+                # quit 11/19 live 17:00 before any move (mm_per_gap from a small-looking object inflates the estimate) -> clip + measure
                 e_mm = float(np.clip(e_mm, -SERVO_STEP_MM, SERVO_STEP_MM)); f_mm = float(np.clip(f_mm, -SERVO_STEP_MM, SERVO_STEP_MM))
                 d = -fs * e_mm * xh + sg * f_mm * yh
                 what = f"across {e_mm:+.1f} / along {f_mm:+.1f} mm"
