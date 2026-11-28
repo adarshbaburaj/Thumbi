@@ -2335,9 +2335,17 @@ def g1_main():
                         pixel = grasp_inspect.to_px([jaw[0], jaw[1], rim_z], cal[a])
                         px, py = np.rint(pixel).astype(int)
                         interior = ros.interior_mask(frame, bn)
+                        if BIN_FALLBACK and bin_before is not None and bn is not bin_before:   # 15:20: arm hides the bin
+                            try:                                  # -> also accept the LOCKED / expected bin's interior
+                                interior = interior | ros.interior_mask(frame, bin_before)
+                            except Exception:
+                                pass
                         if tool[2, 3] < rim_z + 15:
                             inside_ = (0 <= px < frame.shape[1] and 0 <= py < frame.shape[0] and interior[py, px])
-                            if not BIN_REACH or (not inside_ and tool[2, 3] < rim_z):
+                            if BIN_FALLBACK and not inside_ and tool[2, 3] < rim_z:   # 15:20 user 'why did it stop': it was
+                                print(f"  [{a}] release below the rim but not inside the seen bin -> dropping anyway "     # deep
+                                      f"(below the rim without a contact stop = inside a bin)", flush=True)        # in the bin
+                            elif not BIN_REACH or (not inside_ and tool[2, 3] < rim_z):
                                 raise ros.DeliveryFault("measured release is below the bin-rim clearance")
                             print(f"  [{a}] release {tool[2, 3] - tz[a]:.0f} mm over the table (rim {execute.G1_BIN_RIM_MM:.0f}): "
                                   f"{'inside the bin' if inside_ else 'over the rim line'} -> dropping (bin reach)", flush=True)
@@ -2479,7 +2487,16 @@ def g1_main():
                     print(f"  [{a}] {o['id']}: {MAX_TRIES} tries failed -> HARD, skipped until nothing else is left", flush=True)
         except DeliveryFault as e:
             rec["result"] = f"delivery requires operator: {e}"
-            st.update(quit=True, preserve_pose=True)
+            if BIN_FALLBACK and not DRY:             # 15:20 user: never stop the whole round for a delivery doubt -> let go
+                print(f"  [{a}] delivery doubt ({e}) -> release, park, next object (round goes on)", flush=True)
+                try:                                  # (the faults come at the drop over a bin, or before the carry)
+                    g_ = skill["gripper"]; mv.gripper(g_["open"] + 8, wait=0.4); mv.gripper(g_["close_cmd"] + 6, wait=0.3)
+                    home(a); arms[a]["at_rest"] = True
+                except execute.Contact as e2:
+                    print(f"  [{a}] park after the delivery doubt stopped by guard: {e2}", flush=True)
+                info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
+            else:
+                st.update(quit=True, preserve_pose=True)
         except execute.Contact as e:                  # GUARD: arm blocked -> it is frozen; back out the way it came
             rec["result"] = f"contact stop: {e}"
             if SPEED_RAMP and not DRY:
