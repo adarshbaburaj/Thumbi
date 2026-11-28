@@ -481,6 +481,15 @@ CLAIM_PX = 90          # ~110 mm: arms never work closer than this to each other
 # jaws (median 0.00 grip gaps) and at the fingertip line, and look big (close to the camera = fingertips at its height).
 # This gate passes 12/16 successful grabs and stops 34/40 misses (22 off across, 10 off along, 15 not in view at all).
 GRASP_ZONE = True
+# TEST MATRIX (user 2026-11-28, ~/so101_daily/test_matrix_20261128.md): CHAND_LEVEL = smart (default, unchanged) | okay
+# (no grasp brain: fixed style order, no nudges, no handoffs, 2 tries) | dumb (plain first permitted top grasp, 1 try,
+# no grasp-zone gate, no wrist centring). Contact guard, clearance checks and the golden grip stay ON at every level.
+LEVEL = __import__("os").environ.get("CHAND_LEVEL", "smart")
+ALONG_NUDGE = __import__("os").environ.get("CHAND_ALONG_NUDGE") == "1"     # tests 28 Nov: closed-loop along-the-fingers nudge
+ALONG_TARGET = -0.15                                                        # middle of the user's teleop grasps (-0.06..-0.24)
+assert LEVEL in ("smart", "okay", "dumb"), f"CHAND_LEVEL must be smart|okay|dumb, not {LEVEL!r}"
+if LEVEL == "dumb":
+    GRASP_ZONE = False
 MAX_CORR_TILT_DEG, MAX_CORR_JAW_DEG = 8.0, 10.0   # a camera correction may translate the hand, not re-orient it
 UI_HZ = 5.0                     # status board redraws per second (it flickered when redrawn every loop)
 from perceive import ZONE_E, ZONE_F, ZONE_W_MIN, ZONE_NUDGE_MAX, ZONE_NUDGES, grasp_zone   # shared (perceive.py)
@@ -498,9 +507,12 @@ LOW_SIDE_MAX_R_MM = 350.0   # smoke test 28 Nov: prism at r 362 -> low_side rock
 
 
 def shape_styles(shape, allowed):
-    """CHAND_SHAPE_STYLE: restrict the permitted styles by shape; never adds a style the clearance checks removed."""
+    """CHAND_SHAPE_STYLE: preferred styles by shape, in order; never adds a style the clearance checks removed.
+    User 28 Nov 06:15 (replaces the earlier prism-from-down rule): ROUND shapes (cylinders: no sharp corners) from the
+    SIDE (low_side, then tilted) across the round surface; shapes WITH sharp corners (cube, prisms) from the TOP."""
     top = [s for s in allowed if s.startswith("vertical")]
-    pref = (["low_side"] if "low_side" in allowed else top) if shape == PRISM else top
+    side = [s for s in ("low_side", "tilted") if s in allowed]
+    pref = (side + top) if shape and "cylinder" in str(shape) else (top + side)
     return pref or list(allowed)
 
 
@@ -571,8 +583,14 @@ def g1_main():
     if ros_round:
         import ros_round1 as ros
         import grasp_inspect
-        if rnd != 1 or "--one-arm" not in ARGS or execute.NEAR_DROP or execute.GUARD_MODE != "on":
-            raise ValueError("ROS worker requires Round 1, one arm, near-drop disabled, and guard on")
+        # test matrix 28 Nov (user): ROS may drive BOTH arms (round_server arms:=both); still Round 1 + guard on
+        if rnd != 1 or execute.NEAR_DROP or execute.GUARD_MODE != "on":
+            raise ValueError("ROS worker requires Round 1, near-drop disabled, and guard on")
+    # test matrix: the runtime checker (System 2 VLM + Laya System 1, advisory) also reads Python runs: phase/hold
+    # events as THUMBI_EVENT lines on stdout + wrist frames in /dev/shm. Off unless CHAND_CHECK_EVENTS=1.
+    check_events = ros_round or os.environ.get("CHAND_CHECK_EVENTS") == "1"
+    if check_events and not ros_round:
+        import ros_round1 as ros
     names = ["right"] if "--one-arm" in ARGS else ["right", "left"]
     skill = json.load(open(HERE / "skill.json"))
     cal = {a: two_arm.calib(a) for a in names}
@@ -612,7 +630,8 @@ def g1_main():
     # user: the 3 most similar demos (shape, size, position) are tries 1-3. Arms without demos keep the predictor.
     import grasp_brain
     BRAIN = grasp_brain.GraspBrain()
-    print(f"grasp brain: {len(BRAIN.tries)} tries in memory", flush=True)
+    print(f"grasp brain: {len(BRAIN.tries)} tries in memory | TEST LEVEL {LEVEL} ALONG_NUDGE {ALONG_NUDGE} | VLM {perceive.VLM_URL} fast {perceive.FAST_URL}",
+          flush=True)
     autocal.banner(lambda m_: print(m_, flush=True))   # profile (competition freeze?) + calibration fingerprints
     DEMOS = {}
     for a_ in names:
@@ -623,7 +642,7 @@ def g1_main():
     # short -> demo GRASPS are opt-in (CHAND_DEMO_GRASP=1); the demo DROP style stays on
     DEMO_GRASP = os.environ.get("CHAND_DEMO_GRASP") == "1"
     if SHAPE_STYLE:
-        print("shape style ON: non-prism shapes from the TOP (cubes: demo grasp if on), pentagonal prism LAST from DOWN (low_side)", flush=True)
+        print("shape style ON (user 28 Nov 06:15): CYLINDERS from the SIDE (low_side, then tilted), sharp-cornered shapes from the TOP", flush=True)
     print("demo grasps:", ({a_: len(d_["demos"]) for a_, d_ in DEMOS.items()} or "none") if DEMO_GRASP else "off (predictor)",
           "| demo drop style:", {a_: sorted(d_.get("drop_style", {})) for a_, d_ in DEMOS.items()}, flush=True)
 
@@ -731,13 +750,22 @@ def g1_main():
                 allowed = [style for style in allowed if
                            (style not in ("vertical_1", "vertical_2") or len(gs_) > (style == "vertical_2"))
                            and (style != "low_side" or r_o <= LOW_SIDE_MAX_R_MM)]
-                selection = ros.select_style(allowed, n_f, info["styles"].get(o["tid"], {}))
+                if SHAPE_STYLE:                                  # tests 28 Nov: shape rule in ROS too (cylinder -> side)
+                    pref_ = shape_styles(o.get("shape"), allowed)
+                    tried_ = info["styles"].get(o["tid"], {})
+                    selection = min(pref_, key=lambda st: (tried_.get(st, 0), pref_.index(st))) if pref_ else None
+                else:
+                    selection = ros.select_style(allowed, n_f, info["styles"].get(o["tid"], {}))
                 if selection is None:
                     raise ValueError("no feasible grasp style for this attempt tier")
                 info["style_pick"][key_] = selection
             elif SHAPE_STYLE:
                 allowed = shape_styles(o.get("shape"), [st for st in allowed if not (st == "low_side" and r_o > LOW_SIDE_MAX_R_MM)])
-            if not ros_round:
+            if LEVEL == "dumb":                                  # test matrix: always the first permitted style
+                info["style_pick"][key_] = allowed[0]
+            elif LEVEL == "okay" and not ros_round:              # test matrix: fixed order, no grasp brain
+                info["style_pick"][key_] = allowed[min(n_f, len(allowed) - 1)]
+            elif not ros_round:
                 info["style_pick"][key_] = BRAIN.choose(a, o.get("shape"), o["size"],              # next to the green bin
                                                     tried=info["styles"].get(o["tid"], {}), allowed=allowed)   # landed on it
         style = info["style_pick"][key_]
@@ -847,16 +875,24 @@ def g1_main():
 
     # ---------------------------------------------------------------- hardware
     if ros_round:
-        held_ = ros.busy_devices([cams.PATHS["top"]] + ([] if DRY else [cams.PATHS["right_wrist"], two_arm.RIGHT_PORT]))
+        held_ = ros.busy_devices([cams.PATHS["top"]] + ([] if DRY else [cams.PATHS[f"{x}_wrist"] for x in names]
+                                                         + [two_arm.PORTS[x][0] for x in names]))
         if held_:
             planner.shutdown(wait=False, cancel_futures=True)
             raise SystemExit(f"ROS worker: devices already open in another process {held_} -> not starting")
-    cam = cams.Cams.start(("top",) if DRY else ("top", "right_wrist") if ros_round else ("top", "right_wrist", "left_wrist"))
+    cam = cams.Cams.start(("top",) if DRY else ("top",) + tuple(f"{x}_wrist" for x in names) if ros_round
+                          else ("top", "right_wrist", "left_wrist"))
+    missing_ = [f"{x}_wrist" for x in names if not DRY and f"{x}_wrist" not in cam.cams]
+    if missing_:            # test matrix 28 Nov: 2A/2B ran with the right wrist camera unplugged, silently ("centring skipped")
+        cam.stop()
+        planner.shutdown(wait=False, cancel_futures=True)
+        raise SystemExit(f"wrist camera(s) missing: {missing_} -> replug the USB, run so101_daily_check.sh, then start again")
     if ros_round:
         try:
             cam.fresh("top", settle_frames=0)
             if not DRY:
-                cam.fresh("right_wrist", settle_frames=0)
+                for x in names:
+                    cam.fresh(f"{x}_wrist", settle_frames=0)
             import sam3_detect
             if not sam3_detect.available():
                 raise RuntimeError("SAM unavailable")
@@ -975,7 +1011,7 @@ def g1_main():
         def frame_writer():
             """Latest wrist + top frames for the separate runtime checker (2 Hz, non-blocking, never the arm bus)."""
             while not st["quit"]:
-                for cam_name in ("right_wrist", "top"):
+                for cam_name in [f"{x}_wrist" for x in names] + ["top"]:     # test matrix: both wrists when 2 arms
                     try:
                         img_ = cam.latest(cam_name)
                         if img_ is not None:
@@ -987,6 +1023,19 @@ def g1_main():
         threading.Thread(target=plan_publisher, daemon=True, name="ros-plan").start()
         if not DRY:
             threading.Thread(target=frame_writer, daemon=True, name="ros-frames").start()
+    if check_events and not ros_round and not DRY:
+        def frame_writer_py():
+            """Test matrix: latest wrist frames for the advisory checker (2 Hz; never touches the arm bus)."""
+            while not st["quit"]:
+                for x in names:
+                    try:
+                        img_ = cam.latest(f"{x}_wrist")
+                        if img_ is not None:
+                            ros.write_jpeg(f"/dev/shm/thumbi_{x}_wrist.jpg", cv2.resize(img_, (320, 240)), 80)
+                    except Exception:
+                        pass
+                time.sleep(0.5)
+        threading.Thread(target=frame_writer_py, daemon=True, name="check-frames").start()
     info = {"t0": None, "points": 0, "binned": [], "failed": {}, "log": [], "done_t": None, "style_pick": {}, "styles": {},
             "handoff": {}, "assist": None, "assist_req": None, "assist_since": {}, "cross": {}}
     ASSIST_WAIT_S = 30.0          # a handover that can't start within this long stops blocking the other arm
@@ -1009,7 +1058,8 @@ def g1_main():
                 ros.event("scene", frame_time=getattr(world, "frame_t", None), perception=world.stats.copy(), dry=DRY,
                           objects=[{k: obj.get(k) for k in ("tid", "id", "colour", "shape", "u", "v", "seen")} for obj in objects],
                           bins={c: {k: b.get(k) for k in ("u", "v", "box")} for c, b in bins.items()},
-                          status=arms["right"]["status"])
+                          status=arms["right"]["status"] if len(names) == 1
+                          else " | ".join(f"{x}: {arms[x]['status']}" for x in names))
             return
         if now - ui_last["t"] < 1.0 / UI_HZ and not extra:
             try: root.update()
@@ -1038,6 +1088,8 @@ def g1_main():
                                      # skipped while anything else is left; at the end HARD_EXTRA more tries)
                                      # (was 5: 2026-11-22 grasp #1 x2, #2 x2, push, #1 again)
     if ros_round: MAX_TRIES, HARD_EXTRA = 2, 1
+    if LEVEL == "okay": MAX_TRIES, HARD_EXTRA = 2, 0      # test matrix
+    if LEVEL == "dumb": MAX_TRIES, HARD_EXTRA = 1, 0
     NUDGE_AFTER = 3                  # on the 3rd miss the arm pushes the object to an easier spot for its later tries
 
     def eligible(o, allow_hard=False):
@@ -1075,9 +1127,9 @@ def g1_main():
     def handoff_spot(a, b_arm, objs, bins):
         """Free white-table pixel just across the midline on b_arm's side that BOTH arms reach (user 2026-11-22: the
         right arm carried a blue object toward the left's blue bin -> give it to the left arm instead)."""
-        if len(names) != 2:
+        if len(names) != 2 or LEVEL != "smart":      # test matrix: no handoffs below smart (other arm reaches over)
             return None
-        perp = np.array([-nrm[1], nrm[0]]); perp = perp if perp[1] > 0 else -perp     # along the midline, away from the bases
+        perp =np.array([-nrm[1], nrm[0]]); perp = perp if perp[1] > 0 else -perp     # along the midline, away from the bases
         into = nrm if b_arm == "left" else -nrm                                       # nrm points right -> left base
         best = None
         for t, d_in in [(t, d) for d in (HANDOFF_IN_PX, 70, 95) for t in range(40, 420, 15)]:
@@ -1323,14 +1375,20 @@ def g1_main():
                 else:
                     def step(name):
                         if st["quit"]: raise KeyboardInterrupt
+                        if check_events and not ros_round:          # test matrix: advisory checker input only
+                            ros.event("phase", arm=a, phase=name, object=o["id"], bin=dest, style=rock.get("style"))
+                            if name == "carry" and not DRY:
+                                h_ = mv.holding()
+                                ros.event("hold", arm=a, stage="post_lift", object=o["id"], colour=o.get("colour"),
+                                          held=bool(h_[0]), pos=h_[1], load=h_[2], current=h_[3])
                         if ros_round:
-                            ros.event("phase", phase=name, object=o["id"], bin=dest, style=rock.get("style"))
+                            ros.event("phase", arm=a, phase=name, object=o["id"], bin=dest, style=rock.get("style"))
                             if name == "drop":
                                 verify_release()
                             if name == "carry":
                                 hold = mv.holding()
                                 rec["post_lift_hold"] = list(hold)
-                                ros.event("hold", stage="post_lift", object=o["id"], colour=o.get("colour"), held=bool(hold[0]),
+                                ros.event("hold", arm=a, stage="post_lift", object=o["id"], colour=o.get("colour"), held=bool(hold[0]),
                                           pos=hold[1], load=hold[2], current=hold[3])
                                 if not hold[0] or not np.isfinite(hold[1:]).all() or hold[3] < 0:
                                     raise DeliveryFault("hold evidence unavailable before carry")
@@ -1356,10 +1414,40 @@ def g1_main():
                                 print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
                                 if ros_round:
                                     rec["preclose_joints_deg"] = mv.read().tolist()
-                                    if not z_.get("ok") or "e" not in z_:
+                                    if "e" not in z_ or (not z_.get("ok") and not ALONG_NUDGE):   # tests: ROS nudges too
                                         raise _JobAbort(f"grasp zone: {z_['why']}")
-                                for k_ in range(0 if ros_round else ZONE_NUDGES):
-                                    if z_["ok"] or not z_.get("across_only"):
+                                for k_ in range(0 if (ros_round and not ALONG_NUDGE) or LEVEL != "smart" else ZONE_NUDGES + (2 if ALONG_NUDGE else 0)):
+                                    if z_["ok"]:
+                                        break
+                                    # TESTS 28 Nov (CHAND_ALONG_NUDGE=1): the user's 8 teleop grasps sit at along -0.06..-0.24 (deeper),
+                                    # the robot's at +0.06..+0.14 (near the tips). Nudge ALONG (perpendicular to the jaws, horizontal) to
+                                    # f = -0.15, re-check; the sign is learned per arm (worse after a nudge -> flip).
+                                    if (ALONG_NUDGE and not z_.get("across_only") and "f" in z_ and abs(z_["e"]) <= ZONE_NUDGE_MAX
+                                            and z_["w"] >= ZONE_W_MIN and -0.8 <= z_["f"] <= 0.5
+                                            and not ZONE_F[0] <= z_["f"] <= ZONE_F[1]):   # 5B: along AND across off -> along first, across next
+                                        mm_per_gap = OBJ_W_MM.get(o["size"], 30.0) / max(z_["w"], 0.2)
+                                        f_mm = (z_["f"] - ALONG_TARGET) * mm_per_gap
+                                        Tq = kin.fk(mv.q); xh = Tq[:3, 0].copy(); xh[2] = 0.0; xh /= max(1e-6, np.linalg.norm(xh))
+                                        yh = np.array([-xh[1], xh[0], 0.0])
+                                        sg = arms[a].setdefault("along_sign", 1.0)
+                                        if abs(f_mm) > 60.0:              # implausible (wrong object / bad width) -> give up
+                                            break
+                                        f_mm = float(np.clip(f_mm, -15.0, 15.0))   # Q1 28 Nov: estimates ran 30-40 mm -> step + re-check
+                                        q_n, e_ik = kin.ik(Tq[:3, 3] + sg * f_mm * yh, mv.q, down=False, axis=Tq[:3, 2])
+                                        if e_ik > 3.0:
+                                            break
+                                        print(f"  [{a}] grasp zone: nudge {f_mm:+.1f} mm ALONG (sign {sg:+.0f})", flush=True)
+                                        f_before = z_["f"]
+                                        mv.move(q_n, settle_s=0.3)
+                                        w_img = cam.fresh(f"{a}_wrist", settle_frames=1)
+                                        z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_along{k_ + 1}.jpg")
+                                        rec["zone"].append(z_)
+                                        if "f" in z_ and abs(z_["f"] - ALONG_TARGET) > abs(f_before - ALONG_TARGET):
+                                            arms[a]["along_sign"] = -sg
+                                            print(f"  [{a}] along nudge went the wrong way -> sign flipped for this arm", flush=True)
+                                        print(f"  [{a}] grasp zone after along nudge: {z_['why']}", flush=True)
+                                        continue
+                                    if not z_.get("across_only"):
                                         break
                                     # NUDGE at the grasp height: object width gives mm per gap; image-right grip = tool -x
                                     mm_per_gap = OBJ_W_MM.get(o["size"], 30.0) / max(z_["w"], 0.2)
@@ -1379,7 +1467,7 @@ def g1_main():
                                     raise _JobAbort(f"grasp zone: {z_['why']}")
                         if name == "descend" and shape_check("descend", 0.05) is not None:
                             raise _JobAbort("shape corrected before the grasp")
-                        if name == "descend":
+                        if name == "descend" and LEVEL != "dumb":
                             wrist_centre()
                             if ros_round:
                                 checks, _ = grasp_inspect.plan_checks(plan, deliver=True)
@@ -1517,7 +1605,7 @@ def g1_main():
                         measured = mv.read()
                         held, pos, load, current = mv.holding()
                         rec["pre_release"] = dict(joints=measured.tolist(), held=bool(held), position=pos, load=load, current=current)
-                        ros.event("hold", stage="pre_release", object=o["id"], colour=o.get("colour"), held=bool(held),
+                        ros.event("hold", arm=a, stage="pre_release", object=o["id"], colour=o.get("colour"), held=bool(held),
                                   pos=pos, load=load, current=current)
                         zone_ = grasp_zone(wrist, o["colour"], evidence_dir / "pre_release_zone.jpg")
                         rec["release_wrist"] = zone_
@@ -1664,7 +1752,7 @@ def g1_main():
                              outcome=out_, r_mm=round(float(np.hypot(x, y))), photo=rec.get("grasp_frame"),
                              note=str(rec.get("result"))[:90], run=time.strftime("%Y%m%d_%H%M"))
         info["log"].append(rec)
-        if ros_round: ros.event("attempt", **rec)
+        if check_events: ros.event("attempt", **{"arm": a, **rec})
         print(f"  [{a}] {rec['obj']} -> {dest}: {rec['result']} ({rec['t_job']} s)", flush=True)
         if giving:                                     # back over the border to home BEFORE the receiver moves
             try:

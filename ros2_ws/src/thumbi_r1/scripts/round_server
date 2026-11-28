@@ -36,6 +36,7 @@ class RoundServer(Node):
         self.declare_parameter("repo", "/home/thumbi/chand-ros2")
         self.declare_parameter("robot_python", "/home/thumbi/workspaces/lerobot_v061_env/bin/python")
         self.declare_parameter("allow_live", False)
+        self.declare_parameter("arms", "right")              # test matrix 28 Nov: "both" = two-arm Round 1
         self.declare_parameter("ready_timeout_s", 600.0)     # warm worker waiting for GO longer than this -> stop
         self.scene = self.create_publisher(String, "scene", qos_profile_sensor_data)
         self.events = self.create_publisher(String, "attempt_events", 50)
@@ -120,8 +121,10 @@ class RoundServer(Node):
             # ROS's site-packages use Python 3.10. The worker owns its clean CUDA environment.
             env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", CHAND_ROS_R1="1", CHAND_NEAR_DROP="0",
                        CHAND_COMPETITION="1", CHAND_GUARD="on", CHAND_ROS_STDIN="1")
-            args = [str(python), "-B", "-u", "mission.py", "--g1", "--round", "1", "--one-arm",
+            args = [str(python), "-B", "-u", "mission.py", "--g1", "--round", "1",
                     "--no-viz", "--offline", "--max-s", str(req.timeout_seconds)]
+            if self.get_parameter("arms").value != "both":       # test matrix 28 Nov: arms:=both drives both followers
+                args.append("--one-arm")
             if not req.wait_for_start:
                 args.append("--autostart")
             if req.max_attempts:

@@ -43,7 +43,9 @@ def interior_mask(image, bin_info, margin=12):
     x0, y0, x1, y1 = bin_info["box"]
     height, width = image.shape[:2]
     if x0 <= 1 or y0 <= 1 or x1 >= width - 2 or y1 >= height - 2:
-        raise DeliveryFault("destination bin is clipped")
+        # tests 28 Nov (user: "if you see the bins starting, just assume the centre and drop it"): a bin cut by the image
+        # edge is used as seen (visible part, its centre) instead of faulting the delivery
+        print("  bin clipped by the image edge -> using the visible part", flush=True)
     mask = np.zeros((height, width), np.uint8)
     cv2.fillPoly(mask, [np.asarray(bin_info["contour"], np.int32)], 1)
     mask = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*margin+1, 2*margin+1)))
