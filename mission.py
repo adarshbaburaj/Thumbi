@@ -539,7 +539,7 @@ ALONG_SIGN0 = float(_E("CHAND_ALONG_SIGN") or 1.0)     # 12:00: along nudges wen
 NEAR_PX = 150                                          # INDEPENDENT: arms' targets / hands never closer than this (px)
 BIN_LOCK = _E("CHAND_BIN_LOCK") == "1"                 # user 11:52: Rounds 1+2 bins never move -> lock them, carry FAST
 BIN_LOCK_MOVED_PX, BIN_LOCK_LOOKS = 30, 3              # re-lock a bin only if it is seen >30 px away 3 looks running
-FAST_CARRY_DEG_S = 70.0                                # carry base with locked bins (x 35/25 = 98 deg/s, cap 100, clip 10)
+FAST_CARRY_DEG_S = 50.0                                # carry base with locked bins (x 35/25 = 70 deg/s); 13:02: 70 (98 deg/s) flung a large prism
 BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
 BIN_MEM = {}                                                            # last-seen position, never freeze
 FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first

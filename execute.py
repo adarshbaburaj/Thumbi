@@ -156,7 +156,8 @@ class Mover:
         if getattr(self, "_clip", BASE_CLIP_DEG) == deg:
             return
         try:
-            self.f.config.max_relative_target = {j: deg for j in JOINTS} | {"gripper": 100.0}
+            # 13:02: wrist_roll stays at 5 (at 10 it ran 26 deg behind with 31 % load -> guard freeze on the left arm)
+            self.f.config.max_relative_target = {j: (min(deg, BASE_CLIP_DEG) if j == "wrist_roll" else deg) for j in JOINTS} | {"gripper": 100.0}
             self._clip = deg
         except AttributeError:
             pass
