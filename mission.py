@@ -672,6 +672,10 @@ DROP_OFFSETS = {(t_.split(":")[0], t_.split(":")[1]): tuple(float(v_) for v_ in 
 FINE_CENTRE = __import__("os").environ.get("CHAND_FINE_CENTRE", "1") != "0"   # 15:45 user: slow, minute wrist adjustments
 JUST_DROP = __import__("os").environ.get("CHAND_JUST_DROP", "1") != "0"   # 15:25 user: over the bin = drop, no stop
 SKIP_OFF = __import__("os").environ.get("CHAND_SKIP_OFF", "1") != "0"   # 14:50 user: object not under the grasp -> next one
+SHAPE_WAIT_S = float(__import__("os").environ.get("CHAND_SHAPE_WAIT_S") or 15.0)   # 20:30 user: never wait > 15 s for a shape:
+                                # R2/R3 object pickable when verified OR seen >= 15 s with a known shape (0 = old: verified only)
+CENTRE_NEAR_OWNER_PX = 150.0    # 20:30 (R2 20:12: right idle 83 s, its handovers near the centre line blocked while the left held the
+                                # centre token for one 78 s job): the token only blocks candidates near the OWNER's object / drop spot
 R3_PAUSE = __import__("os").environ.get("CHAND_R3_PAUSE", "1") != "0"   # 14:05 user: Round 3 pause-look-go before the drop
 R3_STILL_PX, R3_STILL_S, R3_FAR_S, R3_MAX_S = 8, 6.0, 8.0, 25.0   # bin 'stopped' = < 8 px between looks; max waits (s)
 OBJ_MOVED_PX = 12      # Round 3: object moved more than this before the descent -> abort and re-plan
@@ -1542,7 +1546,8 @@ def g1_main():
     NUDGE_AFTER = 3                  # on the 3rd miss the arm pushes the object to an easier spot for its later tries
 
     def eligible(o, allow_hard=False):
-        if rnd > 1 and not (o["verified"] and o["shape"] in SHAPE_BIN):
+        if rnd > 1 and not (o["shape"] in SHAPE_BIN and (o["verified"] or (SHAPE_WAIT_S > 0 and
+                                                                           time.time() - o.get("born", time.time()) >= SHAPE_WAIT_S))):
             return False
         n = info["failed"].get(o["tid"], 0)
         if ros_round and o["tid"] in info.get("unsafe_tracks", set()):
@@ -1851,8 +1856,17 @@ def g1_main():
             owner_ = info.get("centre_owner")
             near_c = lambda o_: abs(side(a, o_["u"], o_["v"])) < CENTRE_PX
             if owner_ not in (None, a):
-                skip_["centre token held by the other arm"] = sum(near_c(c_[1]) for c_ in cands)
-                cands = [c_ for c_ in cands if not near_c(c_[1])]
+                oc_ = arms[owner_].get("claim")
+                def tok_block(c_):                       # 20:30: only centre candidates near the owner's object / drop spot
+                    if not near_c(c_[1]):
+                        return False
+                    if oc_ is None:
+                        return True
+                    pts_ = [(c_[1]["u"], c_[1]["v"]), (float(c_[2][0]), float(c_[2][1]))]
+                    own_ = [(oc_["u"], oc_["v"]), (oc_["bu"], oc_["bv"])]
+                    return any(np.hypot(p_[0] - q_[0], p_[1] - q_[1]) < CENTRE_NEAR_OWNER_PX for p_ in pts_ for q_ in own_)
+                skip_["centre token held by the other arm"] = sum(tok_block(c_) for c_ in cands)
+                cands = [c_ for c_ in cands if not tok_block(c_)]
             elif any(not near_c(c_[1]) for c_ in cands):
                 cands = [c_ for c_ in cands if not near_c(c_[1])]
             # 14:40 user (onion did not show at 14:08: the global outer ring was blocked/other side): peel THIS arm's own
@@ -2827,7 +2841,7 @@ def g1_main():
                 + max(0.0, SERVO_WIN_W - z["w"]) * 2
         best_ = (dist_(z_), np.asarray(mv.q, float).copy(), z_)
         confirmed_ = {"e": False, "f": False}       # this axis already moved the RIGHT way in this grasp
-        for k in range(SERVO_STEPS):
+        for k in range(min(SERVO_STEPS, 3) if rnd == 3 else SERVO_STEPS):   # 20:30 user: Round 3 faster -> max 3 steps
             if "f" not in z_ or in_win(z_):
                 break
             mm_per_gap = OBJ_W_MM.get(o["size"], 30.0) / max(z_["w"], 0.2)
