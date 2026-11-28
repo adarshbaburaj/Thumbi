@@ -53,7 +53,8 @@ PROFILE = dict(
     CHAND_FAST_CHECKS="1", CHAND_ALONG_NUDGE="1", CHAND_ALONG_SIGN="-1",
     # 12:45 user: grip stronger, trap the object between BOTH jaws (no fixed-jaw): force 28 %, large objects open 55 %
     CHAND_GRIP_FORCE="28", CHAND_OPEN_LARGE="55",
-    CHAND_FIXED_SHIFT_MM="5")   # 12:55 user: the fixed finger touched the object centre in every run -> 5 mm to the side   # 11:52: Rounds 1+2 bins fixed -> locked + fast carry
+    CHAND_FIXED_SHIFT_MM="5",
+    CHAND_LYING_LOW="1", CHAND_CENTRE_FIRST="1")   # 13:10 user: lying cylinders low+side first, centre objects first   # 12:55 user: the fixed finger touched the object centre in every run -> 5 mm to the side   # 11:52: Rounds 1+2 bins fixed -> locked + fast carry
 OFFLINE = dict(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", ROS_LOCALHOST_ONLY="1")
 ROS_SOURCE = f"source /opt/ros/humble/setup.bash && source {shlex.quote(str(HERE / 'ros2_ws/install/ament/setup.bash'))}"
 ROS_ACTION = "/thumbi/run_round"

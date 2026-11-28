@@ -536,7 +536,7 @@ FAST_CHECKS = _E("CHAND_FAST_CHECKS") == "1"           # user 12:00 'too slow': 
                                                        # no release-zone SAM when the colour was verified after the lift,
                                                        # wrist centring max 2 looks
 ALONG_SIGN0 = float(_E("CHAND_ALONG_SIGN") or 1.0)     # 12:00: along nudges went the WRONG way 2/2 with +1 (R 11:00, L 11:09)
-NEAR_PX = 150                                          # INDEPENDENT: arms' targets / hands never closer than this (px)
+NEAR_PX = 100                                          # INDEPENDENT: object vs the other arm's object / hand (13:10: 150 starved the centre)
 BIN_LOCK = _E("CHAND_BIN_LOCK") == "1"                 # user 11:52: Rounds 1+2 bins never move -> lock them, carry FAST
 BIN_LOCK_MOVED_PX, BIN_LOCK_LOOKS = 30, 3              # re-lock a bin only if it is seen >30 px away 3 looks running
 FAST_CARRY_DEG_S = 50.0                                # carry base with locked bins (x 35/25 = 70 deg/s); 13:02: 70 (98 deg/s) flung a large prism
@@ -589,13 +589,19 @@ def _lying(o):
     return max(w, h) > 1.5 * max(1.0, min(w, h))
 
 
-def shape_styles(shape, allowed):
+LYING_LOW = __import__("os").environ.get("CHAND_LYING_LOW") == "1"     # 13:10 user: a LYING cylinder low from the side first
+CENTRE_FIRST = __import__("os").environ.get("CHAND_CENTRE_FIRST") == "1"   # 13:10 user: centre objects were left untried
+
+
+def shape_styles(shape, allowed, lying=False):
     """CHAND_SHAPE_STYLE: preferred styles by shape, in order; never adds a style the clearance checks removed.
     User 28 Nov 06:15 (replaces the earlier prism-from-down rule): ROUND shapes (cylinders: no sharp corners) from the
     SIDE (low_side, then tilted) across the round surface; shapes WITH sharp corners (cube, prisms) from the TOP."""
     top = [s for s in allowed if s.startswith("vertical")]
     side = [s for s in ("tilted", "low_side") if s in allowed]    # user 07:00: a SLIGHT side grasp (tilted) first
     pref = (side + top) if shape and "cylinder" in str(shape) else (top + side)
+    if LYING_LOW and lying and shape and "cylinder" in str(shape):
+        pref = [s for s in ("low_side", "tilted") if s in allowed] + top    # lying: low across the round side first
     return pref or list(allowed)
 
 
@@ -995,7 +1001,7 @@ def g1_main():
                            (style not in ("vertical_1", "vertical_2") or len(gs_) > (style == "vertical_2"))
                            and (style != "low_side" or r_o <= LOW_SIDE_MAX_R_MM)]
                 if SHAPE_STYLE:                                  # tests 28 Nov: shape rule in ROS too (cylinder -> side)
-                    pref_ = shape_styles(o.get("shape"), allowed)
+                    pref_ = shape_styles(o.get("shape"), allowed, _lying(o))
                     tried_ = info["styles"].get(o["tid"], {})
                     if PICK_RULES and n_f == 1 and pref_:        # user 07:25: 2nd try = the other family (side <-> top)
                         fam_ = (lambda st: st.startswith("vertical"))
@@ -1010,7 +1016,7 @@ def g1_main():
                     raise ValueError("no feasible grasp style for this attempt tier")
                 info["style_pick"][key_] = selection
             elif SHAPE_STYLE:
-                allowed = shape_styles(o.get("shape"), [st for st in allowed if not (st == "low_side" and r_o > LOW_SIDE_MAX_R_MM)])
+                allowed = shape_styles(o.get("shape"), [st for st in allowed if not (st == "low_side" and r_o > LOW_SIDE_MAX_R_MM)], _lying(o))
             if LEVEL == "dumb":                                  # test matrix: always the first permitted style
                 info["style_pick"][key_] = allowed[0]
             elif LEVEL == "okay" and not ros_round:              # test matrix: fixed order, no grasp brain
@@ -1585,8 +1591,8 @@ def g1_main():
                 # stay NEAR_PX from the other arm's object, drop point AND its hand right now (single dispatcher thread)
                 b_ = next(n_ for n_ in names if n_ != a)
                 theirs = [tuple(tip_px(b_))] if not arms[b_]["at_rest"] else []
-                theirs += [p_ for c in other for p_ in ((c["u"], c["v"]), (c["bu"], c["bv"]))]
-                if any(np.hypot(p_[0] - q_[0], p_[1] - q_[1]) < NEAR_PX for p_ in ((o["u"], o["v"]), tuple(bp)) for q_ in theirs):
+                theirs += [(c["u"], c["v"]) for c in other]            # bins sit on each arm's own side: not compared
+                if any(np.hypot(o["u"] - q_[0], o["v"] - q_[1]) < NEAR_PX for q_ in theirs):
                     continue
             x, y = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0)); bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
             r = np.hypot(x, y)
@@ -1638,6 +1644,9 @@ def g1_main():
                                  and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 80)
                 if DECLUSTER_ORDER == "staged":          # user 10:45: objects next to a bin LAST
                     return near_bin_px(obj, bins), neighbours, -score
+                if CENTRE_FIRST:                         # 13:10: easy (<= 1 neighbour) first, CENTRE objects before others
+                    centre_ = abs(side(a, obj["u"], obj["v"])) < MID_MARGIN_PX
+                    return neighbours > 1, not centre_, neighbours, -score
                 return neighbours, -score
             cands.sort(key=candidate_order)
         else:
