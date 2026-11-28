@@ -260,7 +260,10 @@ def px_of(xy, z, c_, TZ):
 
 
 POUR_TILTS = (60.0, 70.0)        # 29 Nov: tool angle from vertical for grasp + carry (user demos ~60; old fixed 70)
-POUR_ROLLS = (100.0, 90.0, 110.0)
+POUR_ROLLS = (110.0,)           # 29 Nov user: roll to 110 deg (was 100/90/110) ...
+POUR_DUMP_ROLLS = (140.0, 135.0, 130.0)   # ... then SLOWLY on to 130-140 deg to empty the cup completely
+POUR_DUMP_DEG_S = 8.0           # slow part of the roll
+POUR_ROLL_DEG_S = 30.0
 CUP_LOW_Z = (20.0, 35.0, 55.0)  # 29 Nov: cup bottom height BESIDE the bowl while pouring (user demos: low, beside, not over)
 BOWL_WALL_MM = 4.0
 SWEEP_CLEAR_MM = 8.0            # every sampled point of the cup stays this far from the bowl (or above its rim)
@@ -362,7 +365,7 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
                 return None if allow_table or not (zz < TABLE_CLEAR_MM).any() else "table"
             mouth = world(c["q_p"], np.array([M["bottom_t"] + A.cup_h * M["axis_t"]]))[0]
             best = (sc, dict(tilt=tilt, plan=plan, z_b=c["z_b"], spot=c["up_xy"], q_o=c["q_o"], q_p=c["q_p"], sgn=c["sgn"],
-                             roll=c["roll"], d_low=d_low, low=c["low"], mouth=mouth, tip_r=c["tip_r"], world=world,
+                             roll=c["roll"], dump=c.get("dump"), d_low=d_low, low=c["low"], mouth=mouth, tip_r=c["tip_r"], world=world,
                              tip_for=tip_for, tool_axis=tool_axis, bad=bad))
         else:
             cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
@@ -454,6 +457,10 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     q_over = across[-1].copy()
     q_p = q_over.copy(); q_p[4] += B["sgn"] * B["roll"]
     path = np.array([q_over + (q_p - q_over) * f_ for f_ in np.linspace(0, 1, 16)])
+    dump_path = None
+    if B.get("dump"):
+        q_d = q_over.copy(); q_d[4] += B["sgn"] * B["dump"]
+        dump_path = np.array([q_p + (q_d - q_p) * f_ for f_ in np.linspace(0, 1, 10)])
     sp, dc = B["spot"], B["d_low"]
     cv2.circle(vis, px_of(sp, A.bowl_h, c_, TZ), 8, (0, 165, 255), -1)
     cv2.circle(vis, px_of(B["low"][:2], A.bowl_h, c_, TZ), 6, (255, 0, 255), -1)
@@ -463,14 +470,15 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
     print(f"POUR PLAN (upright, beside the bowl): {arm} arm side-grasps at {grip_h:.0f} mm, tool tilt {B['tilt']:.0f}; carries "
           f"upright over at {z_carry - TZ:.0f} mm, down beside the bowl to cup bottom {B['z_b']:.0f} mm at "
-          f"{np.round(sp).tolist()} (tip r {B['tip_r']:.0f}); rolls {B['sgn'] * B['roll']:+.0f} deg -> lowest lip point "
+          f"{np.round(sp).tolist()} (tip r {B['tip_r']:.0f}); rolls {B['sgn'] * B['roll']:+.0f} deg (then slowly to {(B['sgn'] * B['dump']) if B.get('dump') else 0:+.0f}) -> lowest lip point "
           f"{dc:.0f} mm from the bowl centre (radius {rad:.0f}), {B['low'][2] - TZ:.0f} mm high", flush=True)
-    return dict(arm=arm, plan=plan, skill=sk, rise=rise, across=across, q_over=q_over, pour_path=path, put_back="backout",
+    return dict(arm=arm, plan=plan, skill=sk, rise=rise, across=across, q_over=q_over, pour_path=path, dump_path=dump_path, put_back="backout",
                 log={"arm": arm, "pose": "upright", "cup_xy": cxy.tolist(), "cup_d": D, "grip_h": grip_h, "tilt": B["tilt"],
                      "spot": sp.tolist(), "cup_bottom_z": B["z_b"], "roll": B["sgn"] * B["roll"],
                      "mouth_at_pour": B["mouth"].tolist(), "lip_low_at_pour": B["low"].tolist(), "mouth_to_bowl_centre_mm": dc,
-                     "bowl_centre": centre.tolist(), "bowl_radius": rad, "carry_z": float(z_carry - TZ)},
-                what=f"wrist roll {B['sgn'] * B['roll']:+.0f} deg")
+                     "bowl_centre": centre.tolist(), "bowl_radius": rad, "carry_z": float(z_carry - TZ),
+                     "dump": (B["sgn"] * B["dump"]) if B.get("dump") else None},
+                what=f"wrist roll {B['sgn'] * B['roll']:+.0f} deg" + (f", then slowly to {B['sgn'] * B['dump']:+.0f}" if B.get("dump") else ""))
 
 # ------------------------------------------------------------------------------------------------ 29 Nov pour library
 # IK is ~48 ms per pose on the Orin, so searching pour poses live takes minutes. The pouring arm's "cup upright,
@@ -550,8 +558,14 @@ def lib_candidates(models, TZ):
                 if not lo_r + 3 <= q_p[4] <= hi_r - 3:
                     continue
                 T = kin.fk(q_p); lip = T[:3, 3] + (T[:3, :3] @ M["lip_t"].T).T; low = lip[np.argmin(lip[:, 2])]
-                out.append(dict(tilt=float(tilt), z_b=float(z_b), q_o=q_o, q_p=q_p, sgn=sgn, roll=roll, low=low,
-                                up_xy=up[:, :2].mean(0), tip_r=float(np.hypot(*T[:2, 3]))))
+                for dump in POUR_DUMP_ROLLS:                     # 29 Nov: slow dump roll after the main roll
+                    q_d = q_o.copy(); q_d[4] += sgn * dump
+                    if not lo_r + 3 <= q_d[4] <= hi_r - 3:
+                        continue
+                    Td = kin.fk(q_d); lip_d = Td[:3, 3] + (Td[:3, :3] @ M["lip_t"].T).T; low_d = lip_d[np.argmin(lip_d[:, 2])]
+                    out.append(dict(tilt=float(tilt), z_b=float(z_b), q_o=q_o, q_p=q_p, q_d=q_d, sgn=sgn, roll=roll, dump=dump,
+                                    low=low, low_d=low_d, up_xy=up[:, :2].mean(0), tip_r=float(np.hypot(*T[:2, 3]))))
+                    break
     return out
 
 
@@ -564,8 +578,9 @@ def hits_obstacle(P_):
 
 def sweep_ok(c, M, centre, rad, TZ):
     keep_out = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM
-    for f_ in np.linspace(0, 1, 11):
-        T = kin.fk(c["q_o"] + f_ * (c["q_p"] - c["q_o"])); P_ = T[:3, 3] + (T[:3, :3] @ M["pts_t"].T).T
+    q_end = c.get("q_d", c["q_p"])
+    for f_ in np.linspace(0, 1, 15):
+        T = kin.fk(c["q_o"] + f_ * (q_end - c["q_o"])); P_ = T[:3, 3] + (T[:3, :3] @ M["pts_t"].T).T
         dh = np.linalg.norm(P_[:, :2] - centre, axis=1); zz = P_[:, 2] - TZ
         if ((dh < keep_out) & (zz < A.bowl_h + SWEEP_CLEAR_MM)).any() or (zz < TABLE_CLEAR_MM).any() or hits_obstacle(P_):
             return False
@@ -580,6 +595,9 @@ def best_for_bowl(cands, models, centre, rad, TZ, exact=True):
         d_low = float(np.linalg.norm(c["low"][:2] - centre))
         if d_low > rad - LIP_IN_MM or c["low"][2] - TZ < A.bowl_h + 3:
             continue
+        if "low_d" in c:                                     # the dumping lip stays inside the rim too
+            if float(np.linalg.norm(c["low_d"][:2] - centre)) > rad - LIP_IN_MM or c["low_d"][2] - TZ < A.bowl_h + 3:
+                continue
         if np.linalg.norm(c["up_xy"] - centre) < keep_out:
             continue
         ok.append((d_low + 0.15 * c["tip_r"] + 0.2 * c["z_b"], d_low, c))
@@ -1422,9 +1440,15 @@ def run_live(J, cam, ui=None):
         mv_.follow(np.vstack([q_l, rise]), peak_deg_s=20)            # straight up above the pick spot
         mv_.follow(np.vstack([rise[-1], across]), peak_deg_s=20)     # level line at pour height over the rim
         mv_.move(q_over, settle_s=0.3)
-        print(f"  POUR: {J['what']}", flush=True); mv_.follow(path, peak_deg_s=30)
+        print(f"  POUR: {J['what']}", flush=True); mv_.follow(path, peak_deg_s=POUR_ROLL_DEG_S)
+        dp_ = J.get("dump_path")
+        if dp_ is not None:                                   # 29 Nov user: slowly on to 130-140 deg = empty it
+            print("  dump: slow roll", flush=True); mv_.follow(dp_, peak_deg_s=POUR_DUMP_DEG_S)
         time.sleep(A.hold_s)
-        print("  level again", flush=True); mv_.follow(path[::-1], peak_deg_s=30)
+        print("  level again", flush=True)
+        if dp_ is not None:
+            mv_.follow(dp_[::-1], peak_deg_s=POUR_ROLL_DEG_S)
+        mv_.follow(path[::-1], peak_deg_s=POUR_ROLL_DEG_S)
         mv_.follow(np.vstack([q_over, across[::-1], rise[::-1]]), peak_deg_s=20); mv_.move(q_l, settle_s=0.2)
         print("  put it back", flush=True); mv_.follow(plan_["lift"][::-1][1:], peak_deg_s=15)
         mv_.move(plan_["q_grasp"], settle_s=0.3)
