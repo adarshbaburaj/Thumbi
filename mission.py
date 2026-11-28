@@ -496,13 +496,15 @@ FIXED_JAW_STEPS = int(__import__("os").environ.get("CHAND_FIXED_JAW_STEPS") or 0
 # was good, the grasp-height slides (reading +14 mm when it was ~3) overshot into the cube -> 0 = measure + 'on top' check only
 FIXED_JAW_STEP_MAX_MM = 12.0     # one slide at most this far (a wrong measurement only pushes the object a little)
 FIXED_JAW_ON_TOP_MM = 8.0        # fixed pad overlaps the object by more than this = the fingertip is ON it -> no close
-FIXED_JAW_DESC_MM = float(__import__("os").environ.get("CHAND_FIXED_JAW_DESC_MM") or 3.0)   # user 08:55: set the fixed pad
+FIXED_JAW_DESC_MM = float(__import__("os").environ.get("CHAND_FIXED_JAW_DESC_MM") or 8.0)   # user 08:55: set the fixed pad
 # this close to the object's side ABOVE it (after centring), then descend straight -> the fixed jaw slides DOWN the face
 FIXED_JAW_SLIDE_OVER_MM = 3.0
 # user 09:24: "don't aim for the perfect side - come WIDE, then slowly bring the arm in until we touch the item, then grasp".
 # Default now: no shift above the object (centred, jaws opened wider), then at the grasp height a slow TOUCH slide of
 # the fixed jaw toward the object in small steps until the joint load shows contact (or the measured gap is used up).
-FIXED_JAW_PRESHIFT = __import__("os").environ.get("CHAND_FIXED_JAW_PRESHIFT") == "1"   # old 08:55 behaviour (shift above)
+FIXED_JAW_PRESHIFT = __import__("os").environ.get("CHAND_FIXED_JAW_PRESHIFT", "1") == "1"   # user 10:40: shift above ON again
+# (8 mm margin, see FIXED_JAW_DESC_MM) so the wide-open MOVING finger is on the free side, not centred over a bin rim
+FIXED_JAW_WIDE_GAP_MM = 90.0     # fingertip gap at FIXED_JAW_OPEN_PCT (58 %); conservative (contacts: 70-90 mm)
 FIXED_JAW_OPEN_PCT = 58.0        # come wide: jaw opening during the descent (golden retry width)
 FIXED_JAW_TOUCH_STEP_MM = 2.5    # touch slide step
 FIXED_JAW_TOUCH_LOAD = 6.0       # contact = a joint's |load| rises this many % over its value before the slide
@@ -534,7 +536,9 @@ DECLUSTER_PUSH_MM = min(50.0, max(30.0, float(__import__("os").environ.get("CHAN
 DECLUSTER_MAX = 8            # pushes per round (both arms together)
 DECLUSTER_TRIES = 2          # pushes on the same (unchanged) cluster before giving up on it
 DECLUSTER_MID_KEEP_PX = 10   # every push point stays at least this far on the arm's own side of the midline
-assert DECLUSTER_ORDER in ("first", "last"), f"CHAND_DECLUSTER_ORDER must be first|last, not {DECLUSTER_ORDER!r}"
+assert DECLUSTER_ORDER in ("first", "last", "staged"), f"CHAND_DECLUSTER_ORDER must be first|last|staged, not {DECLUSTER_ORDER!r}"
+# 'staged' (user 10:45): 1) lone objects (not near a bin) for this arm, nearest first; 2) break the clusters on this
+# arm's side; 3) everything else, objects next to a bin LAST
 PROX_WATCH = __import__("os").environ.get("CHAND_PROX_WATCH") == "1"   # user 07:35: proximity watch instead of the line
 PROX_PX = 110.0                                                         # ~13 cm in the top image
 LINE_TOL_PX = 25.0                                                      # fingertips this far past the line = 'crossed'
@@ -830,6 +834,57 @@ def g1_main():
         h_ = OBJ_W_MM.get(o["size"], 30.0) / 2 + 12.0  # the two fingertips land beside the object
         return [rect(c_ + s_ * h_ * n_, n_, 11.0, 14.0) for s_ in (-1, 1)]
 
+    def _polys_hit(a, o, polys, objects=True):
+        """First bin (dilated BIN_KEEP_PX) or object (unless IGNORE_NEIGHBOURS) that these arm-mm polygons touch."""
+        objs_, bins_ = world.snapshot()
+        fp = np.zeros((480, 640), np.uint8)
+        for poly in polys:
+            cv2.fillPoly(fp, [np.round([mm_to_px(a, q) for q in poly]).astype(np.int32)], 1)
+        for cb, bn in bins_.items():
+            m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(bn["contour"], np.int32)], -1, 1, -1)
+            m2 = cv2.dilate(m2, np.ones((2 * BIN_KEEP_PX + 1, 2 * BIN_KEEP_PX + 1), np.uint8))
+            if (m2 & fp).sum() > 15:
+                return f"{cb} bin"
+        if objects and not IGNORE_NEIGHBOURS:
+            for o2 in objs_:
+                if o2.get("tid") == o.get("tid") or o2.get("contour") is None:
+                    continue
+                m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(o2["contour"], np.int32)], -1, 1, -1)
+                if (cv2.dilate(m2, np.ones((7, 7), np.uint8)) & fp).sum() > 15:
+                    return o2.get("id", "object")
+        return None
+
+    def fixed_jaw_side(a, o, n, w_mm):
+        """(fixed-finger side unit vector or None, wide opening OK). Side f: fixed finger rect at w/2+DESC+5 mm on
+        side f, the moving finger and its sweep out to GAP-(w/2+DESC) on the other side. Prefer the side whose fixed
+        finger faces the NEAREST bin (moving finger works away from bins)."""
+        x_, y_ = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0)); c_ = np.array([x_, y_])
+        n = n / max(1e-6, np.linalg.norm(n)); m_ = np.array([-n[1], n[0]])
+        def rect(cen, half_len, half_wid):
+            return [cen + sx * half_len * n + sy * half_wid * m_ for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        _, bins_ = world.snapshot()
+        def bin_dist(f):                      # distance from the object to the nearest bin pixel on side f (px proxy)
+            d_ = []
+            for bn in bins_.values():
+                for q_ in (c_ + f * 40.0, c_ + f * 80.0):
+                    pq = mm_to_px(a, q_)
+                    d_.append(-cv2.pointPolygonTest(np.asarray(bn["contour"], np.float32), (float(pq[0]), float(pq[1])), True))
+            return min(d_) if d_ else 1e9
+        cands = []
+        for f in (n, -n):
+            fixed_c = c_ + f * (w_mm / 2 + FIXED_JAW_DESC_MM + 5.0)
+            mov_in = FIXED_JAW_WIDE_GAP_MM - (w_mm / 2 + FIXED_JAW_DESC_MM)
+            sweep = rect(c_ - f * (w_mm / 2 + mov_in) / 2, (mov_in - w_mm / 2) / 2 + 5.0, 12.0)   # moving finger + sweep
+            hit = _polys_hit(a, o, [rect(fixed_c, 5.0, 12.0), sweep], objects=False)
+            cands.append((hit is None, -bin_dist(f), f, hit))
+        ok = [c for c in cands if c[0]]
+        if ok:
+            best = max(ok, key=lambda c: c[1])    # fixed finger toward the nearer bin
+            return best[2], True
+        near = max(cands, key=lambda c: c[1])
+        print(f"  [{a}] {o['id']}: wide jaws would hit {[c[3] for c in cands]} -> normal opening", flush=True)
+        return near[2], False
+
     def approach_clear(a, o, style, close_dir=None):
         """(clear?, what it would hit): the style's footprint vs every OTHER object and bin in the top view."""
         objs_, bins_ = world.snapshot()
@@ -970,8 +1025,16 @@ def g1_main():
         #  the top view cannot tell them apart; across the narrow width is right for both, so no special case)
         if ros_round or not rock["grasp"]["round"]:   # round outline (standing cylinder): every angle is equal -> keep the natural
             rock["close_dir_mm"] = (n / np.linalg.norm(n)).tolist()      # wrist angle, no pointless wrist turn
-        if FIXED_JAW and not FIXED_JAW_PRESHIFT:                    # user 09:24: come down WIDE (moving jaw well clear)
-            rock["open_pct"] = FIXED_JAW_OPEN_PCT
+        if FIXED_JAW and rock.get("close_dir_mm") is not None:
+            # user 10:40 (the wide-open jaw came down on the green bin rim): choose which side the FIXED finger takes
+            # (toward the nearer bin/neighbour), check the REAL wide footprint (fixed finger DESC mm off the object,
+            # moving finger FIXED_JAW_WIDE_GAP_MM away) against bins (+ objects); none clear -> normal golden opening
+            f_, wide_ = fixed_jaw_side(a, o, np.asarray(rock["close_dir_mm"], float), rock.get("width_mm") or OBJ_W_MM.get(o["size"], 30.0))
+            if f_ is not None:
+                rock["fixed_toward_mm"] = f_.tolist()
+            if wide_:
+                rock["open_pct"] = FIXED_JAW_OPEN_PCT
+            rock["fj_wide"] = bool(wide_)
         return rock
 
     def drop_target(a, dest, bx, by, rock):
@@ -1380,7 +1443,17 @@ def g1_main():
         except Exception as e_:
             print("handoff spot check failed:", e_, flush=True)
 
-    def choose(a, objs, bins):
+    def lone_free(o, objs, bins):
+        """User 10:45: a LONE object (no other object centre within 80 px) that is not next to a bin."""
+        if any(o2["tid"] != o["tid"] and np.hypot(o2["u"] - o["u"], o2["v"] - o["v"]) < 80 for o2 in objs):
+            return False
+        return not near_bin_px(o, bins)
+
+    def near_bin_px(o, bins):
+        return any(bn.get("contour") is not None and cv2.pointPolygonTest(np.asarray(bn["contour"], np.float32),
+                   (float(o["u"]), float(o["v"])), True) > -NEAR_BIN_PX for bn in bins.values())
+
+    def choose(a, objs, bins, only=None):
         """Best object for arm a: most points first, then shortest (arm->object + object->bin), own side preferred."""
         if BIN_FALLBACK:                                 # remember every bin; a bin missing from this view = last seen
             BIN_MEM.update({c_: dict(b_) for c_, b_ in bins.items()})
@@ -1394,6 +1467,8 @@ def g1_main():
         allow_hard = not any(eligible(o) for o in objs)     # hard objects only once nothing else is left
         for o in objs:
             if not eligible(o, allow_hard) or any(o["tid"] == c["tid"] for c in other):
+                continue
+            if only is not None and not only(o):
                 continue
             if PICK_RULES and (o.get("colour") not in ("yellow", "green", "red", "blue")
                                or not (12 <= o["u"] <= 628 and 12 <= o["v"] <= 468)):
@@ -1486,6 +1561,8 @@ def g1_main():
                 score, obj, _ = candidate
                 neighbours = sum(1 for other_obj in objs if other_obj["tid"] != obj["tid"]
                                  and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 80)
+                if DECLUSTER_ORDER == "staged":          # user 10:45: objects next to a bin LAST
+                    return near_bin_px(obj, bins), neighbours, -score
                 return neighbours, -score
             cands.sort(key=candidate_order)
         else:
@@ -1731,7 +1808,7 @@ def g1_main():
                                     rec["zone"].append(z_)
                                     print(f"  [{a}] grasp zone after nudge: {z_['why']}", flush=True)
                                 if (FIXED_JAW and "f" in z_ and arms[a].get("finger_sign") is not None
-                                        and str(rock.get("style", "")).startswith("vertical")):
+                                        and str(rock.get("style", "")).startswith("vertical") and rock.get("fj_wide")):
                                     # FIXED-JAW GRASP (user 08:40 / 09:24): at the grasp height first the 'pad ON the object' check,
                                     # then the TOUCH slide: the hand moves toward the fixed side (tool -x = toward the moving finger)
                                     # in small slow steps until a joint load / lag shows contact, at most the measured gap + 4 mm
@@ -1835,7 +1912,7 @@ def g1_main():
                                     # user 08:55 FIXED JAW: centred -> one shift so the FIXED pad sits FIXED_JAW_DESC_MM from
                                     # the object's side; the straight descent then slides it down the face
                                     if not (FIXED_JAW and fj_pre is None and arms[a].get("finger_sign") is not None
-                                            and str(rock.get("style", "")).startswith("vertical")):
+                                            and str(rock.get("style", "")).startswith("vertical") and rock.get("fj_wide")):
                                         break
                                     fdir_ = HERE / "logs" / "grasp_frames"; fdir_.mkdir(parents=True, exist_ok=True)
                                     fj_pre = perceive.fixed_jaw_gap(img_w, o["colour"], moving_right=sgn > 0,
@@ -2405,7 +2482,23 @@ def g1_main():
                         go_rest(a)                     # the other arm is (about to be) across the border: wait at home
                     arms[a]["status"] = "home: waiting while the other arm hands over"
                     continue
-                if DECLUSTER and DECLUSTER_ORDER == "first" and dc["n"] < DECLUSTER_MAX:
+                if DECLUSTER and DECLUSTER_ORDER == "staged":
+                    # user 10:45: 1) lone objects near this arm first (not next to a bin), 2) then break clusters
+                    c = choose(a, objs, bins, only=lambda o_: lone_free(o_, objs, bins))
+                    if c is not None:
+                        run(a, c[1], c[2], c[3]); idle_since = None
+                        continue
+                    if dc["n"] < DECLUSTER_MAX:
+                        decluster_request(a, objs, bins)
+                        r_ = decluster_next(a, objs)
+                        if r_ is not None:
+                            run_push(a, r_); idle_since = None
+                            continue
+                        w_ = dc["after"].get(a)
+                        if (a not in dc["plan"] or (w_ is not None and dc["plan"][a][0] < w_)) and time.time() - (w_ or info["t0"]) < 8.0:
+                            arms[a]["status"] = "DECLUSTER: looking for clusters"
+                            continue
+                elif DECLUSTER and DECLUSTER_ORDER == "first" and dc["n"] < DECLUSTER_MAX:
                     # user 09:25: break clusters on this arm's side BEFORE picking; at the round start and after each
                     # push the arm waits (max 8 s) for a push plan made from a fresh look
                     decluster_request(a, objs, bins)

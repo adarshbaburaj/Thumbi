@@ -31,7 +31,7 @@ VLM_WAIT_S = 240.0
 CAMS = {"top": "4.2", "right wrist": "4.1.3", "left wrist": "4.1.4"}
 ARM_PORTS = {"right": "/dev/ttyFollowerRight", "left": "/dev/ttyFollowerLeft"}
 #        key        button text                                  rulebook limit (s)   needs VLM
-GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 300, False),      # ROS-worker logic: colour only, no VLM
+GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 300, True),       # colour routing; VLM shapes pick the grasp style
          ("g1r2", "GAME 1 · Round 2\nShape sort", 300, True),
          ("g1r3", "GAME 1 · Round 3\nDynamic sort (moving bins)", 300, True),
          ("g2fold", "GAME 2 · Round 2\nFolding (scoop, both arms)", 300, False),
@@ -86,11 +86,9 @@ def g1_env(rnd, top_share, profile=True, ros=False, base=None):
         env.update(PROFILE)
     env.update(OFFLINE, CHAND_TOP_SHARE=f"{top_share:.2f}", PYTHONUNBUFFERED="1", CHAND_ROUND=str(rnd))
     if DECLUSTER["value"]:                           # user 10:25: cluttered table -> break clusters first
-        env.update(CHAND_DECLUSTER="1", CHAND_DECLUSTER_ORDER="first")
-    if rnd != 1:
-        env["CHAND_ROS_SHAPE_VLM"] = "1"            # shapes from the VLM: mission.py refuses rounds 2/3 without it
-    else:
-        env.pop("CHAND_ROS_SHAPE_VLM", None)
+        env.update(CHAND_DECLUSTER="1", CHAND_DECLUSTER_ORDER="staged")
+    env["CHAND_ROS_SHAPE_VLM"] = "1"                # R2/3: routing by shape; R1 (user 10:40): shape only picks the GRASP
+                                                    # style (a standing cylinder from the side), routing stays colour
     if not ros:                                      # = round_server's worker env
         env.update(CHAND_ROS_R1="1", CHAND_ROS_STDIN="1", CHAND_COMPETITION="1", CHAND_GUARD="on",
                    CHAND_NEAR_DROP=env.get("CHAND_NEAR_DROP", "0") if env.get("CHAND_BIN_FALLBACK") == "1" else "0")

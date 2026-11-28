@@ -626,10 +626,24 @@ def roll_across(seed, axis_px, calib):
     return float(best)
 
 
-def roll_for_close(seed, close_dir_mm):
+def roll_for_close(seed, close_dir_mm, toward=None):
     """Wrist roll that makes the jaws close ALONG close_dir_mm (arm-frame xy direction from the grasp predictor),
-    the nearest such roll to the seed's (the jaws are symmetric in direction: +n and -n are both fine)."""
+    the nearest such roll to the seed's (the jaws are symmetric in direction: +n and -n are both fine).
+    toward (user 10:40, fixed-jaw grasp): put the FIXED finger (tool +x) on this side (e.g. toward a bin or a
+    neighbour) so the wide-open MOVING finger works on the free side."""
     n = np.asarray(close_dir_mm, float)[:2]; n /= max(1e-9, np.linalg.norm(n))
+    if toward is not None:
+        tw = np.asarray(toward, float)[:2]
+        n = n * (1.0 if float(n @ tw) >= 0 else -1.0)
+        lo, hi = np.rad2deg(kin.LIMITS["wrist_roll"])
+        best, best_cost = seed[4], 9.0
+        for roll in np.arange(max(lo + 5, -150), min(hi - 5, 150), 2.5):
+            q = seed.copy(); q[4] = roll
+            x = kin.fk(q)[:3, 0]; h = float(np.linalg.norm(x[:2])); xy = x[:2] / max(1e-6, h)
+            cost = (1 - float(xy @ n)) + 3.0 * (1 - h) + 0.001 * abs(roll - seed[4])
+            if cost < best_cost:
+                best, best_cost = roll, cost
+        return float(best)
     lo, hi = np.rad2deg(kin.LIMITS["wrist_roll"])
     best, best_cost = seed[4], 9.0
     for roll in np.arange(max(lo + 5, -150), min(hi - 5, 150), 2.5):
@@ -669,7 +683,7 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         seed[4] = roll_across(seed, rock["axis_px"], calib)
     if rock.get("close_dir_mm") is not None:          # Game 1: jaws close along the chosen grasp direction
         q_demo = seed.copy()
-        seed[4] = roll_for_close(seed, rock["close_dir_mm"])
+        seed[4] = roll_for_close(seed, rock["close_dir_mm"], rock.get("fixed_toward_mm"))
         # kin's tip = the FIXED finger face; the moving finger is on the tip frame's -x side (MuJoCo check
         # 2026-11-22), so the object centre sits at tip - (w/2) x. The demo offset assumed the demo roll ->
         # when the wrist turns, shift the tip so the object stays centred between the jaws.
@@ -702,7 +716,7 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         axis = (1 - blend) * axis0 + blend * np.array([0, 0, -1.0]); axis /= np.linalg.norm(axis)
         q_grasp, e1 = kin.ik(tip, seed, down=False, axis=axis)
         if rock.get("close_dir_mm") is not None:            # re-pick the roll for THIS tool axis, then re-solve
-            seed2 = q_grasp.copy(); seed2[4] = roll_for_close(q_grasp, rock["close_dir_mm"])
+            seed2 = q_grasp.copy(); seed2[4] = roll_for_close(q_grasp, rock["close_dir_mm"], rock.get("fixed_toward_mm"))
             q_grasp, e1 = kin.ik(tip, seed2, down=False, axis=axis)
         # straight lines in space (joint interpolation near the base swings the tip in an arc):
         # IK every ~8 mm, each seeded from the previous point, refused if the posture jumps
