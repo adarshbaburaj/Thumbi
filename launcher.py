@@ -35,6 +35,7 @@ GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 420, True),       # colour r
          ("g1r2", "GAME 1 · Round 2\nShape sort", 420, True),
          ("g1r3", "GAME 1 · Round 3\nDynamic sort (moving bins)", 420, True),
          ("g2fold", "GAME 2 · Round 2\nFolding (scoop, both arms)", 300, False),
+         ("g2pour1", "GAME 2 · Rice op1 TEACH\nright leader: R rec, X throw", 900, False),   # 29 Nov: pour demos (teach.py --task pour)
          ("final", "FINAL\nTower stacking (from the top)", 900, False)]
 G1_MAX_S = 420                  # 17:55 user: 7 min rounds (the stop button ends it earlier)
 # 28 Nov competition profile = the switch set of today's live runs (/tmp/ros_fj_env.sh). Offline: no cloud, no wifi.
@@ -186,7 +187,7 @@ def _is_py(argv):
     return "python" in Path(argv[0]).name
 
 
-def robot_pids(scripts=("mission.py", "fold_trial.py", "stack_trial.py")):
+def robot_pids(scripts=("mission.py", "fold_trial.py", "stack_trial.py", "teach.py")):
     """Robot scripts running anywhere on the machine (python <flags> script.py ...)."""
     return [(pid, argv) for pid, argv in procs()
             if _is_py(argv) and any(Path(a).name in scripts for a in argv[1:4])]
@@ -272,7 +273,7 @@ class App:
             b.grid(row=i // 3, column=i % 3, padx=6, pady=6); self.btns[key] = b
         self.home_btn = tk.Button(grid, text="HOME ARMS\n(selected arms -> rest)", width=26, height=4,
                                   font=("Sans", 13, "bold"), command=self.home)
-        self.home_btn.grid(row=1, column=2, padx=6, pady=6)
+        self.home_btn.grid(row=len(GAMES) // 3, column=len(GAMES) % 3, padx=6, pady=6)
         bar = tk.Frame(self.root); bar.pack(fill="x", padx=8)
         self.timer = tk.Label(bar, text="idle", font=("Sans", 20, "bold")); self.timer.pack(side="left")
         tk.Button(bar, text="STOP", bg="#c62828", fg="white", activebackground="#b71c1c", font=("Sans", 24, "bold"),
@@ -330,6 +331,10 @@ class App:
 
     def legacy_command(self, key):
         arms, dry = self.arms.get(), self.dry.get()
+        if key == "g2pour1":                             # teleop demos: the right leader moves the right follower
+            if dry:
+                raise ValueError("Rice op1 TEACH moves the right arm with the leader: untick DRY")
+            return [PY, "-u", "teach.py", "--task", "pour"]
         if key == "g2fold":
             if arms != "both":
                 raise ValueError("Folding needs both arms (rulebook 5.8.1.124-126)")
