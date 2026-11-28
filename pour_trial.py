@@ -320,11 +320,13 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
         draw_zones(vis, zone, cal, arm, TZ)
         res = best_for_bowl(cands, models, centre, rad, TZ)
         if res is None and len(zone):                        # bowl outside the zone: minor adjustment by the other arm
-            order = np.argsort(np.linalg.norm(zone - centre, axis=1))
+            nb = np.array([(np.linalg.norm(zone - z_, axis=1) < 15.0).sum() for z_ in zone])   # 8 neighbours + itself
+            inner = zone[nb >= 9] if (nb >= 9).sum() >= 3 else zone        # aim INSIDE the zone, not on its edge
+            order = np.argsort(np.linalg.norm(inner - centre, axis=1)); zone_aim = inner
             for i in order[:30]:
-                r2 = best_for_bowl(cands, models, zone[i], rad, TZ)
+                r2 = best_for_bowl(cands, models, zone_aim[i], rad, TZ)
                 if r2 is not None:
-                    need_drag = zone[i]; break
+                    need_drag = zone_aim[i]; break
         print(f"library: {len(cands)} candidate pours, bowl zone {len(zone)} cells, {time.time() - t_l:.1f} s"
               + (f"; bowl must move {np.linalg.norm(need_drag - centre):.0f} mm to {np.round(need_drag).tolist()}" if need_drag is not None else ""), flush=True)
         if need_drag is not None:
@@ -334,9 +336,9 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
             cv2.arrowedLine(vis, pxz(centre, TZ), pxz(need_drag, TZ), (0, 0, 255), 2, tipLength=0.2)
             cv2.circle(vis, pxz(need_drag, TZ), 5, (0, 0, 255), -1)
             cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
-            print(f"STOP: bowl outside the pour zone -> drag it {np.linalg.norm(need_drag - centre):.0f} mm to "
-                  f"{np.round(need_drag).tolist()} ({arm} frame) first (left-arm drag: next step)", flush=True)
-            return dict(need_drag=need_drag.tolist(), bowl_centre=centre.tolist(), zone=zone.tolist(), arm=arm)
+            print(f"bowl outside the pour zone -> push it {np.linalg.norm(need_drag - centre):.0f} mm to "
+                  f"{np.round(need_drag).tolist()} ({arm} frame) first", flush=True)
+            return dict(need_drag=need_drag.tolist(), bowl_centre=centre.tolist(), zone=zone.tolist(), arm=arm, rad=rad)
         if res is not None:
             sc, d_low, c = res; tilt = c["tilt"]; M = models[tilt]; plan = plans[tilt]
             def world(q, pts=M["pts_t"]):
@@ -351,6 +353,8 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
                 dh = np.linalg.norm(Pw[:, :2] - centre, axis=1); zz = Pw[:, 2] - TZ
                 if ((dh < keep_out) & (zz < A.bowl_h + SWEEP_CLEAR_MM)).any():
                     return "bowl"
+                if hits_obstacle(Pw):
+                    return "obstacle"
                 return None if allow_table or not (zz < TABLE_CLEAR_MM).any() else "table"
             mouth = world(c["q_p"], np.array([M["bottom_t"] + A.cup_h * M["axis_t"]]))[0]
             best = (sc, dict(tilt=tilt, plan=plan, z_b=c["z_b"], spot=c["up_xy"], q_o=c["q_o"], q_p=c["q_p"], sgn=c["sgn"],
@@ -547,12 +551,19 @@ def lib_candidates(models, TZ):
     return out
 
 
+OBSTACLES = []                  # (xy in the pouring arm frame, radius mm): e.g. the left finger holding the bowl
+
+
+def hits_obstacle(P_):
+    return any((np.linalg.norm(P_[:, :2] - np.asarray(o_xy), axis=1) < o_r).any() for o_xy, o_r in OBSTACLES)
+
+
 def sweep_ok(c, M, centre, rad, TZ):
     keep_out = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM
     for f_ in np.linspace(0, 1, 11):
         T = kin.fk(c["q_o"] + f_ * (c["q_p"] - c["q_o"])); P_ = T[:3, 3] + (T[:3, :3] @ M["pts_t"].T).T
         dh = np.linalg.norm(P_[:, :2] - centre, axis=1); zz = P_[:, 2] - TZ
-        if ((dh < keep_out) & (zz < A.bowl_h + SWEEP_CLEAR_MM)).any() or (zz < TABLE_CLEAR_MM).any():
+        if ((dh < keep_out) & (zz < A.bowl_h + SWEEP_CLEAR_MM)).any() or (zz < TABLE_CLEAR_MM).any() or hits_obstacle(P_):
             return False
     return True
 
@@ -823,8 +834,8 @@ def main():
     tz = {a: execute.table_z(cal[a]) for a in cal}
     if cup["pose"] == "upright":
         J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
-        if J is not None and "need_drag" in J:              # bowl must be moved first (left-arm drag not built yet)
-            return
+        if J is not None and "need_drag" in J:              # bowl outside the pour zone: other arm pushes it in first
+            return run_bowl_push_and_pour(J, cup, cal, tz, skill, cam, img)
         if J is None:
             return
         return run_live(J, cam)
@@ -928,15 +939,222 @@ def main():
     return run_live(J, cam)
 
 
-def run_live(J, cam):
+
+# ------------------------------------------------------------------------------------------------ 29 Nov bowl push
+# User 29 Nov: the official bowl spot is out of the pouring arm's reach -> the OTHER arm makes the "minor adjustment":
+# closed jaws = a finger, low against the bowl's OUTER wall on the far side, pushes it in short straight strokes into
+# the green zone, top-camera re-check after each stroke; then the finger rests on the wall on its own side (stabilise)
+# while the pouring arm pours, and leaves after the cup is back.
+PUSH_Z_MM = 18.0                # finger tip over the table while pushing (bowl wall 50 mm)
+PUSH_GAP_MM = 15.0              # start this far from the wall
+FINGER_R_MM = 14.0              # closed jaws: half width around the tip
+PUSH_MAX_STROKE = 120.0
+PUSH_DEG_S = 15.0
+SAFE_Z_MM = 100.0               # finger height when moving above the table near the bowl
+HOLD_IN_MM = 2.0                # hold: finger this far into the wall line (light contact)
+PUSH_MAX_STROKES = 5
+
+
+def xy_to_other(xy, z_h, cal, tz, frm, to):
+    """Arm frame -> other arm frame through the camera (both calibrations see the same pixel)."""
+    P = np.asarray(cal[frm]["P_mm_to_px"], float); h = P @ [xy[0], xy[1], tz[frm] + z_h, 1.0]; u, v = h[:2] / h[2]
+    return np.array(perceive.to_mm_z(u, v, tz[to] + z_h, cal[to]), float)
+
+
+def push_stroke(b_l, t_l, rad, TZ):
+    """Stroke for the pushing arm (its own frame): start s (outside the wall, behind), end e. Tries the straight push
+    direction first, then up to +-30 deg off it (the camera loop corrects). None = no reachable stroke."""
+    d = np.asarray(t_l) - np.asarray(b_l); dist = float(np.linalg.norm(d))
+    if dist < 3:
+        return None
+    u0 = d / dist; outer = rad + BOWL_WALL_MM
+    for off in (0, 15, -15, 30, -30):
+        a = np.radians(off); u = np.array([np.cos(a) * u0[0] - np.sin(a) * u0[1], np.sin(a) * u0[0] + np.cos(a) * u0[1]])
+        s = np.asarray(b_l) - u * (outer + FINGER_R_MM + PUSH_GAP_MM)
+        e = s + u * (PUSH_GAP_MM + min(dist * np.cos(a), PUSH_MAX_STROKE) + 3.0)
+        if not all(175 <= np.hypot(*p_) <= 370 for p_ in (s, e)):
+            continue
+        return dict(s=s, e=e, u=u, off=off, dist=dist)
+    return None
+
+
+def down_line(a3, b3, seed, step_mm=6.0):
+    path, err = execute.line(a3, b3, seed, np.array([0, 0, -1.0]), step_mm=step_mm)
+    return (path, err) if err <= 4.0 else (None, err)
+
+
+def finger_to(mv, xy, TZ, z_mm, speed=20.0):
+    """Finger (vertical tool) to xy at z_mm over the table: up to SAFE_Z first if low, across at SAFE_Z, straight down."""
+    tip = kin.fk_xyz(mv.q)
+    if tip[2] < TZ + SAFE_Z_MM - 5:
+        p_, e_ = down_line(tip, np.r_[tip[:2], TZ + SAFE_Z_MM], mv.q)
+        if p_ is None:
+            raise RuntimeError(f"no straight lift ({e_:.0f} mm)")
+        mv.follow(np.vstack([mv.q, p_]), peak_deg_s=speed)
+    hi = np.r_[xy, TZ + SAFE_Z_MM]
+    q_hi, e = kin.ik(hi, mv.q, down=True)
+    if e > 4:
+        raise RuntimeError(f"no vertical pose above {np.round(xy).tolist()} ({e:.0f} mm)")
+    mv.move(q_hi, settle_s=0.2)
+    if z_mm < SAFE_Z_MM:
+        p_, e_ = down_line(hi, np.r_[xy, TZ + z_mm], q_hi)
+        if p_ is None:
+            raise RuntimeError(f"no straight descent ({e_:.0f} mm)")
+        mv.follow(np.vstack([mv.q, p_]), peak_deg_s=speed)
+
+
+def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
+    """Two arms: the other arm pushes the bowl into the pour zone and holds it; the pouring arm pours."""
+    import tkinter as tk
+    arm = Jd["arm"]; other = "left" if arm == "right" else "right"
+    rad = Jd["rad"]; zone = np.array(Jd["zone"])
+    b_r = np.array(Jd["bowl_centre"]); t_r = np.array(Jd["need_drag"])
+    b_l = xy_to_other(b_r, A.bowl_h, cal, tz, arm, other); t_l = xy_to_other(t_r, A.bowl_h, cal, tz, arm, other)
+    st0 = push_stroke(b_l, t_l, rad, tz[other])
+    print(f"PUSH PLAN ({other} arm frame): bowl {np.round(b_l).tolist()} -> {np.round(t_l).tolist()} ({st0['dist'] if st0 else 0:.0f} mm); "
+          + (f"stroke 1 from {np.round(st0['s']).tolist()} to {np.round(st0['e']).tolist()} (dir off {st0['off']} deg)" if st0 else "NO reachable stroke"), flush=True)
+    vis = cv2.imread(str(OUT / "pour_plan.jpg"))
+    if st0 is not None and vis is not None:
+        P = np.asarray(cal[other]["P_mm_to_px"], float)
+        pxz = lambda xy, z: tuple(int(round(v)) for v in (P @ [xy[0], xy[1], tz[other] + z, 1.0])[:2] / (P @ [xy[0], xy[1], tz[other] + z, 1.0])[2])
+        cv2.arrowedLine(vis, pxz(st0["s"], PUSH_Z_MM), pxz(st0["e"], PUSH_Z_MM), (255, 0, 255), 2, tipLength=0.25)
+        cv2.putText(vis, f"{other} finger push {st0['dist']:.0f} mm", (10, 450), 0, 0.5, (255, 0, 255), 2)
+        cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
+    if st0 is None:
+        print("STOP: the bowl cannot be pushed from a reachable side"); return
+    if A.dry:
+        print("DRY: push + pour plan only, no motion. Picture: logs/pour/pour_plan.jpg"); return
+
+    root = tk.Tk(); root.title("POUR (two arms) - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=64, height=4); lab.pack()
+    st = {"go": False, "quit": False, "end": False}
+    root.protocol("WM_DELETE_WINDOW", lambda: st.update(end=True) if st["quit"] else st.update(quit=True))
+    root.bind("<Key>", lambda ev: st.update(go=True) if ev.char == " " else (st.update(quit=True) if ev.char.lower() == "q" else None))
+    while not st["go"] and not st["quit"]:
+        try: lab.configure(text=f"SPACE = start: {other} arm pushes the bowl {st0['dist']:.0f} mm, then {arm} arm pours.  Q = quit"); root.update()
+        except tk.TclError: st["quit"] = True
+        time.sleep(0.05)
+    if st["quit"]:
+        return
+    rests = json.loads((HERE / "rest_poses.json").read_text()) if (HERE / "rest_poses.json").exists() else {}
+    fo = two_arm.connect(other); execute.boost_gripper(fo); execute.smooth_servos(fo)
+    mo = execute.Mover(fo, lambda: st["quit"], name=other)
+    rest_o = np.array(rests.get(other, mo.q), float); TZo = tz[other]
+    res = {"strokes": []}
+    hold_xy = None
+
+    def ui(text):
+        try: lab.configure(text=text); root.update()
+        except tk.TclError: st["quit"] = True
+
+    def home_other():
+        try:
+            tip = kin.fk_xyz(mo.q)
+            if tip[2] < TZo + SAFE_Z_MM - 5:
+                p_, _ = down_line(tip, np.r_[tip[:2], TZo + SAFE_Z_MM], mo.q)
+                if p_ is not None:
+                    mo.follow(np.vstack([mo.q, p_]), peak_deg_s=20)
+            execute.go_home_safe(mo, rest_o, cal[other])
+        except Exception as ex:
+            print(f"  [{other}] home failed: {ex}", flush=True)
+
+    def look():
+        """Bowl centre now (both frames) from a fresh top frame, the pushing arm standing back."""
+        for _ in range(3):
+            im = cam.fresh("top", settle_frames=3)
+            bwl, cp, why = find_scene_geo(im, cal, tz)
+            if cp is not None:
+                return np.array(cp["bowl_fit"][arm]["xy"]), np.array(cp["bowl_fit"][other]["xy"]), im
+        return None, None, None
+    try:
+        ui(f"{other}: closing the jaws (finger), standing up"); mo.gripper(3, wait=0.6)
+        qs = execute.stand_q(rest_o, cal[other])
+        if qs is not None:
+            mo.move(qs, settle_s=0.2)
+        for k in range(PUSH_MAX_STROKES):
+            if st["quit"]:
+                raise RuntimeError("stopped by the user")
+            b_r_, b_l_, im = look()
+            if b_r_ is None:
+                raise RuntimeError("bowl not seen")
+            in_zone = len(zone) and np.linalg.norm(zone - b_r_, axis=1).min() <= 7.0
+            print(f"  look {k}: bowl {np.round(b_r_).tolist()} ({arm} frame), {'IN the zone' if in_zone else 'outside'}", flush=True)
+            if in_zone and k > 0:
+                break
+            if in_zone and k == 0:
+                break
+            t_l_ = xy_to_other(t_r, A.bowl_h, cal, tz, arm, other)
+            sk_ = push_stroke(b_l_, t_l_, rad, TZo)
+            if sk_ is None:
+                raise RuntimeError("no reachable push stroke")
+            ui(f"{other}: push {k + 1}: {min(sk_['dist'], PUSH_MAX_STROKE):.0f} mm")
+            finger_to(mo, sk_["s"], TZo, PUSH_Z_MM)
+            path, err = down_line(np.r_[sk_["s"], TZo + PUSH_Z_MM], np.r_[sk_["e"], TZo + PUSH_Z_MM], mo.q)
+            if path is None:
+                raise RuntimeError(f"push line not reachable ({err:.0f} mm)")
+            mo.follow(np.vstack([mo.q, path]), peak_deg_s=PUSH_DEG_S)
+            back = sk_["e"] - sk_["u"] * 10.0
+            p_, _ = down_line(np.r_[sk_["e"], TZo + PUSH_Z_MM], np.r_[back, TZo + PUSH_Z_MM], mo.q)
+            if p_ is not None:
+                mo.follow(np.vstack([mo.q, p_]), peak_deg_s=20)
+            finger_to(mo, back, TZo, SAFE_Z_MM)
+            if qs is not None:
+                mo.move(qs, settle_s=0.2)                # stand back so the camera sees the bowl
+            res["strokes"].append({k_: (v.tolist() if hasattr(v, "tolist") else v) for k_, v in sk_.items()})
+        else:
+            raise RuntimeError(f"bowl not in the zone after {PUSH_MAX_STROKES} strokes")
+        # final bowl pose -> hold point on the side facing this arm's base (away from the pour)
+        b_r_, b_l_, im = look()
+        if b_r_ is None:
+            raise RuntimeError("bowl not seen after pushing")
+        v = -b_l_ / np.linalg.norm(b_l_)
+        hold_xy = b_l_ + v * (rad + BOWL_WALL_MM + FINGER_R_MM - HOLD_IN_MM)
+        OBSTACLES.clear(); OBSTACLES.append((xy_to_other(hold_xy, 0.0, cal, tz, other, arm).tolist(), FINGER_R_MM + 30.0))
+        vis2 = im.copy()
+        bowl_m, cup2, why = find_scene_geo(im, cal, tz)
+        J = plan_upright(im, vis2, bowl_m, cup2, cal, tz, skill) if cup2 is not None else None
+        if J is None or "need_drag" in J:
+            raise RuntimeError("no pour plan after the push (see logs/pour/pour_plan.jpg)")
+        ui(f"{other}: holding the bowl"); res["hold_xy"] = hold_xy.tolist()
+        finger_to(mo, hold_xy + v * 8.0, TZo, PUSH_Z_MM + 10)       # beside the wall, then in to light contact
+        p_, _ = down_line(np.r_[hold_xy + v * 8.0, TZo + PUSH_Z_MM + 10], np.r_[hold_xy, TZo + PUSH_Z_MM + 10], mo.q)
+        if p_ is not None:
+            mo.follow(np.vstack([mo.q, p_]), peak_deg_s=10)
+        print(f"  [{other}] holding the bowl at {np.round(hold_xy).tolist()} -> {arm} arm pours", flush=True)
+        run_live(J, cam, ui=(root, lab, st))
+    except Exception as ex:
+        res["error"] = repr(ex); print(f"  [{other}] stopped: {ex}", flush=True)
+    finally:
+        if not st["quit"]:
+            ui(f"{other}: leaving the bowl, going home")
+            if hold_xy is not None:
+                try:
+                    v = -np.asarray(hold_xy) / np.linalg.norm(hold_xy)
+                    p_, _ = down_line(kin.fk_xyz(mo.q), np.r_[hold_xy + v * 10.0, kin.fk_xyz(mo.q)[2]], mo.q)
+                    if p_ is not None:
+                        mo.follow(np.vstack([mo.q, p_]), peak_deg_s=15)
+                except Exception:
+                    pass
+            home_other()
+        OBSTACLES.clear()
+        json.dump(res, open(OUT / f"push_{time.strftime('%H%M%S')}.json", "w"), indent=1, default=str)
+        try: fo.disconnect()
+        except Exception: pass
+        try: root.destroy()
+        except Exception: pass
+
+
+def run_live(J, cam, ui=None):
     arm, plan, skill = J["arm"], J["plan"], J["skill"]
     if A.dry:
         print("DRY: plan OK, no motion. Picture: logs/pour/pour_plan.jpg"); return
     import tkinter as tk
-    root = tk.Tk(); root.title("POUR TRIAL - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=60, height=4); lab.pack()
-    st = {"go": False, "quit": False, "end": False}
-    root.protocol("WM_DELETE_WINDOW", lambda: st.update(end=True) if st["quit"] else st.update(quit=True))
-    root.bind("<Key>", lambda ev: st.update(go=True) if ev.char == " " else (st.update(quit=True) if ev.char.lower() == "q" else None))
+    if ui is not None:                                    # two-arm run: same window, already started
+        root, lab, st = ui
+    else:
+        root = tk.Tk(); root.title("POUR TRIAL - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=60, height=4); lab.pack()
+        st = {"go": False, "quit": False, "end": False}
+        root.protocol("WM_DELETE_WINDOW", lambda: st.update(end=True) if st["quit"] else st.update(quit=True))
+        root.bind("<Key>", lambda ev: st.update(go=True) if ev.char == " " else (st.update(quit=True) if ev.char.lower() == "q" else None))
     while not st["go"] and not st["quit"]:
         try: lab.configure(text="SPACE = start the pour, Q = quit"); root.update()
         except tk.TclError: st["quit"] = True
