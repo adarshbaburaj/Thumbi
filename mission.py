@@ -1726,7 +1726,8 @@ def g1_main():
                                              rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round else "g1")
                     if BIN_FALLBACK and res.get("held"):        # user 07:15: did it REALLY leave the jaws? (wrist camera)
                         try:
-                            zw_ = grasp_zone(cam.fresh(f"{a}_wrist", settle_frames=1), o.get("colour"), gdir / f"{tag}_after_drop.jpg")
+                            zw_ = grasp_zone(cam.fresh(f"{a}_wrist", settle_frames=1), o.get("colour"),
+                                              HERE / "logs" / "grasp_frames" / f"{time.strftime('%H%M%S')}_{a}_{o['id']}_after_drop.jpg")
                             rec["wrist_after_drop"] = zw_.get("why")
                             gone_ = zw_.get("why") == "object not in the wrist view"
                             print(f"  [{a}] wrist camera after the drop: {'jaws EMPTY (dropped)' if gone_ else 'CHECK: ' + str(zw_.get('why'))}", flush=True)
