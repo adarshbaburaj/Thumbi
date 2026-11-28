@@ -147,6 +147,34 @@ class Mover:
         self.q = np.array([o[k] for k in J])
         self.grip = float(o["gripper.pos"])
 
+    def set_clip(self, deg):
+        """Per-phase LeRobot max_relative_target for the 5 arm joints (gripper stays exempt, see two_arm.MAX_REL).
+        ensure_safe_goal_position reads config.max_relative_target on every send_action."""
+        deg = float(deg or BASE_CLIP_DEG)
+        if getattr(self, "_clip", BASE_CLIP_DEG) == deg:
+            return
+        try:
+            self.f.config.max_relative_target = {j: deg for j in JOINTS} | {"gripper": 100.0}
+            self._clip = deg
+        except AttributeError:
+            pass
+
+    def wait_arrival(self, q=None, tol=None, max_s=None):
+        """Hold the commanded pose until the arm REALLY got there (all joints within tol) or max_s ran out."""
+        q = self.q if q is None else np.asarray(q, float)
+        tol = ARRIVE_TOL_DEG if tol is None else tol; max_s = ARRIVE_MAX_S if max_s is None else max_s
+        t0 = time.perf_counter(); e = q - self.read()
+        while np.abs(e).max() > tol and time.perf_counter() - t0 < max_s:
+            if self.hold and self.hold():
+                time.sleep(0.05); continue
+            self._send(q + self.bias, self.grip)
+            time.sleep(1 / HZ)
+            qm = self.read(); self._guard(q, qm); e = q - qm
+        w = time.perf_counter() - t0
+        if w > 0.05:
+            print(f"  [{self.name}] arrival wait {w:.1f} s, still off {np.round(e, 1)}", flush=True)
+        return e
+
     def _recover(self, why):
         """USB serial dropout (live 15: the left adapter re-enumerated mid-run -> 'returned no data', then every read
         'Port is in use!' because the port lock stayed taken). Free the lock, reopen the same /dev path, carry on.
@@ -352,6 +380,8 @@ class Mover:
             self._bias_step(KI * e)
             self._send(q_to + self.bias, grip)
             time.sleep(1 / HZ)
+        if getattr(self, "arrive", False):
+            self.q = q_to; self.wait_arrival(q_to)
         e = q_to - self.read()
         print(f"  [{self.name}] move {d:.0f} deg in {T:.1f} s, final err {np.round(e, 1)} bias {np.round(self.bias, 1)} "
               f"peak load % {self.peak_report()}", flush=True)
@@ -839,7 +869,33 @@ def _ik_any(p, seed, axes):
     return best
 
 
-CARRY_DEG_S = 15.0         # carry speed with an object (~60 % of the 25 deg/s line speed; was the 40 deg/s big-move speed)
+# FAST TRAVEL (user 28 Nov ~11:00: "speed the arm up by a lot, slow ONLY while grasping and dropping"). Opt-in
+# CHAND_FAST_TRAVEL=1 (launcher checkbox 'FAST travel'): empty-arm travel starts at 120 deg/s (mission SPEED_START),
+# carry 15 -> 40 (x descend 35/25 = 56 deg/s fastest joint, was 21 = the 9.6 s swings), park/fold home at travel speed.
+# UNCHANGED: approach-line descend, close, lift, down into the bin, release, up out, shoulder-up retreat (cap 30),
+# every nudge/push line, the 5 deg/tick LeRobot clip and the guard. A carry loss drops carry back to 15 (mission).
+# Speed levels (user 28 Nov: launcher radio normal / fast / faster / fastest), CHAND_SPEED_LEVEL; CHAND_FAST_TRAVEL=1 = fast.
+#   level      travel ramp start -> max (deg/s, mission.py)   carry base (x 35/25, cap 100)   travel clip (deg/tick)
+#   normal     60 -> 150 (old)                                 15 (= 21 deg/s, old)            5 (old)
+#   fast       120 -> 180                                      40 (= 56)                       5
+#   faster     150 -> 200                                      55 (= 77)                       10
+#   fastest    180 -> 220                                      70 (= 98)                       15
+# Grasp + drop lines are the SAME at every level and always keep the 5 deg/tick clip.
+# 11:05 run (fastest, clip 5 everywhere): LeRobot clips every target to present +-5 deg, so the servos really moved only
+# ~30-40 deg/s; moves 'ended' with the arm 40-140 deg behind (6164 clamp warnings), wrist photos were taken mid-motion
+# and 4/6 closes were on air. Fix: a bigger clip ONLY in high travel/carry phases (mission step), and ARRIVE: a travel
+# move is not over until the arm is really within ARRIVE_TOL_DEG of the target (max ARRIVE_MAX_S).
+SPEED_LEVELS = {"normal": (60.0, 150.0, 15.0, 5.0), "fast": (120.0, 180.0, 40.0, 5.0), "faster": (150.0, 200.0, 55.0, 10.0),
+                "fastest": (180.0, 220.0, 70.0, 15.0)}
+SPEED_LEVEL = os.environ.get("CHAND_SPEED_LEVEL") or ("fast" if os.environ.get("CHAND_FAST_TRAVEL") == "1" else "normal")
+SPEED_LEVEL = SPEED_LEVEL if SPEED_LEVEL in SPEED_LEVELS else "normal"
+FAST_TRAVEL = SPEED_LEVEL != "normal"
+CARRY_DEG_S_SLOW = 15.0
+TRAVEL_CLIP_DEG = SPEED_LEVELS[SPEED_LEVEL][3]
+CARRY_CLIP_DEG = min(TRAVEL_CLIP_DEG, 10.0)    # holding an object: never more than 10 deg/tick
+BASE_CLIP_DEG = 5.0                            # two_arm.MAX_REL: grasp, drop, near-table, nudge/push, everything else
+ARRIVE_TOL_DEG, ARRIVE_MAX_S = 3.0, 3.0
+CARRY_DEG_S = SPEED_LEVELS[SPEED_LEVEL][2]         # carry speed with an object (~60 % of the 25 deg/s line speed; was the 40 deg/s big-move speed)
 LARGE_CLEAR_MM = 30.0      # extra carry height for large objects (a 45 mm cube hangs ~40 mm below the tip)
 
 
@@ -1080,12 +1136,12 @@ def go_home_safe(mv, rest_q, calib, step=lambda n: None, park=False):
             P = fold_path(mv.q, qp, calib)
             if P is not None:
                 step("park: straight retraction")
-                mv.follow(P, peak_deg_s=30); mv.move(qp, settle_s=0.2)
+                mv.follow(P, peak_deg_s=None if FAST_TRAVEL else 30); mv.move(qp, settle_s=0.2)   # high, straight line
                 return
     P = fold_path(mv.q, rest_q, calib)
     if P is not None:
         step("home: fold back (straight line)")
-        mv.follow(P, peak_deg_s=30)
+        mv.follow(P, peak_deg_s=None if FAST_TRAVEL else 30)
         mv.move(np.asarray(rest_q, float), settle_s=0.3)
         return
     _go_home_lift_first(mv, rest_q, calib, step)
@@ -1409,6 +1465,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         place(mv, plan)
     elif held:
         step("carry");  mv.follow(plan["carry"][1:], peak_deg_s=CARRY_DEG_S)   # holding an object: slower swing
+        if FAST_TRAVEL:
+            mv.wait_arrival()                         # really above the bin before the slow descent starts
         if rebin is not None and "bin_xy" in plan:
             new = rebin(plan)
             if new is not None:                       # the judge moved the bin: re-aim from where we are

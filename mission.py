@@ -522,6 +522,8 @@ ORIENT_TOL_DEG = 15.0 if __import__("os").environ.get("CHAND_PICK_RULES") == "1"
 BIN_KEEP_PX = 20                                                        # jaws stay this far from every bin outline (px)   # user 07:15: just grab it
 SPEED_RAMP = __import__("os").environ.get("CHAND_SPEED_RAMP") == "1"      # user 07:05: start at 60 deg/s travel, +20 per
 SPEED_START, SPEED_STEP_UP, SPEED_STEP_DOWN, SPEED_MAX = 60.0, 20.0, 30.0, 150.0   # carried delivery, -30 on a carry loss
+if execute.FAST_TRAVEL:                                                 # user 28 Nov: launcher speed level (execute.SPEED_LEVELS)
+    SPEED_START, SPEED_MAX = execute.SPEED_LEVELS[execute.SPEED_LEVEL][:2]   # ramp floor = start, +20 per delivery
 BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
 BIN_MEM = {}                                                            # last-seen position, never freeze
 FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first
@@ -773,9 +775,9 @@ def g1_main():
     # user: the 3 most similar demos (shape, size, position) are tries 1-3. Arms without demos keep the predictor.
     import grasp_brain
     BRAIN = grasp_brain.GraspBrain()
-    if SPEED_RAMP:
+    if SPEED_RAMP or execute.FAST_TRAVEL:
         execute.TRAVEL_DEG_S = SPEED_START
-    print(f"grasp brain: {len(BRAIN.tries)} tries in memory | TEST LEVEL {LEVEL} ALONG_NUDGE {ALONG_NUDGE} | SPEED_RAMP {SPEED_RAMP} start {execute.TRAVEL_DEG_S or 'tune.json'} | VLM {perceive.VLM_URL} fast {perceive.FAST_URL}",
+    print(f"grasp brain: {len(BRAIN.tries)} tries in memory | SPEED LEVEL {execute.SPEED_LEVEL} carry {execute.CARRY_DEG_S:.0f} | TEST LEVEL {LEVEL} ALONG_NUDGE {ALONG_NUDGE} | SPEED_RAMP {SPEED_RAMP} start {execute.TRAVEL_DEG_S or 'tune.json'} | VLM {perceive.VLM_URL} fast {perceive.FAST_URL}",
           flush=True)
     autocal.banner(lambda m_: print(m_, flush=True))   # profile (competition freeze?) + calibration fingerprints
     DEMOS = {}
@@ -1190,6 +1192,8 @@ def g1_main():
     st = {"pause": "--autostart" not in ARGS, "quit": False}       # --autostart only for --dry tests
     max_s = float(ARGS[ARGS.index("--max-s") + 1]) if "--max-s" in ARGS else 1e9
     max_jobs = int(ARGS[ARGS.index("--max-jobs") + 1]) if ros_round and "--max-jobs" in ARGS else 0
+    MAX_PER_ARM = int(__import__("os").environ.get("CHAND_MAX_JOBS_PER_ARM") or 0)   # 11:15 test: 1 pick per arm
+    n_jobs = lambda a_: sum(1 for r_ in info["log"] if r_.get("arm") == a_)
     def key(e):
         if e.char == " ": st["pause"] = not st["pause"]
         if e.char and e.char.lower() == "q": st["quit"] = True; st["pause"] = False
@@ -1363,8 +1367,14 @@ def g1_main():
                 if st["quit"]:
                     return                           # review 28 Nov: never move, then release a lock the other arm holds
         try:
-            execute.go_home_safe(mv, arms[a]["rest"], cal[a], step=lambda n: arms[a].update(status=n), park=True)
+            def hstep(n):                            # speed test: travel clip only for the high retraction / fold
+                arms[a].update(status=n)
+                hi_ = n.startswith(("park:", "home: fold", "home: high"))
+                mv.set_clip(execute.TRAVEL_CLIP_DEG if hi_ else execute.BASE_CLIP_DEG)
+                mv.arrive = execute.FAST_TRAVEL and hi_
+            execute.go_home_safe(mv, arms[a]["rest"], cal[a], step=hstep, park=True)
         finally:
+            mv.set_clip(execute.BASE_CLIP_DEG); mv.arrive = False
             if near:
                 try: ZONE.release()
                 except RuntimeError: pass
@@ -1555,6 +1565,16 @@ def g1_main():
                 info["idle_why"][a] = fails
                 print(f"  [{a}] IDLE - cannot plan: " + "; ".join(f"{live_[t]}: {e}" for t, e in fails), flush=True)
                 viz.text(f"{a} idle: " + "; ".join(f"{live_[t]}: {e}" for t, e in fails)[:200])
+            # 11:05 run: the left arm stood idle 70 s with nothing printed -> say which filter kept it out (every 10 s)
+            if arms[a]["job"] is None and time.time() - info.setdefault("idle_tally_t", {}).get(a, 0) > 10:
+                info["idle_tally_t"][a] = time.time()
+                own_ = [o_ for o_ in objs if side(a, o_["u"], o_["v"]) >= 0]
+                why_ = {"own side": len(own_), "not eligible (tries/no bin)": sum(not eligible(o_, allow_hard) for o_ in own_),
+                        "stale view >1.5 s": sum(ros_round and time.time() - o_.get("seen", 0) > 1.5 for o_ in own_),
+                        "bad bins": sorted(arms[a]["bad_bins"]), "plans pending": sum(1 for k_ in plan_futs if k_[0] == a),
+                        "planned ok": sum(1 for k_, v_ in plans.items() if k_[0] == a and v_[0] is not None),
+                        "claimed by other": len(other)}
+                print(f"  [{a}] IDLE (no candidate): {why_}", flush=True)
         if ISOLATED_FIRST:
             # Prefer fewer nearby objects; retain the existing score as the tiebreaker.
             def candidate_order(candidate):
@@ -1719,6 +1739,12 @@ def g1_main():
                         mv.cap = (execute.SLOW_CAP_DEG_S if name in ("descend", "lift", "drop", "release", "open")
                                   or name.startswith("close") or name.startswith("down into")     # review: the bin descent
                                   else execute.CARRY_CAP_DEG_S if name == "carry" else None)
+                        # 11:15 speed test: bigger LeRobot clip ONLY for the high travel / carry phases, 5 everywhere
+                        # else; travel moves wait until the arm has really arrived (wrist photos never mid-motion)
+                        travel_ = name in ("approach", "home")
+                        mv.set_clip(execute.TRAVEL_CLIP_DEG if travel_ else execute.CARRY_CLIP_DEG if name == "carry"
+                                    else execute.BASE_CLIP_DEG)
+                        mv.arrive = execute.FAST_TRAVEL and travel_
                         if check_events and not ros_round:          # test matrix: advisory checker input only
                             ros.event("phase", arm=a, phase=name, object=o["id"], bin=dest, style=rock.get("style"))
                             if name == "carry" and not DRY:
@@ -2088,6 +2114,9 @@ def g1_main():
                     execute.TRAVEL_DEG_S = min(SPEED_MAX, sp_ + SPEED_STEP_UP)
                 elif res.get("held") and not (res.get("at_drop") or {}).get("held", False):
                     execute.TRAVEL_DEG_S = max(SPEED_START, sp_ - SPEED_STEP_DOWN)   # lost on the way: slower
+                    if execute.CARRY_DEG_S != execute.CARRY_DEG_S_SLOW:    # FAST_TRAVEL: dropped while carrying ->
+                        execute.CARRY_DEG_S = execute.CARRY_DEG_S_SLOW     # carry slow again for the rest of the run
+                        print("  FAST TRAVEL: object lost during carry -> carry back to the slow 15", flush=True)
                 if execute.TRAVEL_DEG_S != sp_:
                     print(f"  SPEED RAMP: travel {sp_:.0f} -> {execute.TRAVEL_DEG_S:.0f} deg/s ({'carried to the bin' if ok else 'lost during carry'})", flush=True)
             if ros_round and not DRY and not rock.get("handoff"):
@@ -2465,6 +2494,9 @@ def g1_main():
             ui()
             if time.time() - info["t0"] > max_s or (max_jobs and len(info["log"]) >= max_jobs):
                 break
+            if MAX_PER_ARM and all(n_jobs(a_) >= MAX_PER_ARM and arms[a_]["job"] is None for a_ in names):
+                print(f"  TEST LIMIT: {MAX_PER_ARM} pick(s) per arm done -> round ends", flush=True)
+                break
             if st["pause"]:
                 time.sleep(0.05); continue
             objs, bins = world.snapshot()
@@ -2476,6 +2508,11 @@ def g1_main():
             for a in names:
                 if arms[a]["job"] is not None:
                     choose(a, objs, bins)              # busy: keep its next plans coming
+                    continue
+                if MAX_PER_ARM and n_jobs(a) >= MAX_PER_ARM:
+                    if not arms[a]["at_rest"]:
+                        go_rest(a)
+                    arms[a]["status"] = f"done ({MAX_PER_ARM} test pick)"
                     continue
                 if info["assist"] not in (None, a) or info["assist_req"] not in (None, a):
                     if not arms[a]["at_rest"]:

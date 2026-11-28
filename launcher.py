@@ -75,6 +75,8 @@ def clean_env(base=None):
     return env
 
 
+ONE_PICK = {"value": False}    # GUI checkbox '1 pick per arm (test)' (CHAND_MAX_JOBS_PER_ARM=1)
+SPEED = {"value": "fast"}       # GUI speed radio normal/fast/faster/fastest (CHAND_SPEED_LEVEL): grasp + drop stay slow
 DECLUSTER = {"value": False}     # GUI checkbox 'break clusters first' (CHAND_DECLUSTER=1), read by g1_env
 
 
@@ -87,6 +89,9 @@ def g1_env(rnd, top_share, profile=True, ros=False, base=None):
     env.update(OFFLINE, CHAND_TOP_SHARE=f"{top_share:.2f}", PYTHONUNBUFFERED="1", CHAND_ROUND=str(rnd))
     if DECLUSTER["value"]:                           # user 10:25: cluttered table -> break clusters first
         env.update(CHAND_DECLUSTER="1", CHAND_DECLUSTER_ORDER="staged")
+    if ONE_PICK["value"]:
+        env["CHAND_MAX_JOBS_PER_ARM"] = "1"
+    env["CHAND_SPEED_LEVEL"] = SPEED["value"]        # user 28 Nov: travel / carry / home speed level (execute.SPEED_LEVELS)
     env["CHAND_ROS_SHAPE_VLM"] = "1"                # R2/3: routing by shape; R1 (user 10:40): shape only picks the GRASP
                                                     # style (a standing cylinder from the side), routing stays colour
     if not ros:                                      # = round_server's worker env
@@ -237,6 +242,14 @@ class App:
         tk.Checkbutton(opt, text="break clusters first", variable=self.declust, font=f,
                        command=lambda: DECLUSTER.update(value=bool(self.declust.get()))).pack(side="left", padx=6)
         tk.Checkbutton(opt, text="golden slow speed", variable=self.slow, font=f).pack(side="left")
+        self.speed = tk.StringVar(value=SPEED["value"])
+        tk.Label(opt, text="  Speed (grasp/drop always slow):", font=f).pack(side="left")
+        for v in ("normal", "fast", "faster", "fastest"):
+            tk.Radiobutton(opt, text=v, variable=self.speed, value=v, font=f,
+                           command=lambda: SPEED.update(value=self.speed.get())).pack(side="left")
+        self.one = tk.BooleanVar(value=False)
+        tk.Checkbutton(opt, text="1 pick per arm (test)", variable=self.one, font=f,
+                       command=lambda: ONE_PICK.update(value=bool(self.one.get()))).pack(side="left", padx=6)
         tk.Checkbutton(opt, text="COMPETITION freeze (G2/Final; G1 always)", variable=self.comp, font=f).pack(side="left")
         tk.Label(opt, text="top-grasp share (G2/Final only; Game 1 picks by shape)", font=f).pack(side="left")
         tk.Scale(opt, variable=self.top, from_=0.0, to=1.0, resolution=0.05, orient="horizontal", length=120).pack(side="left")
@@ -378,7 +391,7 @@ class App:
         try:
             self.say(f"\n===== {g[1].replace(chr(10), ' — ')}   runtime {r['mode'].upper()}   arms {r['arms']}"
                      f"{'   DRY' if r['dry'] else ''}   profile {'28 Nov' if self.profile.get() else 'OFF'}   "
-                     f"top share {self.top.get():.2f}   {'slow' if self.slow.get() else 'normal'} speed")
+                     f"top share {self.top.get():.2f}   {'slow' if self.slow.get() else 'normal'} speed, level {SPEED['value']}")
             if g[3] and not self.ensure_vlm():
                 return
             if self.abort.is_set():
