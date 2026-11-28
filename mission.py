@@ -567,6 +567,12 @@ ALONG_TARGET = -0.15                                                        # mi
 # The close decision itself stays the old one (no regression): servo only moves the jaws toward the better spot.
 SERVO = __import__("os").environ.get("CHAND_SERVO", "1") != "0"
 HIGH_SIDE_RETRY = __import__("os").environ.get("CHAND_HIGH_SIDE_RETRY", "1") != "0"   # 17:35 user: prism/dodeca top failed -> side next, not the back
+# 17:55 user: crowded (objects on all sides) -> search EVERY stable wrist angle for a clear finger slot (not only the best
+# 2 = vertical_1/2; 78 "crowded: no permitted grasp style" skips 13-17 h); a LYING pentagonal prism (rectangle outline) is
+# gripped on its two flat pentagon END faces (along its length), not across the slanted side faces
+BEST_GRASP = __import__("os").environ.get("CHAND_BEST_GRASP", "1") != "0"
+LYING_PRISM = __import__("os").environ.get("CHAND_LYING_PRISM", "1") != "0"
+LYING_PRISM_FILL = 0.85        # contour area / min-area-rectangle area: rectangle ~0.95, standing pentagon ~0.69
 RELOOK = __import__("os").environ.get("CHAND_RELOOK", "1") != "0"   # 17:30: closed on air -> re-open to 45 %, re-look + servo, close again in place (ROS)
 SERVO_WIN_E, SERVO_WIN_F, SERVO_WIN_W = 0.08, (-0.30, -0.05), 0.42
 SERVO_TGT_F = -0.17                 # middle of the window = the user's demos (along median ~ -0.17, w ~0.5)
@@ -891,8 +897,9 @@ def g1_main():
         A_ = np.vstack([np.asarray(c_["A_px_to_mm"], float), [0, 0, 1]])
         return np.linalg.solve(A_, p_)[:2]
 
-    def footprint_mm(a, o, style, close_dir=None):
-        """Where the gripper goes for this grasp style (arm mm, table height): polygons."""
+    def footprint_mm(a, o, style, close_dir=None, width_mm=None):
+        """Where the gripper goes for this grasp style (arm mm, table height): polygons. width_mm: the object's width
+        along close_dir for this grasp (17:55: lying prism gripped at its ends = its length), else the size default."""
         x_, y_ = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
         c_ = np.array([x_, y_]); u_ = c_ / max(1e-6, np.linalg.norm(c_)); t_ = np.array([-u_[1], u_[0]])
         def rect(cen, ax, half_len, half_wid):
@@ -902,7 +909,7 @@ def g1_main():
             L_ = APPROACH_CLEAR_MM[style]
             return [rect(c_ - u_ * (L_ / 2 - 8), u_, L_ / 2, JAW_SPAN_MM / 2)]
         n_ = np.asarray(close_dir if close_dir is not None else t_, float); n_ /= max(1e-6, np.linalg.norm(n_))
-        h_ = OBJ_W_MM.get(o["size"], 30.0) / 2 + 12.0  # the two fingertips land beside the object
+        h_ = (width_mm or OBJ_W_MM.get(o["size"], 30.0)) / 2 + 12.0  # the two fingertips land beside the object
         return [rect(c_ + s_ * h_ * n_, n_, 11.0, 14.0) for s_ in (-1, 1)]
 
     def _polys_hit(a, o, polys, objects=True):
@@ -956,11 +963,11 @@ def g1_main():
         print(f"  [{a}] {o['id']}: wide jaws would hit {[c[3] for c in cands]} -> normal opening", flush=True)
         return near[2], False
 
-    def approach_clear(a, o, style, close_dir=None):
+    def approach_clear(a, o, style, close_dir=None, width_mm=None):
         """(clear?, what it would hit): the style's footprint vs every OTHER object and bin in the top view."""
         objs_, bins_ = world.snapshot()
         fp = np.zeros((480, 640), np.uint8)
-        for poly in footprint_mm(a, o, style, close_dir):
+        for poly in footprint_mm(a, o, style, close_dir, width_mm):
             cv2.fillPoly(fp, [np.round([mm_to_px(a, q) for q in poly]).astype(np.int32)], 1)
         for o2 in ([] if IGNORE_NEIGHBOURS else objs_):   # user 07:15: neighbours may be touched; bins never
             if o2.get("tid") == o.get("tid") or o2.get("contour") is None:
@@ -976,11 +983,11 @@ def g1_main():
                 return False, f"{cb} bin"
         return True, None
 
-    def overlap_of(a, o, style, close_dir=None):
+    def overlap_of(a, o, style, close_dir=None, width_mm=None):
         """(pixels of other objects, pixels INSIDE a bin outline) under the style's footprint (crowded ranking)."""
         objs_, bins_ = world.snapshot()
         fp = np.zeros((480, 640), np.uint8)
-        for poly in footprint_mm(a, o, style, close_dir):
+        for poly in footprint_mm(a, o, style, close_dir, width_mm):
             cv2.fillPoly(fp, [np.round([mm_to_px(a, q) for q in poly]).astype(np.int32)], 1)
         ob = 0
         for o2 in objs_:
@@ -993,6 +1000,47 @@ def g1_main():
             m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(bn_["contour"], np.int32)], -1, 1, -1)
             bn += int((m2 & fp).sum())
         return ob, bn
+
+    def ext_grasps(a, o):
+        """Grasp candidates that fit the jaws. 17:55 (BEST_GRASP): + every other STABLE wrist angle (score >= 60 % of the
+        best) so a crowded object can be taken through a gap; LYING_PRISM: rectangle-like prism outline -> the grasp
+        across its LENGTH (jaws on the flat pentagon ends) goes first, if it fits the jaws."""
+        A2_ = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
+        wmm = lambda g: float(np.linalg.norm(A2_ @ (np.array(g["close_dir_px"]) * g["width_px"])))
+        base = [dict(g) for g in (o.get("grasps") or [])]
+        c_ = o.get("contour")
+        if (BEST_GRASP or LYING_PRISM) and c_ is not None:
+            try:
+                more = perceive.grasp_candidates(c_, top=8)
+            except Exception:
+                more = []
+            best_ = max([g["score"] for g in base + more] or [0.0])
+            for g in more:
+                if g["stable"] and g["score"] >= 0.6 * best_ and all(
+                        min(abs(g["angle_deg"] - b["angle_deg"]), 180 - abs(g["angle_deg"] - b["angle_deg"])) >= 10 for b in base):
+                    base.append(dict(g))
+        gs = [g for g in base if wmm(g) <= JAW_MAX_MM]
+        for g in gs:
+            g["width_mm"] = round(wmm(g), 1)
+        if LYING_PRISM and o.get("shape") == PRISM and c_ is not None and gs:
+            cc = np.asarray(c_, np.float32).reshape(-1, 1, 2); rr_ = cv2.minAreaRect(cc); (rw, rh) = rr_[1]
+            fill = float(cv2.contourArea(cc)) / max(1.0, rw * rh)
+            if fill >= LYING_PRISM_FILL and max(rw, rh) > 1.15 * min(rw, rh):
+                bp_ = cv2.boxPoints(rr_); ed_ = [bp_[(i + 1) % 4] - bp_[i] for i in range(4)]
+                lv_ = max(ed_, key=lambda v: float(np.hypot(*v)))           # the long side = the prism's length
+                la_ = float(np.degrees(np.arctan2(lv_[1], lv_[0]))) % 180.0
+                adiff = lambda g: min(abs(g["angle_deg"] - la_), 180.0 - abs(g["angle_deg"] - la_))
+                ends = [g for g in gs if g["stable"] and adiff(g) <= 15.0]   # closing ALONG the length (not the diagonal)
+                if ends:
+                    e_ = min(ends, key=adiff)                                # jaws on the two flat pentagon ends
+                    if e_["width_mm"] > 1.15 * min(g["width_mm"] for g in gs):
+                        e_["lying_ends"] = True
+                        gs = [e_] + [g for g in gs if g is not e_]
+                        if info.setdefault("lying_said", {}).get(o["tid"]) is None:
+                            info["lying_said"][o["tid"]] = True
+                            print(f"  [{a}] {o['id']}: LYING prism (fill {fill:.2f}) -> jaws on the pentagon ENDS, "
+                                  f"{e_['width_mm']:.0f} mm across, angle {e_['angle_deg']} deg", flush=True)
+        return gs
 
     def g_rock(a, o):
         """Rock for the planner from the grasp predictor (perceive.grasp_candidates): try #k = number of failed tries
@@ -1015,23 +1063,67 @@ def g1_main():
             # CLEARANCE (user 2026-11-23: "a lower-angle grasp might hit other objects"): drop every style whose
             # gripper footprint in the top view overlaps another object or a bin; none clear -> a failed try
             A2_ = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
-            gs_ = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2_ @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
+            gs_ = ext_grasps(a, o) if (BEST_GRASP or LYING_PRISM) else \
+                [g for g in (o.get("grasps") or []) if np.linalg.norm(A2_ @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
+            info.setdefault("gs_pick", {})[key_] = gs_
+            vk_ = {"vertical_1": 0, "vertical_2": 1}
+            wd_ = lambda k: gs_[k].get("width_mm") if len(gs_) > k else None
             def cd_(k):
                 if len(gs_) > k:
                     n_ = A2_ @ np.array(gs_[k]["close_dir_px"]); return n_ / max(1e-6, np.linalg.norm(n_))
                 return None
             blocked = {}
             for st in grasp_brain.STYLES:
-                ok_, hit_ = approach_clear(a, o, st, cd_(1 if st == "vertical_2" else 0) if st.startswith("vertical") else None)
+                ok_, hit_ = (approach_clear(a, o, st, cd_(vk_[st]), wd_(vk_[st])) if st.startswith("vertical")
+                             else approach_clear(a, o, st, None))
                 if not ok_:
                     blocked[st] = hit_
+            if BEST_GRASP and len(gs_) > 2:                      # 17:55: try the other stable wrist angles for a clear gap
+                for st in ("vertical_1", "vertical_2"):
+                    if st not in blocked:
+                        continue
+                    for k in range(2, len(gs_)):
+                        if k in vk_.values():
+                            continue
+                        if approach_clear(a, o, st, cd_(k), wd_(k))[0]:
+                            print(f"  [{a}] {o['id']}: {st} blocked ({blocked[st]}) -> clear wrist angle {gs_[k]['angle_deg']} deg "
+                                  f"(candidate {k + 1}/{len(gs_)})", flush=True)
+                            vk_[st] = k; blocked.pop(st); break
+            if BEST_GRASP and "vertical_1" not in blocked and gs_:
+                # 17:55 user ('objects on all sides'): neighbours never BLOCK (CHAND_IGNORE_NEIGHBOURS) but they decide the
+                # wrist angle: the stable top angle whose fingers overlap neighbours least (lying-prism ends kept unless they
+                # overlap and another angle is clear); every top angle overlaps + the side corridor is clear -> side first
+                ovs_ = {k: overlap_of(a, o, "vertical_1", cd_(k), wd_(k)) for k in range(len(gs_))}
+                ok_k = [k for k, (ob_, bn_) in ovs_.items() if bn_ == 0]
+                k0 = vk_["vertical_1"]
+                if ok_k and ovs_[k0][0] > 0:
+                    kb = min(ok_k, key=lambda k: (ovs_[k][0], k))
+                    if ovs_[kb][0] < ovs_[k0][0] and not (gs_[k0].get("lying_ends") and ovs_[kb][0] > 0):
+                        print(f"  [{a}] {o['id']}: neighbours under the fingers at {gs_[k0]['angle_deg']} deg ({ovs_[k0][0]} px) -> "
+                              f"wrist angle {gs_[kb]['angle_deg']} deg ({ovs_[kb][0]} px)", flush=True)
+                        if vk_.get("vertical_2") == kb:
+                            vk_["vertical_2"] = k0
+                        vk_["vertical_1"] = kb
+                top_min_ = min([ovs_[k][0] for k in ok_k] or [0])
+                side_ok_ = [st for st in ("tilted", "low_side") if st not in blocked and overlap_of(a, o, st, None) == (0, 0)]
+                if top_min_ > 0 and side_ok_:
+                    info.setdefault("side_first", {})[key_] = side_ok_
+                    print(f"  [{a}] {o['id']}: every top angle touches a neighbour (min {top_min_} px), side corridor clear "
+                          f"-> {side_ok_[0]} first", flush=True)
+            info.setdefault("vk_pick", {})[key_] = dict(vk_)
             if blocked:
                 print(f"  [{a}] {o['id']}: styles blocked {blocked}", flush=True)
             if len(blocked) == len(grasp_brain.STYLES) and PICK_RULES:
                 # user 07:35: crowded -> still grab, with the style that has the best chance (least footprint overlap);
                 # never a style whose jaws would go INTO a bin outline
-                ov_ = {st: overlap_of(a, o, st, cd_(1 if st == "vertical_2" else 0) if st.startswith("vertical") else None)
+                ov_ = {st: (overlap_of(a, o, st, cd_(vk_[st]), wd_(vk_[st])) if st.startswith("vertical") else overlap_of(a, o, st, None))
                        for st in grasp_brain.STYLES}
+                if BEST_GRASP:                                   # 17:55: least-overlap TOP angle among all stable ones
+                    for k in range(len(gs_)):
+                        ob_k = overlap_of(a, o, "vertical_1", cd_(k), wd_(k))
+                        if ob_k[1] == 0 and (ov_["vertical_1"][1] > 0 or ob_k[0] < ov_["vertical_1"][0]):
+                            ov_["vertical_1"] = ob_k; vk_["vertical_1"] = k
+                    info["vk_pick"][key_] = dict(vk_)
                 ok_st = [st for st, (ob_, bn_) in ov_.items() if bn_ == 0]
                 if ok_st:
                     best_ = min(ok_st, key=lambda st: ov_[st][0])
@@ -1049,6 +1141,9 @@ def g1_main():
                            and (style != "low_side" or r_o <= LOW_SIDE_MAX_R_MM)]
                 if SHAPE_STYLE:                                  # tests 28 Nov: shape rule in ROS too (cylinder -> side)
                     pref_ = shape_styles(o.get("shape"), allowed, _lying(o))
+                    sf_ = info.get("side_first", {}).get(key_) if BEST_GRASP else None
+                    if sf_:                                      # 17:55: crowded on top, clear from the side
+                        pref_ = [st for st in sf_ if st in pref_] + [st for st in pref_ if st not in sf_]
                     tried_ = info["styles"].get(o["tid"], {})
                     if PICK_RULES and n_f == 1 and pref_:        # user 07:25: 2nd try = the other family (side <-> top)
                         fam_ = (lambda st: st.startswith("vertical"))
@@ -1082,8 +1177,14 @@ def g1_main():
             rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
             return rock
         A2 = np.asarray(cal[a]["A_px_to_mm"], float)[:, :2]
-        gs = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
+        n_f_ = info["failed"].get(o["tid"], 0); kk_ = (a, o["tid"], n_f_)
+        gs = info.get("gs_pick", {}).get(kk_) if (BEST_GRASP or LYING_PRISM) else None
+        if gs is None:
+            gs = [g for g in (o.get("grasps") or []) if np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])) <= JAW_MAX_MM]
         k = (1 if style == "vertical_2" and len(gs) > 1 else 0) if gs else -1
+        vk_ = info.get("vk_pick", {}).get(kk_)
+        if vk_ and gs and style in vk_ and vk_[style] < len(gs):
+            k = vk_[style]                                       # 17:55: the clear (or lying-prism ends) wrist angle
         rock = {"shape": o.get("shape"), "id": o["id"], "grasp_rank": k, "style": style, "size": o["size"]}
         if k < 0:
             rock["x_mm"], rock["y_mm"] = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0))
@@ -1091,7 +1192,10 @@ def g1_main():
         g = gs[k]
         rock["x_mm"], rock["y_mm"] = to_mm(a, g["u"], g["v"], OBJ_TOP_MM.get(o["size"], 30.0))
         n = A2 @ np.array(g["close_dir_px"]); rock["width_mm"] = float(np.linalg.norm(A2 @ (np.array(g["close_dir_px"]) * g["width_px"])))
-        rock["grasp"] = {kk: g[kk] for kk in ("angle_deg", "score", "stable")} | {"round": g.get("round", False), "style": style}
+        rock["grasp"] = {kk: g[kk] for kk in ("angle_deg", "score", "stable")} | {"round": g.get("round", False), "style": style,
+                                                                                    "lying_ends": bool(g.get("lying_ends")), "cand": k}
+        if g.get("lying_ends"):
+            rock["open_pct"] = max(float(rock.get("open_pct") or 0.0), execute.G1_OPEN_LARGE)   # length between the jaws: open wide
         # (tried 2026-11-22: 'cylinder + aspect < 1.5 = standing' -> standing small 1.46-1.56 vs lying large 1.50:
         #  the top view cannot tell them apart; across the narrow width is right for both, so no special case)
         if ros_round or not rock["grasp"]["round"]:   # round outline (standing cylinder): every angle is equal -> keep the natural
@@ -2638,6 +2742,17 @@ def g1_main():
         log_ = rec.setdefault("servo", [])
         sc = arms[a].setdefault("servo_scale", {"e": 1.0, "f": 1.0})      # measured: real response / predicted, per arm
         down_mm, down_ok, base_ = 0.0, True, None
+        # 17:35 (live 17:18 left t26: step 1 took f +0.55 -> +0.03 = old 'ON', step 2 read +0.44 (w 0.53 -> 0.72 = a bad
+        # look), the sign flipped on that ONE reading and 3 more steps wandered off -> skipped): remember the BEST pose
+        # (old-ON first, then distance to the window); a step that makes it clearly worse -> back to the best pose, stop.
+        # A sign flips only after 2 wrong-way readings in a row.
+        def dist_(z):
+            if "f" not in z:
+                return 9.0
+            return (0.0 if z.get("ok") else 1.0) + max(0.0, abs(z["e"]) - SERVO_WIN_E) * 4 + max(0.0, SERVO_WIN_F[0] - z["f"], z["f"] - SERVO_WIN_F[1]) * 2 \
+                + max(0.0, SERVO_WIN_W - z["w"]) * 2
+        best_ = (dist_(z_), np.asarray(mv.q, float).copy(), z_)
+        confirmed_ = {"e": False, "f": False}       # this axis already moved the RIGHT way in this grasp
         for k in range(SERVO_STEPS):
             if "f" not in z_ or in_win(z_):
                 break
@@ -2681,6 +2796,7 @@ def g1_main():
             w_img = cam.fresh(f"{a}_wrist", settle_frames=1)
             z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_servo{k + 1}.jpg")
             rec["zone"].append(z_)
+            flipped_now = False
             if horiz and "f" in z_:                              # measure: how far did the image move vs predicted?
                 for ax, cmd in (("e", e_mm), ("f", f_mm)):
                     if abs(cmd) < 1.0:
@@ -2688,16 +2804,33 @@ def g1_main():
                     pred_d = cmd * sc[ax] / mm_per_gap                     # gap units this step should have removed
                     real_d = (z0[ax] - z_[ax])                             # gap units it actually removed
                     ratio = real_d / pred_d * sc[ax] if abs(pred_d) > 1e-6 else sc[ax]
-                    if ratio < -0.2 and abs(real_d) > 0.04 and ax == "f":                        # went the wrong way along: flip this arm's sign
-                        arms[a]["along_sign"] = -sg; ratio = -ratio
+                    wrong_now = ratio < -0.2 and abs(real_d) > 0.04
+                    if ratio > 0.2 and abs(real_d) > 0.04:
+                        confirmed_[ax] = True
+                    if wrong_now and confirmed_[ax]:
+                        continue                         # this axis already worked this grasp: a bad LOOK, not a sign
+                    if wrong_now and ax == "f":                             # wrong way along: flip this arm's sign
+                        arms[a]["along_sign"] = -sg; ratio = -ratio; flipped_now = True
                         print(f"  [{a}] servo: along went the wrong way -> sign flipped for this arm", flush=True)
-                    if ratio < -0.2 and abs(real_d) > 0.04 and ax == "e":
-                        arms[a]["servo_e_sign"] = -arms[a]["servo_e_sign"]; ratio = -ratio
+                    if wrong_now and ax == "e":
+                        arms[a]["servo_e_sign"] = -arms[a]["servo_e_sign"]; ratio = -ratio; flipped_now = True
                         print(f"  [{a}] servo: across went the wrong way -> grip side flipped for this arm", flush=True)
                     sc[ax] = float(np.clip(0.5 * sc[ax] + 0.5 * ratio, 0.4, 2.5))
             log_.append({"k": k, "move": what, "zone": {kk: z_.get(kk) for kk in ("e", "f", "w")}, "scale": dict(sc)})
             print(f"  [{a}] servo {k + 1}: {what} -> {z_.get('why')}"
                   + (f" (e {z_['e']:+.2f} f {z_['f']:+.2f} w {z_['w']:.2f})" if "f" in z_ else ""), flush=True)
+            d_now = dist_(z_)
+            if d_now < best_[0] - 1e-6:
+                best_ = (d_now, np.asarray(mv.q, float).copy(), z_)
+            elif d_now > best_[0] + 0.3:                              # clearly worse than the best pose seen
+                if flipped_now and not DRY:                           # it was the sign: back to the best pose, go on
+                    mv.move(best_[1], settle_s=0.3); z_ = best_[2]
+                    continue
+                break                                                 # a bad look on a confirmed axis: stop here
+        if dist_(z_) > best_[0] + 1e-6 and not DRY:                    # end at the BEST pose seen (never worse than the start)
+            mv.move(best_[1], settle_s=0.3); z_ = best_[2]
+            log_.append({"back_to_best": {kk: z_.get(kk) for kk in ("e", "f", "w")}})
+            print(f"  [{a}] servo: back to the best pose ({z_.get('why')})", flush=True)
         ok_ = in_win(z_)
         rec["servo_in_window"] = ok_
         print(f"  [{a}] servo: {'IN the demo window' if ok_ else 'not in the window -> old rule decides'}"

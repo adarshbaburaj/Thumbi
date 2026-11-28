@@ -31,14 +31,15 @@ VLM_WAIT_S = 240.0
 CAMS = {"top": "4.2", "right wrist": "4.1.3", "left wrist": "4.1.4"}
 ARM_PORTS = {"right": "/dev/ttyFollowerRight", "left": "/dev/ttyFollowerLeft"}
 #        key        button text                                  rulebook limit (s)   needs VLM
-GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 300, True),       # colour routing; VLM shapes pick the grasp style
-         ("g1r2", "GAME 1 · Round 2\nShape sort", 300, True),
-         ("g1r3", "GAME 1 · Round 3\nDynamic sort (moving bins)", 300, True),
+GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 420, True),       # colour routing; VLM shapes pick the grasp style
+         ("g1r2", "GAME 1 · Round 2\nShape sort", 420, True),
+         ("g1r3", "GAME 1 · Round 3\nDynamic sort (moving bins)", 420, True),
          ("g2fold", "GAME 2 · Round 2\nFolding (scoop, both arms)", 300, False),
          ("final", "FINAL\nTower stacking (from the top)", 900, False)]
-G1_MAX_S = 300
+G1_MAX_S = 420                  # 17:55 user: 7 min rounds (the stop button ends it earlier)
 # 28 Nov competition profile = the switch set of today's live runs (/tmp/ros_fj_env.sh). Offline: no cloud, no wifi.
-PROFILE = dict(
+PROFILE = dict(CHAND_MAX_ROUND_S="420",      # 17:55 user: round_server accepts 7 min goals
+
     DISPLAY=":0", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", ROS_LOCALHOST_ONLY="1", CHAND_TOP_SHARE="0.75",
     CHAND_LEVEL="smart", CHAND_SHAPE_STYLE="1", CHAND_TRY_CLOSE="1", CHAND_FRONT_FIRST="1",
     CHAND_BIN_FALLBACK="1", CHAND_SPEED_RAMP="1", CHAND_IGNORE_NEIGHBOURS="1", CHAND_NEAR_DROP="1",
