@@ -1565,8 +1565,8 @@ def g1_main():
                                           held=bool(h_[0]), pos=h_[1], load=h_[2], current=h_[3])
                         if ros_round:
                             ros.event("phase", arm=a, phase=name, object=o["id"], bin=dest, style=rock.get("style"))
-                            if name == "drop":
-                                verify_release()
+                            if name == "drop" and not rock.get("handoff") and not res_flags["returned"]:
+                                verify_release()       # user 09:22: a HANDOVER puts it on the table for the other arm (no bin)
                             if name == "carry":
                                 hold = mv.holding()
                                 rec["post_lift_hold"] = list(hold)
@@ -1919,7 +1919,7 @@ def g1_main():
                     execute.TRAVEL_DEG_S = max(SPEED_START, sp_ - SPEED_STEP_DOWN)   # lost on the way: slower
                 if execute.TRAVEL_DEG_S != sp_:
                     print(f"  SPEED RAMP: travel {sp_:.0f} -> {execute.TRAVEL_DEG_S:.0f} deg/s ({'carried to the bin' if ok else 'lost during carry'})", flush=True)
-            if ros_round and not DRY:
+            if ros_round and not DRY and not rock.get("handoff"):
                 ok = ok and rec.get("delivery_verified") is True
             if res_flags["returned"] and ok:                # wrong shape, its bin across the border: put back down
                 rec.update(result="put back (shape corrected)", grasps=res.get("grasps"))
