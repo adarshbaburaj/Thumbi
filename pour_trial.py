@@ -33,6 +33,7 @@ ap.add_argument("--build-library", action="store_true", help="no motion: solve t
 ap.add_argument("--look", action="store_true", help="LOOK ONLY: pouring arm to the stand-off pose in front of the cup, "
                 "wrist photos (centre, +-10 mm sideways, 1/3 in), back out, home. Jaws never close.")
 ap.add_argument("--look-tilt", type=float, default=60.0, help="tool tilt for --look (the live plan chose 60)")
+ap.add_argument("--plain-grasp", action="store_true", help="old open-loop Game 1 pick_place instead of the centred grasp")
 ap.add_argument("--bowl-h", type=float, default=50.0, help="bowl rim height above the table, mm (29 Nov user: 50; rulebook 80)")
 ap.add_argument("--bowl-d", type=float, default=100.0, help="bowl opening diameter, mm (29 Nov user: 10 cm; camera "
                 "outer ~106-116; the fit measures it and warns when they disagree)")
@@ -1238,6 +1239,157 @@ def look_mode(cup, cal, tz, skill, cam):
         except Exception: pass
 
 
+# ------------------------------------------------------------------------------------------------ 29 Nov centred grasp
+# Game 1's recipe (wrist-camera centring before closing: 88 % vs 35 %) for the grey cylinder side grasp.
+# Targets from the user's OWN successful teleop grasps (demo_015428, demo_014931, wrist frame at the moment of closing):
+# cylinder centre (xc - 320) / width = 0.33..0.40 (depth independent), width 220..235 px (= ~100 mm from the camera).
+# Look run 030118: +10 mm along the tool x (jaw) axis moves the cylinder +25 px in the wrist image.
+WR_CX = 320.0
+WR_TARGET_RATIO = 0.365
+WR_TARGET_W = 228.0
+WR_CENTRE_TOL_MM = 2.5
+WR_STEP_MAX_MM = 12.0
+WR_ADVANCE_STEP_MM = 8.0
+WR_ADVANCE_EXTRA_MM = 25.0      # never more than this past the planned grasp depth
+WR_TIP_MIN_Z = 12.0             # fingertip never lower than this over the table
+CUP_HELD_MIN_POS = 15.0         # gripper % after closing on the 50 mm cup: below = edge pinch / air (demos held ~27)
+
+
+def wrist_cylinder(img):
+    """Grey cylinder in the wrist image: biggest dark low-saturation blob (not pink, not a thin line). Returns
+    dict(xc, w, ratio=(xc-320)/w, mask) measured on the lower part of the visible body (near the grip height)."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV); S_, V = hsv[..., 1], hsv[..., 2]
+    pink = cv2.inRange(hsv, *perceive.PINK_HSV) > 0
+    dark = ((V < 120) & (S_ < 90) & ~pink).astype(np.uint8)
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(dark)
+    best = None
+    for i in range(1, n):
+        x, y, w, h, a = st[i]
+        if a < 3000 or w > 0.95 * img.shape[1] or h < 0.25 * img.shape[0]:
+            continue
+        if x <= 2 and w < 0.25 * img.shape[1]:                  # bowl rim cut by the left edge
+            continue
+        if best is None or a > best[0]:
+            best = (a, i)
+    if best is None:
+        return None
+    m = lab == best[1]; ys, xs = np.nonzero(m); y0, y1 = ys.min(), ys.max()
+    band = (ys > y0 + 0.55 * (y1 - y0)) & (ys < y0 + 0.9 * (y1 - y0))
+    rows = np.unique(ys[band])
+    if len(rows) < 5:
+        return None
+    L = np.array([xs[ys == r].min() for r in rows]); R = np.array([xs[ys == r].max() for r in rows])
+    xc = float((np.median(L) + np.median(R)) / 2); w = float(np.median(R - L))
+    return dict(xc=xc, w=w, ratio=(xc - WR_CX) / max(w, 1.0), mask=m)
+
+
+def centred_grasp(mv, plan, cam, arm, TZ, skill, say, quit_fn, gdir):
+    """Stand-off -> centre across the jaws -> advance (re-centring) until the cylinder is as big as in the user's
+    grasps -> open -> close (force cap) -> check the jaw position -> lift 30 mm straight up -> hold check.
+    Returns dict(ok, plan=actual {q_grasp, lift, descend}, log)."""
+    g_c = execute.CENTRE_OPEN if execute.CENTRE_OPEN > 0 else 45.0
+    g_open = max(skill["gripper"]["open"] + 8, JAW_OPEN_FOR_CUP + 8)
+    log = []
+    n_shot = [0]
+
+    def shot(tag, im, c):
+        n_shot[0] += 1
+        v = im.copy()
+        if c is not None:
+            v[c["mask"]] = (0.6 * v[c["mask"]] + (0, 0, 100)).astype(np.uint8)
+            cv2.line(v, (int(c["xc"]), 0), (int(c["xc"]), 479), (0, 0, 255), 2)
+        tx = int(WR_CX + WR_TARGET_RATIO * (c["w"] if c else WR_TARGET_W))
+        cv2.line(v, (tx, 0), (tx, 479), (0, 255, 0), 1)
+        cv2.putText(v, tag, (5, 20), 0, 0.6, (0, 0, 255), 2)
+        cv2.imwrite(str(gdir / f"{n_shot[0]:02d}_{tag}.jpg"), v)
+
+    def measure(tag):
+        mv.wait_arrival(tol=1.5, max_s=2.0); time.sleep(0.25)
+        im = cam.fresh(f"{arm}_wrist", settle_frames=2); c = wrist_cylinder(im); shot(tag, im, c)
+        return c
+
+    def move_tip(delta, axis, deg_s=10.0):
+        T = kin.fk(mv.q); a3 = T[:3, 3]; b3 = a3 + np.asarray(delta, float)
+        if b3[2] < TZ + WR_TIP_MIN_Z:
+            b3[2] = TZ + WR_TIP_MIN_Z
+        path, err = execute.line(a3, b3, mv.q, axis, step_mm=3)
+        if err > 4:
+            return False
+        mv.follow(np.vstack([mv.q, path]), grip=g_c, peak_deg_s=deg_s); return True
+
+    def centre(tag, n_it=4):
+        c = None
+        for it in range(n_it):
+            if quit_fn():
+                return None
+            c = measure(f"{tag}{it}")
+            if c is None:
+                log.append({"step": f"{tag}{it}", "note": "cylinder not seen"}); return None
+            e_mm = (c["ratio"] - WR_TARGET_RATIO) * A.cup_d
+            log.append({"step": f"{tag}{it}", "xc": round(c["xc"]), "w": round(c["w"]), "ratio": round(c["ratio"], 3), "e_mm": round(e_mm, 1)})
+            say(f"centring {tag}{it}: cylinder {e_mm:+.1f} mm across the jaws, width {c['w']:.0f} px")
+            if abs(e_mm) < WR_CENTRE_TOL_MM:
+                break
+            T = kin.fk(mv.q)
+            d = float(np.clip(-0.8 * e_mm, -WR_STEP_MAX_MM, WR_STEP_MAX_MM))      # +x(jaw axis) moves the image +x
+            if not move_tip(T[:3, 0] * d, T[:3, 2]):
+                log.append({"step": f"{tag}{it}", "note": "side step not reachable"}); break
+        return c
+
+    for attempt in (1, 2):
+        say(f"grasp attempt {attempt}: stand-off pose, jaws {g_c:.0f} %")
+        mv.move(plan["q_pre"], grip=g_c, settle_s=0.4)
+        q_start = mv.q.copy()
+        c = centre("pre")
+        if c is None:
+            return dict(ok=False, why="cylinder not seen from the stand-off pose", log=log)
+        # advance along the approach (tool z), re-centring, until the cylinder is as big as in the user's grasps
+        p_plan = kin.fk_xyz(plan["q_grasp"]); p0 = kin.fk_xyz(mv.q)
+        planned = float(np.linalg.norm(p_plan - kin.fk_xyz(plan["q_pre"])))
+        adv = 0.0
+        while c is not None and c["w"] < WR_TARGET_W - 4 and adv < planned + WR_ADVANCE_EXTRA_MM and not quit_fn():
+            T = kin.fk(mv.q); ax = T[:3, 2]
+            # step size from the width: w ~ 1/d -> distance still to go = d (1 - w/W_target), d = f*50/w (f ~450)
+            d_now = 450.0 * A.cup_d / max(c["w"], 1.0); togo = max(2.0, d_now * (1 - c["w"] / WR_TARGET_W))
+            stepmm = float(min(WR_ADVANCE_STEP_MM, togo, planned + WR_ADVANCE_EXTRA_MM - adv))
+            if kin.fk_xyz(mv.q)[2] + ax[2] * stepmm < TZ + WR_TIP_MIN_Z:
+                log.append({"note": "table limit"}); break
+            if not move_tip(ax * stepmm, ax, deg_s=8.0):
+                log.append({"note": "advance not reachable"}); break
+            adv += stepmm
+            c = centre(f"in{int(adv)}_", n_it=2)
+        log.append({"advanced_mm": round(adv, 1), "planned_mm": round(planned, 1), "w": None if c is None else round(c["w"])})
+        if c is None:
+            return dict(ok=False, why="cylinder lost while advancing", log=log)
+        q_g = mv.q.copy()
+        advance_path = np.array([q_start + (q_g - q_start) * t for t in np.linspace(0, 1, 12)])
+        say(f"close (advanced {adv:.0f} mm, planned {planned:.0f}, width {c['w']:.0f} px)")
+        mv.gripper(g_open, wait=0.35)
+        ff = mv.grasp_ff(execute.GRIP_CLOSED)
+        log.append({"close": {k_: ff.get(k_) for k_ in ("contact", "held", "pos", "load")}})
+        im = cam.fresh(f"{arm}_wrist", settle_frames=2); shot("closed", im, wrist_cylinder(im))
+        if ff["held"] and ff["pos"] >= CUP_HELD_MIN_POS:
+            T = kin.fk(mv.q); up = T[:3, 3] + [0, 0, 30.0]
+            lift, err = execute.line(T[:3, 3], up, mv.q, T[:3, 2], step_mm=4)
+            if err > 4:
+                return dict(ok=False, why="no straight lift", log=log)
+            mv.follow(np.vstack([mv.q, lift]), peak_deg_s=12)
+            still, pos, load, cur = mv.holding()
+            log.append({"after_lift": {"still": bool(still), "pos": pos, "load": load}})
+            im = cam.fresh(f"{arm}_wrist", settle_frames=2); shot("lifted", im, wrist_cylinder(im))
+            if still and pos >= CUP_HELD_MIN_POS:
+                say(f"HOLDING the cylinder (jaw {pos:.0f} %)")
+                return dict(ok=True, plan={"q_grasp": q_g, "lift": np.vstack([q_g, lift]), "descend": advance_path}, log=log)
+            say(f"slipped after lift (jaw {pos:.0f} %) -> put down, retry")
+            mv.follow(np.vstack([mv.q, lift[::-1]]), peak_deg_s=10)
+        else:
+            say(f"bad close (jaw {ff['pos']:.0f} %, contact {ff['contact']}) -> open, back out, retry")
+        mv.gripper(g_open, wait=0.4)
+        mv.follow(np.vstack([mv.q, advance_path[::-1]]), grip=g_c, peak_deg_s=10)
+    return dict(ok=False, why="2 attempts failed", log=log)
+
+
 def run_live(J, cam, ui=None):
     arm, plan, skill = J["arm"], J["plan"], J["skill"]
     if A.dry:
@@ -1286,14 +1438,44 @@ def run_live(J, cam, ui=None):
     res = {}
     def run():
         try:
-            res.update(execute.pick_place(mv, plan, skill, step=lambda s_: print(f"  [{arm}] {s_}", flush=True), place=pour))
+            if J["log"].get("pose") == "upright" and not A.plain_grasp:     # 29 Nov: wrist-camera centred grasp
+                gdir = OUT / f"grasp_{time.strftime('%H%M%S')}"; gdir.mkdir(parents=True, exist_ok=True)
+                say = lambda t_: (print(f"  [{arm}] {t_}", flush=True))
+                qs = execute.stand_q(rest_q, cal_all[arm])
+                if qs is not None:
+                    mv.move(qs, settle_s=0.2)
+                hp_ = execute.approach_high(mv.q, plan)
+                if hp_ is not None:
+                    if hp_["lift"] is not None:
+                        mv.follow(hp_["lift"][1:], peak_deg_s=25)
+                    mv.move(hp_["q_hi"]); mv.follow(hp_["down"][1:], peak_deg_s=25)
+                g = centred_grasp(mv, plan, cam, arm, execute.table_z(cal_all[arm]), skill, say, lambda: st["quit"], gdir)
+                json.dump(g["log"], open(gdir / "grasp_log.json", "w"), indent=1, default=str)
+                res.update(lifted=g["ok"], grasp=g.get("why", "ok"))
+                if g["ok"]:
+                    pour(mv, g["plan"])
+                else:
+                    print(f"  [{arm}] NO POUR: {g.get('why')} (photos {gdir.name})", flush=True)
+                    if hp_ is not None:
+                        mv.follow(np.vstack([mv.q, plan["q_pre"]]), peak_deg_s=15)
+                        mv.follow(hp_["down"][::-1], peak_deg_s=25)
+            else:
+                res.update(execute.pick_place(mv, plan, skill, step=lambda s_: print(f"  [{arm}] {s_}", flush=True), place=pour))
         except Exception as ex:
             res["error"] = repr(ex); print(f"  [{arm}] stopped: {ex}", flush=True)
         finally:
             # 2026-11-23: after a miss pick_place left the arm down next to the object -> always end at rest
             if not st["quit"] and np.abs(mv.q - rest_q).max() > 5:
                 try:
-                    if J["put_back"] == "backout" and not log.get("poured"):
+                    if J["put_back"] == "backout" and not log.get("poured") and not A.plain_grasp:
+                        # 29 Nov centred grasp: wherever it stopped -> open, straight back along the tool axis while low
+                        mv.gripper(skill["gripper"]["open"] + 8, wait=0.3)
+                        T_ = kin.fk(mv.q); tz_ = execute.table_z(cal_all[arm])
+                        if T_[2, 3] < tz_ + 110:
+                            p_, e_ = execute.line(T_[:3, 3], T_[:3, 3] - T_[:3, 2] * 40.0, mv.q, T_[:3, 2], step_mm=4)
+                            if e_ <= 4:
+                                mv.follow(np.vstack([mv.q, p_]), peak_deg_s=15)
+                    elif J["put_back"] == "backout" and not log.get("poured"):
                         mv.gripper(skill["gripper"]["open"] + 8, wait=0.3)
                         mv.follow(plan["descend"][::-1], peak_deg_s=20)   # side grasp: back out first
                     up = mv.q.copy(); up[1] = max(up[1] - 15, rest_q[1]); mv.move(up, settle_s=0.2)
