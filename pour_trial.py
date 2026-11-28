@@ -34,6 +34,8 @@ ap.add_argument("--look", action="store_true", help="LOOK ONLY: pouring arm to t
                 "wrist photos (centre, +-10 mm sideways, 1/3 in), back out, home. Jaws never close.")
 ap.add_argument("--look-tilt", type=float, default=60.0, help="tool tilt for --look (the live plan chose 60)")
 ap.add_argument("--plain-grasp", action="store_true", help="old open-loop Game 1 pick_place instead of the centred grasp")
+ap.add_argument("--option", type=int, choices=(1, 2), default=1, help="1 = pouring arm alone (other arm only pushes the "
+                "bowl in if it is out of reach); 2 = the other arm GRIPS THE BOWL LIP and holds it through the pour")
 ap.add_argument("--bowl-h", type=float, default=50.0, help="bowl rim height above the table, mm (29 Nov user: 50; rulebook 80)")
 ap.add_argument("--bowl-d", type=float, default=100.0, help="bowl opening diameter, mm (29 Nov user: 10 cm; camera "
                 "outer ~106-116; the fit measures it and warns when they disagree)")
@@ -473,6 +475,7 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
           f"{np.round(sp).tolist()} (tip r {B['tip_r']:.0f}); rolls {B['sgn'] * B['roll']:+.0f} deg (then slowly to {(B['sgn'] * B['dump']) if B.get('dump') else 0:+.0f}) -> lowest lip point "
           f"{dc:.0f} mm from the bowl centre (radius {rad:.0f}), {B['low'][2] - TZ:.0f} mm high", flush=True)
     return dict(arm=arm, plan=plan, skill=sk, rise=rise, across=across, q_over=q_over, pour_path=path, dump_path=dump_path, put_back="backout",
+                zone=(zone.tolist() if zone is not None else None),
                 log={"arm": arm, "pose": "upright", "cup_xy": cxy.tolist(), "cup_d": D, "grip_h": grip_h, "tilt": B["tilt"],
                      "spot": sp.tolist(), "cup_bottom_z": B["z_b"], "roll": B["sgn"] * B["roll"],
                      "mouth_at_pour": B["mouth"].tolist(), "lip_low_at_pour": B["low"].tolist(), "mouth_to_bowl_centre_mm": dc,
@@ -860,6 +863,10 @@ def main():
         J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
         if J is not None and "need_drag" in J:              # bowl outside the pour zone: other arm pushes it in first
             return run_bowl_push_and_pour(J, cup, cal, tz, skill, cam, img)
+        if J is not None and A.option == 2:                 # option 2: other arm grips the lip even if no push is needed
+            Jd = dict(arm=J["arm"], rad=J["log"]["bowl_radius"], zone=J.get("zone") or [J["log"]["bowl_centre"]],
+                      bowl_centre=J["log"]["bowl_centre"], need_drag=J["log"]["bowl_centre"])
+            return run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img)
         if J is None:
             return
         return run_live(J, cam)
@@ -1027,6 +1034,91 @@ def finger_to(mv, xy, TZ, z_mm, speed=20.0):
         mv.follow(np.vstack([mv.q, p_]), peak_deg_s=speed)
 
 
+# ------------------------------------------------------------------------------------------------ 29 Nov option 2: lip grip
+# User 29 Nov (option 2): the other arm GRIPS THE BOWL LIP and holds it through the pour (rule 5.8.1.104/105).
+# Gripper straight down at the rim point facing that arm's base; jaws close ACROSS the wall: the FIXED finger (kin tip,
+# tool +x side) outside the wall, the MOVING finger (tool -x side) inside the bowl (user fixed-jaw rule). The fixed face
+# aims LIP_OUT_MM outside the outer wall, so an aim error toward the bowl never puts it on top of the rim.
+LIP_GRIP_DEPTH_MM = 20.0        # fingertips this far below the rim top
+LIP_OUT_MM = 8.0
+LIP_OPEN_PCT = 50.0
+LIP_HOVER_MM = 30.0             # hover this far above the rim before the straight descent
+
+
+def lip_poses(b_xy, rad, TZ, seed):
+    """Vertical-tool poses (hover, grip) at the rim point facing this arm's base, tool +x pointing radially OUT."""
+    v = -np.asarray(b_xy, float) / np.linalg.norm(b_xy)              # bowl centre -> this arm's base = outward here
+    face = np.asarray(b_xy, float) + v * (rad + BOWL_WALL_MM + LIP_OUT_MM)
+    z_g = TZ + A.bowl_h - LIP_GRIP_DEPTH_MM; z_h = TZ + A.bowl_h + LIP_HOVER_MM
+    q0, e0 = kin.ik(np.r_[face, z_h], seed, down=True)
+    if e0 > 4:
+        return None
+    lo_r, hi_r = np.rad2deg(kin.LIMITS["wrist_roll"]); best = None
+    for sgn in (1, -1):                                              # roll about the vertical tool axis: +x -> v
+        q1 = q0.copy()
+        for _ in range(3):
+            x = kin.fk(q1)[:3, 0][:2]; x = x / max(1e-6, np.linalg.norm(x))
+            ang = np.degrees(np.arctan2(x[0] * v[1] - x[1] * v[0], x @ v))
+            q1[4] += sgn * ang
+            q1, _ = kin.ik(np.r_[face, z_h], q1, down=True)           # roll held, position re-solved
+        x = kin.fk(q1)[:3, 0][:2]; x = x / max(1e-6, np.linalg.norm(x))
+        if x @ v > 0.97 and lo_r + 3 <= q1[4] <= hi_r - 3 and np.linalg.norm(kin.fk_xyz(q1) - np.r_[face, z_h]) < 4:
+            best = q1; break
+    if best is None:
+        return None
+    q_g, e = kin.ik(np.r_[face, z_g], best, down=True)
+    if e > 4:
+        return None
+    return dict(q_hover=best, q_grip=q_g, face=face, v=v, z_g=z_g, z_h=z_h)
+
+
+def lip_grip(mo, b_xy, rad, TZ, cam, arm, say, gdir):
+    """Hover -> straight down beside the wall -> close (force cap). Returns dict(ok, poses, close)."""
+    P = lip_poses(b_xy, rad, TZ, mo.q)
+    if P is None:
+        return dict(ok=False, why="no vertical lip pose with the fixed jaw outside")
+    say(f"lip grip: hover over the rim at {np.round(P['face']).tolist()}")
+    tip = kin.fk_xyz(mo.q)
+    if tip[2] < P["z_h"] - 5:                                        # come from above
+        up, _ = down_line(tip, np.r_[tip[:2], P["z_h"] + 20], mo.q)
+        if up is not None:
+            mo.follow(np.vstack([mo.q, up]), peak_deg_s=20)
+    mo.move(P["q_hover"], grip=LIP_OPEN_PCT, settle_s=0.4)
+    try:
+        cv2.imwrite(str(gdir / "lip_hover_wrist.jpg"), cam.fresh(f"{arm}_wrist", settle_frames=2))
+    except Exception:
+        pass
+    path, err = down_line(np.r_[P["face"], P["z_h"]], np.r_[P["face"], P["z_g"]], P["q_hover"], step_mm=3)
+    if path is None:
+        return dict(ok=False, why=f"no straight descent beside the wall ({err:.0f} mm)")
+    say("lip grip: straight down beside the wall")
+    mo.follow(np.vstack([mo.q, path]), grip=LIP_OPEN_PCT, peak_deg_s=10)
+    try:
+        cv2.imwrite(str(gdir / "lip_down_wrist.jpg"), cam.fresh(f"{arm}_wrist", settle_frames=2))
+    except Exception:
+        pass
+    ff = mo.grasp_ff(execute.GRIP_CLOSED)
+    say(f"lip grip: contact {ff['contact']} pos {ff['pos']} load {ff['load']} -> {'HOLDING the lip' if ff['held'] else 'closed on air'}")
+    out = dict(ok=bool(ff["held"]), poses={k_: (v_.tolist() if hasattr(v_, "tolist") else v_) for k_, v_ in P.items()},
+               close={k_: ff.get(k_) for k_ in ("contact", "held", "pos", "load")})
+    if not ff["held"]:                                               # wall not between the jaws: open, back up
+        mo.gripper(LIP_OPEN_PCT, wait=0.4)
+        up, _ = down_line(kin.fk_xyz(mo.q), np.r_[P["face"], P["z_h"]], mo.q)
+        if up is not None:
+            mo.follow(np.vstack([mo.q, up]), peak_deg_s=15)
+        out["why"] = "closed on air"
+    return out
+
+
+def lip_release(mo, TZ):
+    """Open, then STRAIGHT UP (fingers are inside the bowl: never sideways first)."""
+    mo.gripper(LIP_OPEN_PCT, wait=0.5)
+    tip = kin.fk_xyz(mo.q)
+    up, _ = down_line(tip, np.r_[tip[:2], TZ + A.bowl_h + LIP_HOVER_MM + 20], mo.q)
+    if up is not None:
+        mo.follow(np.vstack([mo.q, up]), peak_deg_s=15)
+
+
 def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
     """Two arms: the other arm pushes the bowl into the pour zone and holds it; the pouring arm pours."""
     import tkinter as tk
@@ -1035,7 +1127,7 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
     b_r = np.array(Jd["bowl_centre"]); t_r = np.array(Jd["need_drag"])
     b_l = xy_to_other(b_r, A.bowl_h, cal, tz, arm, other); t_l = xy_to_other(t_r, A.bowl_h, cal, tz, arm, other)
     st0 = push_stroke(b_l, t_l, rad, tz[other])
-    print(f"PUSH PLAN ({other} arm frame): bowl {np.round(b_l).tolist()} -> {np.round(t_l).tolist()} ({st0['dist'] if st0 else 0:.0f} mm); "
+    print(f"PUSH PLAN ({other} arm frame): bowl {np.round(b_l).tolist()} -> {np.round(t_l).tolist()} ({float(np.linalg.norm(t_l - b_l)):.0f} mm); "
           + (f"stroke 1 from {np.round(st0['s']).tolist()} to {np.round(st0['e']).tolist()} (dir off {st0['off']} deg)" if st0 else "NO reachable stroke"), flush=True)
     vis = cv2.imread(str(OUT / "pour_plan.jpg"))
     if st0 is not None and vis is not None:
@@ -1044,8 +1136,13 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
         cv2.arrowedLine(vis, pxz(st0["s"], PUSH_Z_MM), pxz(st0["e"], PUSH_Z_MM), (255, 0, 255), 2, tipLength=0.25)
         cv2.putText(vis, f"{other} finger push {st0['dist']:.0f} mm", (10, 450), 0, 0.5, (255, 0, 255), 2)
         cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
-    if st0 is None:
+    no_push = float(np.linalg.norm(t_l - b_l)) < 5.0
+    if st0 is None and not no_push:
         print("STOP: the bowl cannot be pushed from a reachable side"); return
+    if A.option == 2:
+        LP = lip_poses(b_l if no_push else t_l, rad, tz[other], np.zeros(5))
+        print(f"LIP GRIP ({other} arm): " + (f"fixed finger face at {np.round(LP['face']).tolist()}, {A.bowl_h - LIP_GRIP_DEPTH_MM:.0f} mm "
+              f"over the table, jaws across the wall (fixed outside)" if LP else "NO vertical lip pose (finger rest fallback)"), flush=True)
     if A.dry:
         print("DRY: push + pour plan only, no motion. Picture: logs/pour/pour_plan.jpg"); return
 
@@ -1054,7 +1151,8 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
     root.protocol("WM_DELETE_WINDOW", lambda: st.update(end=True) if st["quit"] else st.update(quit=True))
     root.bind("<Key>", lambda ev: st.update(go=True) if ev.char == " " else (st.update(quit=True) if ev.char.lower() == "q" else None))
     while not st["go"] and not st["quit"]:
-        try: lab.configure(text=f"SPACE = start: {other} arm pushes the bowl {st0['dist']:.0f} mm, then {arm} arm pours.  Q = quit"); root.update()
+        try: lab.configure(text=(f"SPACE = start: {other} arm " + ("grips the bowl lip" if no_push else f"pushes the bowl {st0['dist']:.0f} mm")
+                                + (" (option 2: lip grip)" if A.option == 2 else "") + f", then {arm} arm pours.  Q = quit")); root.update()
         except tk.TclError: st["quit"] = True
         time.sleep(0.05)
     if st["quit"]:
@@ -1132,25 +1230,43 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
             raise RuntimeError("bowl not seen after pushing")
         v = -b_l_ / np.linalg.norm(b_l_)
         hold_xy = b_l_ + v * (rad + BOWL_WALL_MM + FINGER_R_MM - HOLD_IN_MM)
-        OBSTACLES.clear(); OBSTACLES.append((xy_to_other(hold_xy, 0.0, cal, tz, other, arm).tolist(), FINGER_R_MM + 30.0))
+        if A.option == 2:                                    # the lip grip sits at the same side of the rim
+            hold_xy = b_l_ + v * (rad + BOWL_WALL_MM + LIP_OUT_MM)
+        OBSTACLES.clear(); OBSTACLES.append((xy_to_other(hold_xy, 0.0, cal, tz, other, arm).tolist(), FINGER_R_MM + 35.0))
         vis2 = im.copy()
         bowl_m, cup2, why = find_scene_geo(im, cal, tz)
         J = plan_upright(im, vis2, bowl_m, cup2, cal, tz, skill) if cup2 is not None else None
         if J is None or "need_drag" in J:
             raise RuntimeError("no pour plan after the push (see logs/pour/pour_plan.jpg)")
         ui(f"{other}: holding the bowl"); res["hold_xy"] = hold_xy.tolist()
-        finger_to(mo, hold_xy + v * 8.0, TZo, PUSH_Z_MM + 10)       # beside the wall, then in to light contact
-        p_, _ = down_line(np.r_[hold_xy + v * 8.0, TZo + PUSH_Z_MM + 10], np.r_[hold_xy, TZo + PUSH_Z_MM + 10], mo.q)
-        if p_ is not None:
-            mo.follow(np.vstack([mo.q, p_]), peak_deg_s=10)
-        print(f"  [{other}] holding the bowl at {np.round(hold_xy).tolist()} -> {arm} arm pours", flush=True)
+        lip_ok = False
+        if A.option == 2:                                    # 29 Nov option 2: GRIP the lip
+            gdir = OUT / f"lip_{time.strftime('%H%M%S')}"; gdir.mkdir(parents=True, exist_ok=True)
+            mo.gripper(LIP_OPEN_PCT, wait=0.4)
+            L_ = lip_grip(mo, b_l_, rad, TZo, cam, other, lambda t_: (print(f"  [{other}] {t_}", flush=True), ui(f"{other}: {t_}")), gdir)
+            res["lip"] = L_; lip_ok = L_["ok"]; res["lip_held"] = lip_ok
+            if not lip_ok:
+                print(f"  [{other}] lip grip failed ({L_.get('why')}) -> finger rest instead", flush=True)
+                hold_xy = b_l_ + v * (rad + BOWL_WALL_MM + FINGER_R_MM - HOLD_IN_MM)
+                mo.gripper(3, wait=0.5)
+        if not lip_ok:
+            finger_to(mo, hold_xy + v * 8.0, TZo, PUSH_Z_MM + 10)       # beside the wall, then in to light contact
+            p_, _ = down_line(np.r_[hold_xy + v * 8.0, TZo + PUSH_Z_MM + 10], np.r_[hold_xy, TZo + PUSH_Z_MM + 10], mo.q)
+            if p_ is not None:
+                mo.follow(np.vstack([mo.q, p_]), peak_deg_s=10)
+        print(f"  [{other}] {'GRIPPING the bowl lip' if lip_ok else 'finger on the bowl wall'} at {np.round(hold_xy).tolist()} -> {arm} arm pours", flush=True)
         run_live(J, cam, ui=(root, lab, st))
     except Exception as ex:
         res["error"] = repr(ex); print(f"  [{other}] stopped: {ex}", flush=True)
     finally:
         if not st["quit"]:
             ui(f"{other}: leaving the bowl, going home")
-            if hold_xy is not None:
+            if res.get("lip_held"):
+                try:
+                    lip_release(mo, TZo)
+                except Exception as ex:
+                    print(f"  [{other}] lip release: {ex}", flush=True)
+            elif hold_xy is not None:
                 try:
                     v = -np.asarray(hold_xy) / np.linalg.norm(hold_xy)
                     p_, _ = down_line(kin.fk_xyz(mo.q), np.r_[hold_xy + v * 10.0, kin.fk_xyz(mo.q)[2]], mo.q)
