@@ -186,8 +186,8 @@ class Checker:
                    "vlm_url": url, "vlm": ans, "verdict": v, "latency_s": round(time.time() - t0, 2)})
 
     def _vlm(self, jpg, text, extra, max_tokens, url=None):
-        url = "data:image/jpeg;base64," + base64.b64encode(jpg).decode()
-        body = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
+        image_url = "data:image/jpeg;base64," + base64.b64encode(jpg).decode()     # 28 Nov: was shadowing the endpoint
+        body = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_url}},
                                                           {"type": "text", "text": text}]}],
                 "temperature": 0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": False}, **extra}
         req = urllib.request.Request((url or self.vlm_url) + "/v1/chat/completions", json.dumps(body).encode(),

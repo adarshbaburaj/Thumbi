@@ -1142,7 +1142,8 @@ def g1_main():
         near = needs_zone(a, [tuple(tip_px(a))])
         if near:
             while not ZONE.acquire(timeout=0.2):
-                if st["quit"]: break
+                if st["quit"]:
+                    return                           # review 28 Nov: never move, then release a lock the other arm holds
         try:
             execute.go_home_safe(mv, arms[a]["rest"], cal[a], step=lambda n: arms[a].update(status=n), park=True)
         finally:
@@ -1438,7 +1439,8 @@ def g1_main():
                     def step(name):
                         if st["quit"]: raise KeyboardInterrupt
                         # user 06:35: travel fast, grasping + dropping at most 60 deg/s (execute.SLOW_CAP_DEG_S)
-                        mv.cap = (execute.SLOW_CAP_DEG_S if name in ("descend", "lift", "drop", "release", "open") or name.startswith("close")
+                        mv.cap = (execute.SLOW_CAP_DEG_S if name in ("descend", "lift", "drop", "release", "open")
+                                  or name.startswith("close") or name.startswith("down into")     # review: the bin descent
                                   else execute.CARRY_CAP_DEG_S if name == "carry" else None)
                         if check_events and not ros_round:          # test matrix: advisory checker input only
                             ros.event("phase", arm=a, phase=name, object=o["id"], bin=dest, style=rock.get("style"))

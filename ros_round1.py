@@ -78,7 +78,7 @@ def bin_objects(image, interior, colour):
 def new_bin_object(before, after, expected, window=36):
     """Require one new detection near the measured release location."""
     new = [point for point in after if all(np.linalg.norm(np.subtract(point, old)) > 12 for old in before)]
-    return len(new) == 1 and np.linalg.norm(np.subtract(new[0], expected)) <= window
+    return bool(len(new) == 1 and np.linalg.norm(np.subtract(new[0], expected)) <= window)   # 28 Nov: np.bool_ failed `is True`
 
 
 # ---------------------------------------------------------------- approved top-down grasp (user, 2026-11-28 03:09)
