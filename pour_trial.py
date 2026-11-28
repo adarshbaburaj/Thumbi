@@ -34,6 +34,8 @@ ap.add_argument("--look", action="store_true", help="LOOK ONLY: pouring arm to t
                 "wrist photos (centre, +-10 mm sideways, 1/3 in), back out, home. Jaws never close.")
 ap.add_argument("--look-tilt", type=float, default=60.0, help="tool tilt for --look (the live plan chose 60)")
 ap.add_argument("--plain-grasp", action="store_true", help="old open-loop Game 1 pick_place instead of the centred grasp")
+ap.add_argument("--grip-force", type=float, default=None, help="gripper force cap %% for the cup (default: tune "
+                "grip_force_pct, 20); the real cup is ~150 g with rice")
 ap.add_argument("--right-only", action="store_true", help="29 Nov user: pouring arm ONLY - never move the other arm "
                 "(bowl out of reach = stop and say where to put it)")
 ap.add_argument("--option", type=int, choices=(1, 2), default=1, help="1 = pouring arm alone (other arm only pushes the "
@@ -750,13 +752,17 @@ TILT_END_DEG = 125.0            # ... then slowly to 120-130 deg (user: NOT 180;
 TILT_ARC_TO_DEG = 180.0         # the arc is a rotation about a fixed pivot chosen so that AT 180 the inverted cylinder
                                 # would hang centred over the bowl (user: "if it did 180 it would be perfect centre")
 TILT_LIP_FROM_DEG = 65.0        # from this tilt on, the lowest lip point must be inside the rim (rice flowing)
-TILT_LIP_IN_MM = 8.0
+TILT_LIP_IN_MM = 12.0           # 8 -> 12: the arm sags a few mm with the 150 g cup
+CUP_PAYLOAD_G = 150.0           # 29 Nov user: cylinder ~150 g total with the rice
+ARC_JAW_DOT_MAX = 0.5           # the arc's rotation axis must be ACROSS the jaw axis (|n . jaw| <= 0.5): pads resist
+                                # that strongly; a rotation ABOUT the jaw axis is held by pad friction only -> cup slips
 TILT_STEP_DEG = 6.0
 TILT_ENTRY_IN_MM = 18.0         # mouth centre this far inside the rim at the entry tilt
 TILT_ENTRY_Z_MM = 40.0          # ... and this far above the rim
 TILT_END_Z_MM = 30.0            # inverted: cup mouth this far above the bowl rim, centred on the bowl
-TILT_SLOW_DEG_S = 10.0          # entry -> 180: slow
-TILT_FAST_DEG_S = 25.0
+TILT_SLOW_DEG_S = 8.0           # 70 -> 125: slow (150 g cup)
+TILT_FAST_DEG_S = 20.0
+CARRY_DEG_S = 15.0              # upright carry with the 150 g cup (was 20)
 
 
 def ik_cup(M, mouth, axis, seed, iters=60):
@@ -816,6 +822,9 @@ def plan_tilt_pour(M, centre, rad, TZ, seed, bad, world, arm_r_max=POUR_SPOT_MAX
                 Pv = (S3 + C3) / 2.0
                 q, e, ea = ik_mid(S3, z_up, seed)
                 if e > 4 or ea > 4 or bad(world(q)):
+                    continue
+                jaw = kin.fk(q)[:3, 0]
+                if abs(float(n @ jaw)) > ARC_JAW_DOT_MAX:              # would rotate the cup ABOUT the jaw axis -> slip
                     continue
                 path, th = [q], [0.0]; ok = True; lip_end = None
                 for t in np.arange(TILT_STEP_DEG, TILT_END_DEG + 0.1, TILT_STEP_DEG):
@@ -1986,7 +1995,7 @@ def centred_grasp(mv, plan, cam, arm, TZ, skill, say, quit_fn, gdir):
         advance_path = np.array([q_start + (q_g - q_start) * t for t in np.linspace(0, 1, 12)])
         say(f"close (advanced {adv:.0f} mm, planned {planned:.0f}, width {c['w']:.0f} px)")
         mv.gripper(g_open, wait=0.35)
-        ff = mv.grasp_ff(execute.GRIP_CLOSED)
+        ff = mv.grasp_ff(execute.GRIP_CLOSED, force_pct=A.grip_force)
         log.append({"close": {k_: ff.get(k_) for k_ in ("contact", "held", "pos", "load")}})
         im = cam.fresh(f"{arm}_wrist", settle_frames=2); shot("closed", im, wrist_cylinder(im))
         if ff["held"] and ff["pos"] >= CUP_HELD_MIN_POS:
@@ -1996,7 +2005,11 @@ def centred_grasp(mv, plan, cam, arm, TZ, skill, say, quit_fn, gdir):
                 return dict(ok=False, why="no straight lift", log=log)
             mv.follow(np.vstack([mv.q, lift]), peak_deg_s=12)
             still, pos, load, cur = mv.holding()
-            log.append({"after_lift": {"still": bool(still), "pos": pos, "load": load}})
+            time.sleep(1.0)                                          # 150 g cup: a slow slip shows after a second
+            still2, pos2, load2, _ = mv.holding()
+            log.append({"after_lift": {"still": bool(still), "pos": pos, "load": load},
+                        "after_1s": {"still": bool(still2), "pos": pos2, "load": load2}})
+            still = still and still2 and abs(pos2 - pos) < 3.0; pos = min(pos, pos2)
             im = cam.fresh(f"{arm}_wrist", settle_frames=2); shot("lifted", im, wrist_cylinder(im))
             if still and pos >= CUP_HELD_MIN_POS:
                 say(f"HOLDING the cylinder (jaw {pos:.0f} %)")
@@ -2039,8 +2052,8 @@ def run_live(J, cam, ui=None):
         """Called by pick_place after a good lift: over the bowl, tip, hold, level, back, put down, open, back off."""
         q_l = mv_.q.copy()
         print("  up to pour height, then level over the rim", flush=True)
-        mv_.follow(np.vstack([q_l, rise]), peak_deg_s=20)            # straight up above the pick spot
-        mv_.follow(np.vstack([rise[-1], across]), peak_deg_s=20)     # level line at pour height over the rim
+        mv_.follow(np.vstack([q_l, rise]), peak_deg_s=CARRY_DEG_S)   # straight up above the pick spot
+        mv_.follow(np.vstack([rise[-1], across]), peak_deg_s=CARRY_DEG_S)   # level line at pour height over the rim
         mv_.move(q_over, settle_s=0.3)
         tp_ = J.get("tilt_pour")
         print(f"  POUR: {J['what']}", flush=True); mv_.follow(path, peak_deg_s=TILT_FAST_DEG_S if tp_ else POUR_ROLL_DEG_S)
@@ -2052,7 +2065,7 @@ def run_live(J, cam, ui=None):
         if dp_ is not None:
             mv_.follow(dp_[::-1], peak_deg_s=POUR_ROLL_DEG_S)
         mv_.follow(path[::-1], peak_deg_s=POUR_ROLL_DEG_S)
-        mv_.follow(np.vstack([q_over, across[::-1], rise[::-1]]), peak_deg_s=20); mv_.move(q_l, settle_s=0.2)
+        mv_.follow(np.vstack([q_over, across[::-1], rise[::-1]]), peak_deg_s=CARRY_DEG_S); mv_.move(q_l, settle_s=0.2)
         print("  put it back", flush=True); mv_.follow(plan_["lift"][::-1][1:], peak_deg_s=15)
         mv_.move(plan_["q_grasp"], settle_s=0.3)
         mv_.gripper(skill["gripper"]["open"] + 8, wait=0.5)
