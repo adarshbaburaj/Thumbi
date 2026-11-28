@@ -29,6 +29,7 @@ OUT = HERE / "logs" / "pour"; OUT.mkdir(parents=True, exist_ok=True)
 ap = argparse.ArgumentParser()
 ap.add_argument("--dry", action="store_true")
 ap.add_argument("--inspect", action="store_true", help="no motion: capture + auto-detect + click P1..P5 + save")
+ap.add_argument("--build-library", action="store_true", help="no motion: solve the pour pose library (pour_library.npz)")
 ap.add_argument("--bowl-h", type=float, default=50.0, help="bowl rim height above the table, mm (29 Nov user: 50; rulebook 80)")
 ap.add_argument("--bowl-d", type=float, default=100.0, help="bowl opening diameter, mm (29 Nov user: 10 cm; camera "
                 "outer ~106-116; the fit measures it and warns when they disagree)")
@@ -306,7 +307,59 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
         return None
 
     best, why_not = None, {}
-    for tilt in POUR_TILTS:
+    zone, need_drag = None, None
+    if LIB_FILE.exists():                                    # 29 Nov: library poses re-checked live (FK only)
+        t_l = time.time(); models, plans = {}, {}
+        for tilt in POUR_TILTS:
+            try:
+                plans[tilt] = grasp_for(tilt, cxy, c_, sk, D, grip_h); models[tilt] = cup_model(plans[tilt], cxy, TZ)
+            except ValueError as e:
+                why_not[f"tilt{tilt:.0f}"] = f"no side grasp: {e}"
+        cands = lib_candidates(models, TZ)
+        zone = reach_zones(cands, models, cxy, rad, TZ, cal, tz, arm)
+        draw_zones(vis, zone, cal, arm, TZ)
+        res = best_for_bowl(cands, models, centre, rad, TZ)
+        if res is None and len(zone):                        # bowl outside the zone: minor adjustment by the other arm
+            order = np.argsort(np.linalg.norm(zone - centre, axis=1))
+            for i in order[:30]:
+                r2 = best_for_bowl(cands, models, zone[i], rad, TZ)
+                if r2 is not None:
+                    need_drag = zone[i]; break
+        print(f"library: {len(cands)} candidate pours, bowl zone {len(zone)} cells, {time.time() - t_l:.1f} s"
+              + (f"; bowl must move {np.linalg.norm(need_drag - centre):.0f} mm to {np.round(need_drag).tolist()}" if need_drag is not None else ""), flush=True)
+        if need_drag is not None:
+            P_ = np.asarray(c_["P_mm_to_px"], float)
+            def pxz(xy, z):
+                h = P_ @ [xy[0], xy[1], z, 1.0]; return tuple(int(round(v)) for v in h[:2] / h[2])
+            cv2.arrowedLine(vis, pxz(centre, TZ), pxz(need_drag, TZ), (0, 0, 255), 2, tipLength=0.2)
+            cv2.circle(vis, pxz(need_drag, TZ), 5, (0, 0, 255), -1)
+            cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
+            print(f"STOP: bowl outside the pour zone -> drag it {np.linalg.norm(need_drag - centre):.0f} mm to "
+                  f"{np.round(need_drag).tolist()} ({arm} frame) first (left-arm drag: next step)", flush=True)
+            return dict(need_drag=need_drag.tolist(), bowl_centre=centre.tolist(), zone=zone.tolist(), arm=arm)
+        if res is not None:
+            sc, d_low, c = res; tilt = c["tilt"]; M = models[tilt]; plan = plans[tilt]
+            def world(q, pts=M["pts_t"]):
+                T = kin.fk(q); return T[:3, 3] + (T[:3, :3] @ pts.T).T
+            def tool_axis(xy, t=tilt):
+                return tool_axis_t(xy, t)
+            def tip_for(cup_xy, z_bottom, M=M):
+                d_ = np.arctan2(cup_xy[1], cup_xy[0]) - M["az0"]; cc, ss = np.cos(d_), np.sin(d_); o = M["tool_off"]
+                return np.array([cup_xy[0], cup_xy[1], TZ + z_bottom]) + [cc * o[0] - ss * o[1], ss * o[0] + cc * o[1], o[2]]
+            keep_out = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM
+            def bad(Pw, allow_table=False):
+                dh = np.linalg.norm(Pw[:, :2] - centre, axis=1); zz = Pw[:, 2] - TZ
+                if ((dh < keep_out) & (zz < A.bowl_h + SWEEP_CLEAR_MM)).any():
+                    return "bowl"
+                return None if allow_table or not (zz < TABLE_CLEAR_MM).any() else "table"
+            mouth = world(c["q_p"], np.array([M["bottom_t"] + A.cup_h * M["axis_t"]]))[0]
+            best = (sc, dict(tilt=tilt, plan=plan, z_b=c["z_b"], spot=c["up_xy"], q_o=c["q_o"], q_p=c["q_p"], sgn=c["sgn"],
+                             roll=c["roll"], d_low=d_low, low=c["low"], mouth=mouth, tip_r=c["tip_r"], world=world,
+                             tip_for=tip_for, tool_axis=tool_axis, bad=bad))
+        else:
+            cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
+            print("STOP: no pour pose in the library for this bowl and no reachable zone cell", flush=True); return None
+    for tilt in (() if best is not None else POUR_TILTS):
         rock = {"shape": "cylinder", "id": "pour_cup", "size": "large", "style": "low_side", "grasp": {"style": "low_side"},
                 "x_mm": float(cxy[0]), "y_mm": float(cxy[1]), "approach_tilt_deg": tilt, "width_mm": D, "grip_h_mm": grip_h}
         try:
@@ -411,6 +464,161 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
                      "bowl_centre": centre.tolist(), "bowl_radius": rad, "carry_z": float(z_carry - TZ)},
                 what=f"wrist roll {B['sgn'] * B['roll']:+.0f} deg")
 
+# ------------------------------------------------------------------------------------------------ 29 Nov pour library
+# IK is ~48 ms per pose on the Orin, so searching pour poses live takes minutes. The pouring arm's "cup upright,
+# beside the bowl" poses are solved ONCE offline (--build-library, no motion) on a grid of cup spots x cup heights x
+# tool tilts. Live, every library pose is re-checked with FORWARD kinematics only, using the ACTUAL grasp of the cup
+# seen now (T_tool_cylinder from the live grasp plan) and the bowl seen now: lip inside the rim, whole cylinder clear
+# of bowl and table through the roll. The same numbers give the shaded reach zones (where the bowl / cup may stand).
+LIB_FILE = HERE / "pour_library.npz"
+LEFT_DRAG_R = (180.0, 340.0)    # bowl centre distance from the LEFT arm base that the left arm can drag / hold
+
+
+def cup_model(plan, cxy, TZ):
+    """T_tool_cylinder from a grasp plan: cylinder sample points + lip ring in the TOOL frame (rigid grasp)."""
+    H, Rc = A.cup_h, A.cup_d / 2
+    Tg = kin.fk(plan["q_grasp"]); tip0, Rg = Tg[:3, 3], Tg[:3, :3]
+    cup_c = np.array([cxy[0], cxy[1], TZ])
+    bottom_t = Rg.T @ (cup_c - tip0); axis_t = Rg.T @ np.array([0, 0, 1.0])
+    e1 = Rg.T @ np.array([1.0, 0, 0]); e2 = Rg.T @ np.array([0, 1.0, 0])
+    ang = np.linspace(0, 2 * np.pi, 12, endpoint=False); ring = np.c_[np.cos(ang), np.sin(ang)] * Rc
+    pts_t = np.vstack([bottom_t + z_ * axis_t + ring[:, :1] * e1 + ring[:, 1:] * e2 for z_ in np.linspace(0, H, 7)])
+    return dict(pts_t=pts_t, lip_t=pts_t[-12:], bottom_t=bottom_t, axis_t=axis_t, tool_off=tip0 - cup_c,
+                az0=float(np.arctan2(cxy[1], cxy[0])))
+
+
+def grasp_for(tilt, cxy, c_, sk, D, grip_h):
+    rock = {"shape": "cylinder", "id": "pour_cup", "size": "large", "style": "low_side", "grasp": {"style": "low_side"},
+            "x_mm": float(cxy[0]), "y_mm": float(cxy[1]), "approach_tilt_deg": tilt, "width_mm": D, "grip_h_mm": grip_h}
+    return execute.plan_pick(rock, sk, c_)
+
+
+def tool_axis_t(xy, tilt):
+    u = np.asarray(xy, float) / np.linalg.norm(xy); t = np.radians(tilt)
+    return np.array([u[0] * np.sin(t), u[1] * np.sin(t), -np.cos(t)])
+
+
+def build_library(cup, cal, tz, skill):
+    arm = A.arm or "right"; c_, TZ = cal[arm], tz[arm]
+    cxy = np.array(cup["fit"][arm]["xy"], float); grip_h = min(max(20.0, GRIP_FRAC * A.cup_h), A.cup_h - 20.0)
+    sk = json.loads(json.dumps(skill)); sk["gripper"]["open"] = max(sk["gripper"]["open"], JAW_OPEN_FOR_CUP)
+    rows, t0 = [], time.time()
+    for tilt in POUR_TILTS:
+        plan = grasp_for(tilt, cxy, c_, sk, A.cup_d, grip_h); M = cup_model(plan, cxy, TZ)
+        for z_b in CUP_LOW_Z:
+            seed = np.array(plan["q_lift"], float)
+            for az in np.radians(np.arange(-25, 95, 3.5)):
+                q_prev = seed
+                for r in np.arange(200, POUR_SPOT_MAX_R + 1, 15):
+                    sp = np.array([r * np.cos(az), r * np.sin(az)])
+                    d_ = az - M["az0"]; c, s_ = np.cos(d_), np.sin(d_); o = M["tool_off"]
+                    tip = np.array([sp[0], sp[1], TZ + z_b]) + [c * o[0] - s_ * o[1], s_ * o[0] + c * o[1], o[2]]
+                    q, e = kin.ik(tip, q_prev, down=False, axis=tool_axis_t(sp, tilt), iters=120)
+                    if e <= 4.0:
+                        rows.append([tilt, z_b, sp[0], sp[1], *q]); q_prev = q
+        print(f"  tilt {tilt:.0f}: {len(rows)} poses so far ({time.time() - t0:.0f} s)", flush=True)
+    L = np.array(rows, float)
+    np.savez(LIB_FILE, poses=L, arm=arm, cup_xy=cxy, made=time.strftime("%Y-%m-%d %H:%M:%S"),
+             dims=np.array([A.cup_h, A.cup_d, A.bowl_h, A.bowl_d]))
+    print(f"LIBRARY: {len(L)} upright poses -> {LIB_FILE.name} ({time.time() - t0:.0f} s)", flush=True)
+
+
+def lib_candidates(models, TZ):
+    """Every library pose x roll: final lowest-lip point + the pose itself (FK only). models: tilt -> cup_model."""
+    Z = np.load(LIB_FILE); L = Z["poses"]
+    lo_r, hi_r = np.rad2deg(kin.LIMITS["wrist_roll"])
+    out = []
+    for row in L:
+        tilt, z_b, q_o = row[0], row[1], row[4:9]
+        M = models.get(float(tilt))
+        if M is None:
+            continue
+        T0 = kin.fk(q_o); up = T0[:3, 3] + (T0[:3, :3] @ M["pts_t"].T).T
+        if (up[:, 2] - TZ < TABLE_CLEAR_MM).any():
+            continue
+        for roll in POUR_ROLLS:
+            for sgn in (1, -1):
+                q_p = q_o.copy(); q_p[4] += sgn * roll
+                if not lo_r + 3 <= q_p[4] <= hi_r - 3:
+                    continue
+                T = kin.fk(q_p); lip = T[:3, 3] + (T[:3, :3] @ M["lip_t"].T).T; low = lip[np.argmin(lip[:, 2])]
+                out.append(dict(tilt=float(tilt), z_b=float(z_b), q_o=q_o, q_p=q_p, sgn=sgn, roll=roll, low=low,
+                                up_xy=up[:, :2].mean(0), tip_r=float(np.hypot(*T[:2, 3]))))
+    return out
+
+
+def sweep_ok(c, M, centre, rad, TZ):
+    keep_out = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM
+    for f_ in np.linspace(0, 1, 11):
+        T = kin.fk(c["q_o"] + f_ * (c["q_p"] - c["q_o"])); P_ = T[:3, 3] + (T[:3, :3] @ M["pts_t"].T).T
+        dh = np.linalg.norm(P_[:, :2] - centre, axis=1); zz = P_[:, 2] - TZ
+        if ((dh < keep_out) & (zz < A.bowl_h + SWEEP_CLEAR_MM)).any() or (zz < TABLE_CLEAR_MM).any():
+            return False
+    return True
+
+
+def best_for_bowl(cands, models, centre, rad, TZ, exact=True):
+    """Best pour pose for a bowl centred at `centre` (arm mm): lip inside, cup beside (not in) the bowl, swept clear."""
+    keep_out = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM + A.cup_d / 2
+    ok = []
+    for c in cands:
+        d_low = float(np.linalg.norm(c["low"][:2] - centre))
+        if d_low > rad - LIP_IN_MM or c["low"][2] - TZ < A.bowl_h + 3:
+            continue
+        if np.linalg.norm(c["up_xy"] - centre) < keep_out:
+            continue
+        ok.append((d_low + 0.15 * c["tip_r"] + 0.2 * c["z_b"], d_low, c))
+    ok.sort(key=lambda o: o[0])
+    if not exact:
+        return ok[0] if ok else None
+    for sc, d_low, c in ok[:40]:
+        if sweep_ok(c, models[c["tilt"]], centre, rad, TZ):
+            return sc, d_low, c
+    return None
+
+
+def reach_zones(cands, models, cup_xy, rad, TZ, cal, tz, arm, step=10.0):
+    """Bowl-centre grid (pouring arm mm) where a pour works (FK approx.) AND the left arm can drag/hold the bowl."""
+    other = "left" if arm == "right" else "right"
+    P = {a: np.asarray(cal[a]["P_mm_to_px"], float) for a in cal}
+    lows = np.array([c["low"] for c in cands]); ups = np.array([c["up_xy"] for c in cands])
+    good_lip = lows[:, 2] - TZ >= A.bowl_h + 3
+    keep_out = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM + A.cup_d / 2
+    zone = []
+    for x in np.arange(80, 460, step):
+        for y in np.arange(-150, 520, step):
+            b = np.array([x, y])
+            if np.linalg.norm(b - cup_xy) < rad + A.cup_d / 2 + 20:
+                continue
+            h = P[arm] @ [x, y, TZ + A.bowl_h, 1.0]; u, v = h[:2] / h[2]
+            bl = np.array(perceive.to_mm_z(u, v, tz[other] + A.bowl_h, cal[other]))
+            if not LEFT_DRAG_R[0] <= np.hypot(*bl) <= LEFT_DRAG_R[1]:
+                continue
+            m = good_lip & (np.linalg.norm(lows[:, :2] - b, axis=1) <= rad - LIP_IN_MM) & (np.linalg.norm(ups - b, axis=1) >= keep_out)
+            if m.any():
+                zone.append(b)
+    return np.array(zone)
+
+
+def draw_zones(vis, zone, cal, arm, TZ, step=10.0, cup_zone=True):
+    P = np.asarray(cal[arm]["P_mm_to_px"], float)
+    over = vis.copy()
+
+    def px(x, y, z):
+        h = P @ [x, y, z, 1.0]; return h[:2] / h[2]
+    for b in zone:                                                    # bowl-centre zone (green), on the table plane
+        q = [px(b[0] + dx, b[1] + dy, TZ) for dx, dy in ((-step / 2, -step / 2), (step / 2, -step / 2), (step / 2, step / 2), (-step / 2, step / 2))]
+        cv2.fillConvexPoly(over, np.array(q, np.int32), (0, 200, 0))
+    if cup_zone:                                                      # cylinder graspable zone (blue): REACH_MM ring
+        for x in np.arange(-100, 420, 10.0):
+            for y in np.arange(-300, 420, 10.0):
+                if execute.REACH_MM[0] + 20 <= np.hypot(x, y) <= execute.REACH_MM[1] - 10:
+                    u, v = px(x, y, TZ)
+                    if 0 <= u < vis.shape[1] and 160 <= v < vis.shape[0]:
+                        cv2.circle(over, (int(u), int(v)), 2, (255, 120, 0), -1)
+    cv2.addWeighted(over, 0.35, vis, 0.65, 0, vis)
+
+
 # ------------------------------------------------------------------------------------------------ 29 Nov --inspect
 REF_POINTS = [  # key, label, physical height of what is clicked (mm above the table; None = table)
     ("1", "P1 cup mouth centre", "cup_h"), ("2", "P2 cup grasp point", "grip_h"), ("3", "P3 bowl rim centre", "bowl_h"),
@@ -464,7 +672,7 @@ def inspect_mode():
         skill = json.loads((HERE / "skill.json").read_text())
         try:
             J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
-            plan_log = J["log"] if J else {"plan": "STOP (see console)"}
+            plan_log = (J["log"] if "log" in J else {"need_drag": J["need_drag"]}) if J else {"plan": "STOP (see console)"}
         except Exception as e:
             plan_log = {"plan_error": repr(e)}
         if plan_log and "mouth_at_pour" in plan_log:
@@ -583,10 +791,22 @@ CAL = {"right": "calib.json", "left": "calib_left.json"}
 def main():
     if A.inspect:
         return inspect_mode()
+    if A.build_library:                                   # offline, NO motion: solve the pouring arm's upright poses once
+        cal = {a: two_arm.calib(a) for a in ("right", "left")}; tz = {a: execute.table_z(cal[a]) for a in cal}
+        cam = cams.Cams.start(("top",)); atexit.register(cam.stop)
+        time.sleep(1.5)                                   # camera auto-exposure settles
+        for _ in range(3):
+            bowl, cup, why = find_scene_geo(cam.fresh("top", settle_frames=4), cal, tz)
+            if cup is not None:
+                break
+        if cup is None:
+            print(f"STOP: {why}"); return
+        return build_library(cup, cal, tz, json.loads((HERE / "skill.json").read_text()))
     cal = {"right": json.loads((HERE / "calib.json").read_text()), "left": json.loads((HERE / "calib_left.json").read_text())}
     cal_all.update(cal)
     skill = json.loads((HERE / "skill.json").read_text())
     cam = cams.Cams.start(("top",)); atexit.register(cam.stop)
+    time.sleep(1.5)                                       # 29 Nov: first frames are still adjusting exposure
     img = cam.fresh("top", settle_frames=4)
     img = cv2.resize(img, (640, int(img.shape[0] * 640 / img.shape[1]))) if img.shape[1] > 640 else img
     bowl, cup, why = find_scene(img)
@@ -603,6 +823,8 @@ def main():
     tz = {a: execute.table_z(cal[a]) for a in cal}
     if cup["pose"] == "upright":
         J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
+        if J is not None and "need_drag" in J:              # bowl must be moved first (left-arm drag not built yet)
+            return
         if J is None:
             return
         return run_live(J, cam)
