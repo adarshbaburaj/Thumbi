@@ -657,7 +657,7 @@ MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
-ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 6)   # 15:30 user: handovers only after N own binned (0 = off); 17:05 user: 2 -> 6
+ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 3)   # 15:30 user: handovers only after N own binned (0 = off); 17:05 user: 2 -> 6; 19:50 user (competition): 3
 ASSIST_IDLE_UNLOCK = __import__("os").environ.get("CHAND_ASSIST_IDLE_UNLOCK", "1") != "0"   # 16:10 early help when nothing own left; 17:15 off; 19:25 user "arm not sitting": ON again
 # 17:05 user: higher-point shapes first. Live 27-28 Nov points per attempt (held/attempt x points): prism S .87, dodeca S .86, dodeca L .82 |
 # prism L .62, cube L .52 | cyl S .35, cyl L .25, cube S .20 -> 3 tiers, ahead of the onion ring (ring order kept inside a tier)
@@ -1590,20 +1590,24 @@ def g1_main():
         into = nrm if b_arm == "left" else -nrm                                       # nrm points right -> left base
         best = None
         r_max_ = min(execute.REACH_MM[1] - 15, 360)      # 13:55: a crowded R2 table had NO spot (right arm idle with 12 objects)
-        for t, d_in in [(t, d) for d in (HANDOFF_IN_PX, 70, 95, 125, 160) for t in range(40, 420, 15)]:
-            p = mid + perp * t + into * d_in
-            if not (20 <= p[0] <= 620 and perceive.G1_ARM_ZONE_V + 20 <= p[1] <= 460):
-                continue
-            ra = np.hypot(*to_mm(a, *p, 30.0)); rb = np.hypot(*to_mm(b_arm, *p, 30.0))
-            if not (execute.REACH_MM[0] + 10 <= ra <= r_max_ and execute.REACH_MM[0] + 10 <= rb <= r_max_):
-                continue
-            if any(np.hypot(o_["u"] - p[0], o_["v"] - p[1]) < 42 for o_ in objs):
-                continue                                                                # keep clear of other objects
-            if any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(p[0]), float(p[1])), True) > -40 for bn in bins.values()):
-                continue                                                                # not in / next to a bin
-            c = ra + rb + 2.0 * (d_in - HANDOFF_IN_PX)              # closest to the border preferred
-            if best is None or c < best[0]:
-                best = (c, (float(p[0]), float(p[1])))
+        # 19:55 (dry R2: right skipped 6 'no handover spot' with 11 own objects): normal clearance first, then a tighter pass
+        for clr_obj, clr_bin in ((42, 40), (32, 28)):
+            for t, d_in in [(t, d) for d in (HANDOFF_IN_PX, 70, 95, 125, 160) for t in range(40, 420, 15)]:
+                p = mid + perp * t + into * d_in
+                if not (20 <= p[0] <= 620 and perceive.G1_ARM_ZONE_V + 20 <= p[1] <= 460):
+                    continue
+                ra = np.hypot(*to_mm(a, *p, 30.0)); rb = np.hypot(*to_mm(b_arm, *p, 30.0))
+                if not (execute.REACH_MM[0] + 10 <= ra <= r_max_ and execute.REACH_MM[0] + 10 <= rb <= r_max_):
+                    continue
+                if any(np.hypot(o_["u"] - p[0], o_["v"] - p[1]) < clr_obj for o_ in objs):
+                    continue                                                            # keep clear of other objects
+                if any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(p[0]), float(p[1])), True) > -clr_bin for bn in bins.values()):
+                    continue                                                            # not in / next to a bin
+                c = ra + rb + 2.0 * (d_in - HANDOFF_IN_PX)          # closest to the border preferred
+                if best is None or c < best[0]:
+                    best = (c, (float(p[0]), float(p[1])))
+            if best is not None:
+                break
         return None if best is None else best[1]
 
     if len(names) == 2:
