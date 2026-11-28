@@ -1187,6 +1187,7 @@ LIP_GRIP_DEPTH_MM = 20.0        # fingertips this far below the rim top
 LIP_OUT_MM = 8.0
 LIP_OPEN_PCT = 50.0
 LIP_HOVER_MM = 30.0             # hover this far above the rim before the straight descent
+LIP_REACH_MM = (185.0, 360.0)   # fixed finger face distance from the holding arm's base
 LIP_LEAN_DEG = 20.0             # 29 Nov user: the holding arm keeps OUT of the pour: gripper leans back (wrist outside the bowl)
 
 
@@ -1197,6 +1198,8 @@ def lip_poses(b_xy, rad, TZ, seed, v=None):
         v = -np.asarray(b_xy, float) / np.linalg.norm(b_xy)          # bowl centre -> this arm's base = outward here
     v = np.asarray(v, float) / np.linalg.norm(v)
     face = np.asarray(b_xy, float) + v * (rad + BOWL_WALL_MM + LIP_OUT_MM)
+    if not LIP_REACH_MM[0] <= np.hypot(*face) <= LIP_REACH_MM[1]:   # never fold the arm into itself (Game 1: >= 175)
+        return None
     z_g = TZ + A.bowl_h - LIP_GRIP_DEPTH_MM; z_h = TZ + A.bowl_h + LIP_HOVER_MM
     tl = np.radians(LIP_LEAN_DEG)
     axz = np.r_[-v * np.sin(tl), -np.cos(tl)]                         # wrist -> fingertips: down and slightly inward
