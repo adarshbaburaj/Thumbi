@@ -238,7 +238,7 @@ class App:
                        command=lambda: DECLUSTER.update(value=bool(self.declust.get()))).pack(side="left", padx=6)
         tk.Checkbutton(opt, text="golden slow speed", variable=self.slow, font=f).pack(side="left")
         tk.Checkbutton(opt, text="COMPETITION freeze (G2/Final; G1 always)", variable=self.comp, font=f).pack(side="left")
-        tk.Label(opt, text="top grasps", font=f).pack(side="left")
+        tk.Label(opt, text="top-grasp share (G2/Final only; Game 1 picks by shape)", font=f).pack(side="left")
         tk.Scale(opt, variable=self.top, from_=0.0, to=1.0, resolution=0.05, orient="horizontal", length=120).pack(side="left")
         grid = tk.Frame(self.root); grid.pack(padx=8, pady=6)
         self.btns = {}
