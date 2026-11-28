@@ -215,6 +215,8 @@ def detect_bins(img):
         m = cv2.morphologyEx(cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
         cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cs = [x for x in cs if cv2.contourArea(x) >= G1_BIN_MIN_AREA]
+        if BIN_COMPLETE:                                  # 07:50: the dark cable strip above the table read as 'green bin'
+            cs = [x for x in cs if cv2.boundingRect(x)[1] + cv2.boundingRect(x)[3] / 2 > BIN_MIN_V]
         if not cs:
             continue
         b = max(cs, key=cv2.contourArea)
@@ -392,6 +394,8 @@ def _bins_from_sam(img, res):
         m = r["mask"]; a = int(m.sum())
         if a < G1_BIN_SAM_MIN_AREA:
             continue
+        if BIN_COMPLETE and (r["box"][1] + r["box"][3]) / 2 <= BIN_MIN_V:
+            continue                                      # 07:50: never a bin above the table (arm bases / cables)
         if lab_ is None:
             lab_ = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
         c, ang = _lab_colour(img, m, lab_)
@@ -529,6 +533,8 @@ def segment_g1(img, bins=None, keep_out=None, rejected=None, diagnostics=False):
     if bins is None:
         bins = detect_bins(img)
     bins = {**{c: b for c, b in bins.items() if c not in sam_bins}, **sam_bins}
+    if BIN_COMPLETE:                                     # user 07:48: a bin cut by the image edge -> predict the full bin
+        bins = complete_clipped_bins(bins, img.shape[1], img.shape[0])
     in_bin = np.zeros(img.shape[:2], np.uint8)
     for b in bins.values():
         if "mask" in b:
@@ -958,6 +964,52 @@ def scene(img, calib):
 # image" = centred between the jaws in the world (along the closing axis). SAM 3 finds the object (works on wrist
 # images: 2026-11-22 test), its colour must match the target's, the pink grips give the closing axis.
 PINK_HSV = ((158, 110, 120), (179, 255, 255))
+BIN_COMPLETE = os.environ.get("CHAND_BIN_COMPLETE") == "1"
+BIN_MIN_V = 130                     # bins are ON the table: box centre below this image row (the tape top is ~150)
+BIN_FULL_PX = (150.0, 115.0)        # fallback full-bin rectangle (long, short) in top px when no bin is fully in view
+
+
+def complete_clipped_bins(bins, W, H, margin=3):
+    """User 07:48: a bin cut by the image edge has its centroid pulled toward the visible part. Complete it: the full bin
+    size comes from the bins that ARE fully in view (median min-area rectangle), the clipped side is extended past the
+    image edge to that size, and u, v = the predicted full-bin centre (b['predicted'] = True, b['visible_uv'] kept)."""
+    rects, full = {}, []
+    for c, b in bins.items():
+        cnt = np.asarray(b["contour"], np.float32).reshape(-1, 2)
+        edges = []
+        if cnt[:, 0].min() <= margin: edges.append((-1.0, 0.0))
+        if cnt[:, 0].max() >= W - 1 - margin: edges.append((1.0, 0.0))
+        if cnt[:, 1].min() <= margin: edges.append((0.0, -1.0))
+        if cnt[:, 1].max() >= H - 1 - margin: edges.append((0.0, 1.0))
+        p = cv2.boxPoints(cv2.minAreaRect(cnt))
+        ax = [p[1] - p[0], p[2] - p[1]]
+        dims = [float(np.linalg.norm(v)) for v in ax]
+        ax = [v / max(d, 1e-6) for v, d in zip(ax, dims)]
+        rects[c] = (p.mean(0), ax, dims, edges)
+        if not edges:
+            full.append(sorted(dims, reverse=True))
+    L, S = (np.median([f[0] for f in full]), np.median([f[1] for f in full])) if full else BIN_FULL_PX
+    out = {}
+    for c, b in bins.items():
+        ctr, ax, dims, edges = rects[c]
+        if not edges:
+            out[c] = b
+            continue
+        ctr = ctr.astype(float).copy(); dims = list(dims)
+        for d in edges:
+            d = np.asarray(d)
+            k = int(np.argmax([abs(ax[0] @ d), abs(ax[1] @ d)]))
+            expect = S if abs(dims[1 - k] - L) < abs(dims[1 - k] - S) else L
+            if dims[k] < 0.95 * expect:
+                ctr += ax[k] * np.sign(ax[k] @ d) * (expect - dims[k]) / 2.0
+                dims[k] = expect
+        h0, h1 = ax[0] * dims[0] / 2, ax[1] * dims[1] / 2
+        poly = np.array([ctr - h0 - h1, ctr + h0 - h1, ctr + h0 + h1, ctr - h0 + h1])
+        nb = dict(b)
+        nb.update(u=float(ctr[0]), v=float(ctr[1]), contour=np.round(poly).astype(np.int32).reshape(-1, 1, 2),
+                  predicted=True, visible_uv=(b.get("u"), b.get("v")))
+        out[c] = nb
+    return out
 COLOUR_STRICT = os.environ.get("CHAND_COLOUR_STRICT") == "1"   # tests 28 Nov: drop bright-pink + colourless detections
 
 

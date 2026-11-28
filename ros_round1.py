@@ -15,6 +15,8 @@ class DeliveryFault(RuntimeError):
 
 def bin_centre(bin_info):
     """Centroid of the observed bin pixels; polygon fallback for older observations."""
+    if bin_info.get("predicted"):                     # 28 Nov: clipped bin completed -> the predicted full-bin centre
+        return float(bin_info["u"]), float(bin_info["v"])
     mask = bin_info.get("mask")
     if mask is not None:
         y, x = np.nonzero(mask)
@@ -112,8 +114,11 @@ def draw_plan(frame, rows, bins, banner=""):
         c = BGR.get(colour, (255, 255, 255))
         p = (int(round(cx)), int(round(cy)))
         cv2.drawMarker(out, p, c, cv2.MARKER_TILTED_CROSS, 26, 3)
-        cv2.putText(out, f"{colour.upper()} centre", (p[0] - 40, p[1] - 18), cv2.FONT_HERSHEY_SIMPLEX, .45, (255, 255, 255), 3)
-        cv2.putText(out, f"{colour.upper()} centre", (p[0] - 40, p[1] - 18), cv2.FONT_HERSHEY_SIMPLEX, .45, (0, 0, 0), 1)
+        lbl_ = f"{colour.upper()} {'predicted ' if b.get('predicted') else ''}centre"
+        cv2.putText(out, lbl_, (p[0] - 40, p[1] - 18), cv2.FONT_HERSHEY_SIMPLEX, .45, (255, 255, 255), 3)
+        cv2.putText(out, lbl_, (p[0] - 40, p[1] - 18), cv2.FONT_HERSHEY_SIMPLEX, .45, (0, 0, 0), 1)
+        if b.get("predicted"):
+            cv2.polylines(out, [np.asarray(b["contour"], np.int32)], True, c, 1)   # the completed (predicted) outline
     for r in rows:
         g = r.get("grasp")
         if g is not None:
