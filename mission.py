@@ -561,6 +561,15 @@ PROX_WATCH = __import__("os").environ.get("CHAND_PROX_WATCH") == "1"   # user 07
 PROX_PX = 110.0                                                         # ~13 cm in the top image
 LINE_TOL_PX = 25.0                                                      # fingertips this far past the line = 'crossed'
 ALONG_TARGET = -0.15                                                        # middle of the user's teleop grasps (-0.06..-0.24)
+# 16:50 WRIST SERVO (user: build the one with the highest assurance): 138 live closes 27-28 Nov - inside this DEMO-LIKE window
+# (object centred and DEEP between the jaws, like the user's hand grasps) 29/33 grasped (88 %), the old 'ON' outside it 18/52
+# (35 %). At the grasp height: step across/along (measured response per step), then down (touch-stop), until inside the window.
+# The close decision itself stays the old one (no regression): servo only moves the jaws toward the better spot.
+SERVO = __import__("os").environ.get("CHAND_SERVO", "1") != "0"
+SERVO_WIN_E, SERVO_WIN_F, SERVO_WIN_W = 0.08, (-0.30, -0.05), 0.42
+SERVO_TGT_F = -0.17                 # middle of the window = the user's demos (along median ~ -0.17, w ~0.5)
+SERVO_STEPS = int(__import__("os").environ.get("CHAND_SERVO_STEPS") or 5)
+SERVO_STEP_MM, SERVO_DOWN_STEP_MM, SERVO_DOWN_MAX_MM = 6.0, 2.5, 5.0   # down: never more than 5 mm below the plan
 assert LEVEL in ("smart", "okay", "dumb"), f"CHAND_LEVEL must be smart|okay|dumb, not {LEVEL!r}"
 if LEVEL == "dumb":
     GRASP_ZONE = False
@@ -1963,7 +1972,10 @@ def g1_main():
                                     rec["preclose_joints_deg"] = mv.read().tolist()
                                     if not TRY_CLOSE and ("e" not in z_ or (not z_.get("ok") and not ALONG_NUDGE and not FIXED_JAW)):   # tests: ROS nudges too
                                         raise _JobAbort(f"grasp zone: {z_['why']}")
-                                for k_ in range(0 if (ros_round and not ALONG_NUDGE) or LEVEL != "smart" else ZONE_NUDGES + (2 if ALONG_NUDGE else 0)):
+                                servo_ran = bool(SERVO and not FIXED_JAW and LEVEL == "smart" and "f" in z_)
+                                if servo_ran:
+                                    z_ = servo_window(a, o, mv, z_, tag, gdir, rec)
+                                for k_ in range(0 if servo_ran or (ros_round and not ALONG_NUDGE) or LEVEL != "smart" else ZONE_NUDGES + (2 if ALONG_NUDGE else 0)):
                                     if z_["ok"]:
                                         break
                                     # TESTS 28 Nov (CHAND_ALONG_NUDGE=1): the user's 8 teleop grasps sit at along -0.06..-0.24 (deeper),
@@ -2602,6 +2614,82 @@ def g1_main():
                 pass
             finally:
                 info["assist"] = None
+
+    def servo_window(a, o, mv, z_, tag, gdir, rec):
+        """16:50 WRIST SERVO at the grasp height: move the jaws until the object sits in the demo-like window
+        (|e| <= 0.08, -0.30 <= f <= -0.05, w >= 0.42 -> 29/33 grasped live). Across + along first (one combined
+        horizontal step <= 6 mm; the size/sign of each axis is re-measured from the image after every step), then DOWN
+        in 2.5 mm steps (<= 5 mm below the plan) with a touch stop: a joint load / lag rise -> back up, no more down.
+        Returns the last zone dict (the caller keeps the old close/skip rule)."""
+        in_win = lambda z: ("f" in z and abs(z["e"]) <= SERVO_WIN_E and SERVO_WIN_F[0] <= z["f"] <= SERVO_WIN_F[1]
+                            and z["w"] >= SERVO_WIN_W)
+        log_ = rec.setdefault("servo", [])
+        sc = arms[a].setdefault("servo_scale", {"e": 1.0, "f": 1.0})      # measured: real response / predicted, per arm
+        down_mm, down_ok, base_ = 0.0, True, None
+        for k in range(SERVO_STEPS):
+            if "f" not in z_ or in_win(z_):
+                break
+            mm_per_gap = OBJ_W_MM.get(o["size"], 30.0) / max(z_["w"], 0.2)
+            Tq = kin.fk(mv.q); xh = Tq[:3, 0].copy(); xh[2] = 0.0; xh /= max(1e-6, np.linalg.norm(xh))
+            yh = np.array([-xh[1], xh[0], 0.0])
+            sg = arms[a].setdefault("along_sign", ALONG_SIGN0)
+            fs = (arms[a].get("finger_sign") or 1.0) * arms[a].setdefault("servo_e_sign", 1.0)   # servo-only flip
+            horiz = abs(z_["e"]) > SERVO_WIN_E or not SERVO_WIN_F[0] <= z_["f"] <= SERVO_WIN_F[1]
+            if horiz:
+                e_mm = z_["e"] * mm_per_gap / sc["e"] if abs(z_["e"]) > SERVO_WIN_E / 2 else 0.0
+                f_mm = (z_["f"] - SERVO_TGT_F) * mm_per_gap / sc["f"] if not SERVO_WIN_F[0] <= z_["f"] <= SERVO_WIN_F[1] else 0.0
+                if np.hypot(e_mm, f_mm) > 45.0:                  # implausible (wrong object / bad width) -> stop
+                    log_.append({"k": k, "stop": f"implausible {e_mm:+.0f}/{f_mm:+.0f} mm"}); break
+                e_mm = float(np.clip(e_mm, -SERVO_STEP_MM, SERVO_STEP_MM)); f_mm = float(np.clip(f_mm, -SERVO_STEP_MM, SERVO_STEP_MM))
+                d = -fs * e_mm * xh + sg * f_mm * yh
+                what = f"across {e_mm:+.1f} / along {f_mm:+.1f} mm"
+            else:                                                # centred and deep enough, object looks small = too high
+                if not down_ok or down_mm + SERVO_DOWN_STEP_MM > SERVO_DOWN_MAX_MM + 1e-6:
+                    log_.append({"k": k, "stop": "down limit"}); break
+                d = np.array([0.0, 0.0, -SERVO_DOWN_STEP_MM]); what = f"down {SERVO_DOWN_STEP_MM:.1f} mm"
+            q_n, e_ik = kin.ik(Tq[:3, 3] + d, mv.q, down=False, axis=Tq[:3, 2])
+            if e_ik > 3.0:
+                log_.append({"k": k, "stop": f"no IK ({what})"}); break
+            if DRY:
+                log_.append({"k": k, "dry": what}); break
+            q_prev = np.asarray(mv.q, float).copy(); z0 = z_
+            if not horiz and base_ is None:
+                base_ = np.mean([(mv.read(), np.abs(np.asarray(mv.load, float)).copy())[1] for _ in range(3)], axis=0)
+            mv.move(q_n, settle_s=0.3)
+            if not horiz:
+                qm_ = mv.read(); ld_ = np.abs(np.asarray(mv.load, float))
+                dl_ = float((ld_ - base_)[[1, 2, 3]].max()); lag_ = float(np.abs(np.asarray(q_n) - qm_)[[1, 2]].max())
+                if dl_ > FIXED_JAW_TOUCH_LOAD or lag_ > FIXED_JAW_TOUCH_ERR_DEG:
+                    mv.move(q_prev, settle_s=0.2); down_ok = False      # touched the table/object: back up, no more down
+                    log_.append({"k": k, "touch": f"load +{dl_:.0f} %, lag {lag_:.1f} deg -> back up"})
+                    print(f"  [{a}] servo: TOUCH on the way down (load +{dl_:.0f} %, lag {lag_:.1f} deg) -> back up", flush=True)
+                    continue
+                down_mm += SERVO_DOWN_STEP_MM
+            w_img = cam.fresh(f"{a}_wrist", settle_frames=1)
+            z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_servo{k + 1}.jpg")
+            rec["zone"].append(z_)
+            if horiz and "f" in z_:                              # measure: how far did the image move vs predicted?
+                for ax, cmd in (("e", e_mm), ("f", f_mm)):
+                    if abs(cmd) < 1.0:
+                        continue
+                    pred_d = cmd * sc[ax] / mm_per_gap                     # gap units this step should have removed
+                    real_d = (z0[ax] - z_[ax])                             # gap units it actually removed
+                    ratio = real_d / pred_d * sc[ax] if abs(pred_d) > 1e-6 else sc[ax]
+                    if ratio < -0.2 and abs(real_d) > 0.04 and ax == "f":                        # went the wrong way along: flip this arm's sign
+                        arms[a]["along_sign"] = -sg; ratio = -ratio
+                        print(f"  [{a}] servo: along went the wrong way -> sign flipped for this arm", flush=True)
+                    if ratio < -0.2 and abs(real_d) > 0.04 and ax == "e":
+                        arms[a]["servo_e_sign"] = -arms[a]["servo_e_sign"]; ratio = -ratio
+                        print(f"  [{a}] servo: across went the wrong way -> grip side flipped for this arm", flush=True)
+                    sc[ax] = float(np.clip(0.5 * sc[ax] + 0.5 * ratio, 0.4, 2.5))
+            log_.append({"k": k, "move": what, "zone": {kk: z_.get(kk) for kk in ("e", "f", "w")}, "scale": dict(sc)})
+            print(f"  [{a}] servo {k + 1}: {what} -> {z_.get('why')}"
+                  + (f" (e {z_['e']:+.2f} f {z_['f']:+.2f} w {z_['w']:.2f})" if "f" in z_ else ""), flush=True)
+        ok_ = in_win(z_)
+        rec["servo_in_window"] = ok_
+        print(f"  [{a}] servo: {'IN the demo window' if ok_ else 'not in the window -> old rule decides'}"
+              + (f" after {len([l for l in log_ if 'move' in l])} steps" if log_ else ""), flush=True)
+        return z_
 
     def stand_up(a):
         """13:20 user: from rest, first STAND UP (park pose, high, gripper down) slowly, then go for the object."""
