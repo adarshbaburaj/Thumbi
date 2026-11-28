@@ -113,8 +113,11 @@ def find_held_cube(img, prior_px, radius=110):
     return None if best is None else (round(best[1], 1), round(best[2], 1), int(best[3]))
 
 
-def find_cube(img):
-    """Largest red blob outside the bin box, anywhere in the image (the calibration cube is the only one)."""
+def find_cube(img, static=None, predict=None, min_area=None):
+    """Largest red blob outside the bin box, anywhere in the image (the calibration cube is the only one).
+    28 Nov (camera raised: cube ~half the pixels, half a red bin + other red things at the image edges):
+    static = bool mask of red that did NOT move between earlier rest photos (bin edges, props) -> ignored;
+    predict = (u, v) from the provisional fit -> the blob NEAREST to it wins instead of the largest."""
     m = cube_mask(img)
     import cv2
     cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -123,14 +126,21 @@ def find_cube(img):
     best = None
     for c in cs:
         a = cv2.contourArea(c)
-        if a < perceive.MIN_AREA:
+        if a < (perceive.MIN_AREA if min_area is None else min_area):
             continue
+        if static is not None:
+            blob = np.zeros(m.shape, np.uint8); cv2.drawContours(blob, [c], -1, 1, -1)
+            if (static & (blob > 0)).sum() > 0.5 * max(1, (blob > 0).sum()):
+                continue                               # red that was already there with the cube elsewhere
+        if predict is not None:
+            mo = cv2.moments(c)
+            a = -float(np.hypot(mo["m10"] / mo["m00"] - predict[0], mo["m01"] / mo["m00"] - predict[1]))   # nearest wins
         (cx, cy), _, _ = cv2.minAreaRect(c)
         if x0 <= cx <= x1 and y0 <= cy <= y1:
             continue
         if red_bin is not None and cv2.pointPolygonTest(red_bin["contour"], (float(cx), float(cy)), False) >= 0:
             continue                                   # the red bin
-        if NEWCAM and (cy < perceive.G1_ARM_ZONE_V or a > 4000):
+        if NEWCAM and (cy < perceive.G1_ARM_ZONE_V or cv2.contourArea(c) > 4000):
             continue                                   # arm zone (top of the image) / not a cube
         if best is None or a > best[0]:
             best = (a, cx, cy)
@@ -163,6 +173,20 @@ def fit_affine(px, mm):
         Ai = np.linalg.lstsq(np.c_[px[k], np.ones(k.sum())], mm[k], rcond=None)[0].T
         loo.append(float(np.linalg.norm(np.r_[px[i], 1] @ Ai.T - mm[i])))
     return A, err, np.array(loo)
+
+
+def robust_affine(px, mm, min_keep=6):
+    """28 Nov: one bad point (cube slipped / wrong blob) dragged the 27 Nov fits to LOO max 38-42 mm. Drop the worst
+    leave-one-out point while it is > max(10 mm, 3x median) and > min_keep points remain. Returns A, err, loo, kept idx."""
+    idx = np.arange(len(px))
+    while True:
+        A, err, loo = fit_affine(px[idx], mm[idx])
+        w = int(np.argmax(loo))
+        if len(idx) <= min_keep or loo[w] <= max(10.0, 3.0 * float(np.median(loo))):
+            return A, err, loo, idx
+        print(f"  OUTLIER dropped: px {px[idx[w]].round(0).tolist()} <-> mm {mm[idx[w]].round(0).tolist()} "
+              f"(leave-one-out {loo[w]:.1f} mm, median {np.median(loo):.1f})", flush=True)
+        idx = np.delete(idx, w)
 
 
 def main():
@@ -210,6 +234,10 @@ def main():
                 break
             mv.gripper(g_open, wait=0.4)
         hand_gripped = True                     # the first grip is by hand: that placement is not exact
+        # 28 Nov: red that stays put while the cube moves (bin edges, props at the image edge) is never 'the cube'.
+        # Start: the photo with the cube in the jaws at rest; then AND with every rest photo (cube elsewhere each time)
+        static_red = cube_mask(cam.fresh("top", settle_frames=4)) > 0
+        flat_pt = None
         for i, c in enumerate(spots):
             n_flat = sum(not p.get("held") for p in points); n_held = sum(bool(p.get("held")) for p in points)
             if n_flat >= N and (not HEIGHTS or n_held >= HELD_MIN):
@@ -245,13 +273,20 @@ def main():
             mv.move(rest)                                               # out of the camera view
             time.sleep(0.3)
             img_rest = cam.fresh("top", settle_frames=4)
-            px = find_cube(img_rest)
+            pred = (float(u), float(v)) if spread_ok else None       # where the provisional fit expects the cube
+            stat_ = cv2.dilate(static_red.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+            px = find_cube(img_rest, static=stat_, predict=pred, min_area=150)
+            static_red &= cube_mask(img_rest) > 0
+            if px is not None and pred is not None and np.hypot(px[0] - pred[0], px[1] - pred[1]) > 40:
+                print(f"    CHECK: cube found {np.hypot(px[0] - pred[0], px[1] - pred[1]):.0f} px from where the fit "
+                      f"expects it {np.round(pred).tolist()} (slipped cube / wrong blob?) -> the robust fit decides", flush=True)
             rest_img[0] = img_rest            # arm at rest: the obstacle guard uses THIS view (not one with the arm over the table)
             say(f"spot {i + 1}/{len(spots)}: camera sees the cube at px {px}")
             if px is not None:
                 z_top = calib["rock_top_z_mm"] + (touch + 1.0 if touch is not None else 0.0)   # where the cube really sits
-                points.append({"px": list(px), "xyz_mm": [round(float(c[0]), 1), round(float(c[1]), 1), round(z_top, 1)],
-                               "hand": bool(hand_gripped), "touch_mm": touch})
+                flat_pt = {"px": list(px), "xyz_mm": [round(float(c[0]), 1), round(float(c[1]), 1), round(z_top, 1)],
+                           "hand": bool(hand_gripped), "touch_mm": touch, "pred_px": None if pred is None else np.round(pred, 1).tolist()}
+                points.append(flat_pt)
                 json.dump(points, open(HERE / f"selfcal_points_{ARM}.json", "w"), indent=1)
                 print(f"  spot {i + 1}: mm {np.round(c, 1).tolist()} <- px {px}", flush=True)
             # pick it up again from where we put it (no camera needed: we know where it is)
@@ -259,6 +294,9 @@ def main():
             mv.follow(plan["descend"][1:], grip=g_open, peak_deg_s=25); mv.move(plan["q_grasp"], grip=g_open, settle_s=1.0)
             ff = mv.grasp_ff(execute.GRIP_CLOSED)
             hand_gripped = not ff["held"]
+            if flat_pt is not None and px is not None:
+                flat_pt["repick"] = bool(ff["held"])
+                json.dump(points, open(HERE / f"selfcal_points_{ARM}.json", "w"), indent=1)
             print(f"    re-pick: {'OK' if ff['held'] else 'MISSED'} (contact {ff['contact']})", flush=True)
             mv.follow(plan["lift"][1:], peak_deg_s=25)
             if HEIGHTS and ff["held"] and px is not None:
@@ -311,10 +349,25 @@ def main():
     elif len(points) >= 5:
         held_pts = [p for p in points if p.get("held")]
         points_flat = [p for p in points if not p.get("held")]
-        use = [p for p in points_flat if not p.get("hand")]            # hand-gripped placements are not exact
-        use = use if len(use) >= 8 else points_flat
+        use = [p for p in points_flat if not p.get("hand") and p.get("repick", True)]   # hand-gripped placements are not exact;
+        if len(use) < 8:                                               # 28 Nov: re-pick missed = cube not where the arm thinks
+            use = [p for p in points_flat if p.get("repick", True)]
+            use = use if len(use) >= 6 else points_flat
         px = np.array([p["px"] for p in use], float); mm = np.array([p["xyz_mm"][:2] for p in use], float)
-        A, err, loo = fit_affine(px, mm)
+        A, err, loo, kept = robust_affine(px, mm)
+        bad_xy = [tuple(use[i]["xyz_mm"][:2]) for i in range(len(use)) if i not in set(kept.tolist())]
+        bad_xy += [tuple(p["xyz_mm"][:2]) for p in points_flat if p not in use]
+        points = [p for p in points if not (p.get("held") and tuple(p["xyz_mm"][:2]) in bad_xy)]
+        held_pts = [p for p in points if p.get("held")]
+        A_old = np.asarray(calib["A_px_to_mm"], float)
+        e_old = np.linalg.norm(np.c_[px[kept], np.ones(len(kept))] @ A_old.T - mm[kept], axis=1)
+        print(f"FLAT FIT: {len(kept)}/{len(use)} points kept; new leave-one-out mean {np.mean(loo):.1f} max {np.max(loo):.1f} mm | "
+              f"the CURRENT {CALIB.name} on these points: mean {e_old.mean():.1f} max {e_old.max():.1f} mm", flush=True)
+        for i_, k_ in enumerate(kept):
+            print(f"   mm {mm[k_].round(0).tolist()} px {px[k_].round(0).tolist()} fit {err[i_]:.1f} loo {loo[i_]:.1f}", flush=True)
+        if np.mean(loo) >= e_old.mean() and "--force" not in sys.argv:
+            print(f"NOT better than the current {CALIB.name} -> NOT written (points kept; --force to write anyway)", flush=True)
+            return
         old = CALIB.with_name(CALIB.stem + "_before_selfcal.json"); old.write_text(CALIB.read_text())
         calib.update({"A_px_to_mm": A.tolist(), "n": len(points), "fit_err_mm": err.round(1).tolist(), "loo_err_mm": loo.round(1).tolist(),
                       "method": "selfcal (arm places cube, camera finds it)", "t": time.strftime("%Y-%m-%d %H:%M:%S")})
@@ -349,12 +402,19 @@ def main():
                   f"leave-one-out {np.mean(loo_c) if loo_c else float('nan'):.1f} mm (max {max(loo_c) if loo_c else float('nan'):.1f})", flush=True)
             enough = len(Xh) >= (3 if cam_z is not None else 6)     # 3 lifted points gave an unstable free fit (run 2)
             ok_c = enough and loo_c and max(loo_c) < 0.6 * np.mean(err_f) and 150 < Cc[2] - tzz < 2500
+            oc = None
             if ok_c:
                 calib.update({"camera_mm": Cc, "camera_fit": {"n": len(Xh), "loo_mm": np.round(loo_c, 1).tolist(),
                               "flat_err_mm": round(float(np.mean(err_f)), 1), "cam_height_given": CAM_H, "t": time.strftime("%Y-%m-%d %H:%M:%S")}})
                 # the other arm sees the same camera: move C through px space into its frame (plane z0 point), same height
                 other = HERE / {"right": "calib_left.json", "left": "calib.json"}[ARM]
                 oc = json.loads(other.read_text())
+                ocf = oc.get("camera_fit") or {}
+                today = time.strftime("%Y-%m-%d")      # 28 Nov: the left run overwrote the right's fresh (DLT-only) calibration
+                if (ocf and not ocf.get("from_arm") and str(ocf.get("t", "")).startswith(today)) or str(oc.get("t", "")).startswith(today):
+                    print(f"  {other.name} was calibrated today -> its camera model is not overwritten", flush=True)
+                    oc = None
+            if ok_c and oc is not None:
                 Ai = np.linalg.inv(np.vstack([np.asarray(calib["A_px_to_mm"], float), [0, 0, 1]]))
                 uv = (Ai @ [Cc[0], Cc[1], 1.0])[:2]
                 oxy = perceive.to_mm(*uv, oc)
@@ -363,15 +423,19 @@ def main():
                 other.with_name(other.stem + "_before_camfit.json").write_text(other.read_text())
                 other.write_text(json.dumps(oc, indent=1))
                 print(f"  camera centre also written to {other.name} (its frame: {np.round([oxy[0], oxy[1], oz], 0).tolist()})", flush=True)
-            else:
+            elif not ok_c:
                 print("  camera centre NOT used (not clearly better than flat, or implausible height)", flush=True)
                 # 27 Nov: drop a camera centre left over from an EARLIER calibration (perceive.to_mm_z_base prefers
                 # camera_mm over the new P_mm_to_px -> a moved camera's old centre silently won)
                 for k_ in ("camera_mm", "camera_fit"):
                     if calib.pop(k_, None) is not None:
                         print(f"  removed stale {k_} from the previous calibration", flush=True)
+        if len(held_pts) < 12:                                         # 28 Nov: a 3D model of the OLD camera position must not survive
+            for k_ in ("P_mm_to_px", "P_n", "P_reproj_px_mean", "P_loo_mm", "P_loo_mm_mean"):
+                if calib.pop(k_, None) is not None and k_ == "P_mm_to_px":
+                    print("  removed stale P_mm_to_px (3D camera) from the previous calibration", flush=True)
         if len(held_pts) >= 12:                                        # full DLT only with plenty of lifted points
-            P3 = [p for p in points if not p.get("hand")]
+            P3 = [p for p in points if not p.get("hand") and p.get("repick", True)]   # 28 Nov: missed re-pick = cube not where the arm thinks
             X = np.array([p["xyz_mm"] for p in P3], float); U = np.array([p["px"] for p in P3], float)
             P, rep = perceive.fit_dlt(X, U)
             loo = []
@@ -384,7 +448,7 @@ def main():
             print(f"3D CAMERA: n={len(X)} ({len(held_pts)} held), reprojection {rep.mean():.2f} px, leave-one-out "
                   f"{np.mean(loo):.1f} mm (max {np.max(loo):.1f})", flush=True)
         CALIB.write_text(json.dumps(calib, indent=1))
-        print(f"WROTE {CALIB.name}: n={len(points)} fit mean {np.mean(err):.1f} mm, leave-one-out mean {np.mean(loo):.1f} mm (max {np.max(loo):.1f})", flush=True)
+        print(f"WROTE {CALIB.name}: n={len(points)} flat fit mean {np.mean(err):.1f} mm (3D model: {calib.get('P_loo_mm_mean', 'none')} mm LOO)", flush=True)
     else:
         print(f"only {len(points)} points: calibration NOT written", flush=True)
 

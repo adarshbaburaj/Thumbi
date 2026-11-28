@@ -16,8 +16,13 @@ import kin, perceive, brain
 HERE = Path(__file__).parent
 REC = HERE / "recordings"
 J = [f"{j}.pos" for j in kin.JOINTS]
-LEADER_PORT, ARM_ID = "/dev/ttyLeaderRight", "thumbi_right"   # follower port: two_arm.PORTS (the old map here was swapped)
-WRIST_CAM = "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0"
+# 28 Nov: --arm right|left and --grasps (GRASP MEASUREMENT: N teleop pick+drops -> where YOUR jaws were vs the object,
+# judged by the SAME grasp-zone check the robot uses; writes recordings/grasps_*/grasps.json only, never skill.json)
+ARM = "left" if "--arm" in sys.argv and sys.argv[sys.argv.index("--arm") + 1] == "left" else "right"
+GRASPS = "--grasps" in sys.argv
+LEADER_PORT, ARM_ID = {"right": ("/dev/ttyLeaderRight", "thumbi_right"), "left": ("/dev/ttyLeaderLeft", "thumbi_left")}[ARM]
+WRIST_CAM = {"right": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.3:1.0-video-index0",
+             "left": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.1.4:1.0-video-index0"}[ARM]
 
 
 def _cam(path):
@@ -31,18 +36,22 @@ def record():
     from PIL import Image, ImageTk
     from lerobot.teleoperators.so_leader import SOLeader, SOLeaderTeleopConfig
     import two_arm
-    follower = two_arm.connect("right")              # refuses a port <-> calibration mismatch
+    follower = two_arm.connect(ARM)                  # refuses a port <-> calibration mismatch
     leader = SOLeader(SOLeaderTeleopConfig(port=LEADER_PORT, id=ARM_ID))
     leader.connect(calibrate=False)
     top, wrist = _cam(perceive.TOP_CAM), _cam(WRIST_CAM)
     root = tk.Tk(); root.title("chand teach"); panel = tk.Label(root); panel.pack()
     keys = []
     root.bind("<Key>", lambda e: keys.append(e.char.lower() if e.char else ""))
-    root.protocol("WM_DELETE_WINDOW", lambda: keys.append("q"))
+    root.protocol("WM_DELETE_WINDOW", lambda: (print("window closed", flush=True), keys.extend(["q", "q"])))
     teleop, rec, rows, frames, wframes = False, False, [], [], []
     msg = "PAUSED: match leader to follower, SPACE. Arm at rest, then R to start recording"
     REC.mkdir(exist_ok=True)
-    out = REC / time.strftime("demo_%H%M%S")
+    out = REC / time.strftime(f"grasps_{ARM}_%H%M%S" if GRASPS else "demo_%H%M%S")
+    qt = [0.0, False]
+    takes = []                                # 28 Nov (user: "re-record"): every R..R is its own take; X discards
+    tops, wrists, n_loop = [], [], 0          # --grasps: JPEGs at ~10 Hz (a 2-min set of raw frames would be ~3 GB)
+    root.title(f"chand teach: {ARM.upper()} arm" + (" - GRASP MEASUREMENT" if GRASPS else ""))
     t0 = None
     try:
         while True:
@@ -54,24 +63,62 @@ def record():
             obs = follower.get_observation()
             if rec:
                 rows.append([time.time() - t0] + [obs[k] for k in J] + [obs["gripper.pos"], act["gripper.pos"]])
-                frames.append(f); wframes.append(w if ok2 else None)
+                if GRASPS:
+                    n_loop += 1
+                    if n_loop % 3 == 0 or len(tops) == 0:
+                        tops.append((rows[-1][0], cv2.imencode(".jpg", f)[1]))
+                        if ok2: wrists.append((rows[-1][0], cv2.imencode(".jpg", w)[1]))
+                else:
+                    frames.append(f); wframes.append(w if ok2 else None)
             view = f.copy()
+            if GRASPS and ok2:      # user 28 Nov: teleop from the camera feeds -> top | wrist side by side
+                view = np.hstack([cv2.resize(view, (560, 420)), cv2.resize(w, (560, 420))])
             cv2.putText(view, f"{'REC %.1fs' % (time.time() - t0) if rec else 'not recording'} | {'teleop' if teleop else 'PAUSED'}",
                         (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255) if rec else (0, 128, 0), 2)
-            cv2.putText(view, msg, (8, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 0, 0), 2)
+            cv2.putText(view, msg, (8, view.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 0, 0), 2)
             img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB)))
             panel.configure(image=img); panel.image = img; root.update()
             c = keys.pop(0) if keys else ""
+            if c:
+                print(f"key {c!r}", flush=True)
+            if GRASPS and c == "q" and rec:               # 28 Nov: Q while recording lost a whole set -> save, then quit
+                c, qt[1] = "r", True
+            elif GRASPS and c == "q":                      # 28 Nov: the window closed twice by a stray Q -> confirm
+                if time.time() - qt[0] > 2.0:
+                    qt[0] = time.time(); msg = "press Q AGAIN within 2 s to quit"; c = ""
             if c == " ":
                 teleop = not teleop; msg = "teleop ON" if teleop else "PAUSED (follower holds)"
+            elif GRASPS and c == "x":
+                if rec:
+                    rec = False; msg = "take DISCARDED (not saved). R = record again"
+                elif takes:
+                    import shutil
+                    gone = takes.pop(); shutil.rmtree(gone, ignore_errors=True)
+                    msg = f"deleted last take {gone.name}. R = record again"
+                print(msg, flush=True)
             elif c == "r":
                 if not rec:
+                    if GRASPS:
+                        out = REC / time.strftime(f"grasps_{ARM}_%H%M%S")
                     rec, t0, rows, frames, wframes = True, time.time(), [], [], []
-                    msg = "RECORDING: pick ONE red rock, drop it in the bin, back to rest, then R"
+                    tops, wrists, n_loop = [], [], 0
+                    msg = ("RECORDING: grasp, lift, drop in a bin, back near rest; R = save, X = discard" if GRASPS
+                           else "RECORDING: pick ONE red rock, drop it in the bin, back to rest, then R")
                 else:
                     rec = False
                     out.mkdir(parents=True, exist_ok=True)
                     np.save(out / "joints.npy", np.array(rows))
+                    if GRASPS:
+                        for sub, lst in (("top", tops), ("wrist", wrists)):
+                            (out / sub).mkdir(exist_ok=True)
+                            for t_, b_ in lst:
+                                (out / sub / f"{t_:08.3f}.jpg").write_bytes(b_.tobytes())
+                        takes.append(out)
+                        msg = f"saved take {len(takes)} ({rows[-1][0]:.1f}s). R = next take, X = delete it, Q = done"
+                        print(msg, flush=True)
+                        if qt[1]:
+                            break
+                        continue
                     cv2.imwrite(str(out / "top_first.jpg"), frames[0]); cv2.imwrite(str(out / "top_last.jpg"), frames[-1])
                     vw = cv2.VideoWriter(str(out / "top.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 30, (640, 480))
                     for fr in frames: vw.write(fr)
@@ -89,7 +136,7 @@ def record():
         try: root.destroy()
         except Exception: pass
         follower.disconnect(); leader.disconnect()
-    return out
+    return takes if GRASPS else out
 
 
 def segment(D, gap=4.0, min_s=0.5):
@@ -193,8 +240,114 @@ def ask_rule(skill, before, after, dry):
     return rule
 
 
+def holds(D, gap=4.0, min_s=0.5):
+    """Every stretch where the object blocks the gripper (measured > commanded by gap) for >= min_s."""
+    t, g, gc = D[:, 0], D[:, 6], D[:, 7]
+    hold = (g - gc) > gap
+    out, i = [], 0
+    while i < len(hold):
+        if hold[i]:
+            j = i
+            while j < len(hold) and hold[j]:
+                j += 1
+            if t[j - 1] - t[i] >= min_s:
+                k = i
+                while k > 0 and g[k - 1] > g[k] + 0.05:        # back to where the closing began
+                    k -= 1
+                out.append((k, i, j - 1))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def measure(out):
+    """Per grasp: the object (top camera, first frame), YOUR jaw pose at the close (FK), and the robot's own
+    grasp-zone verdict on the wrist frame just before your jaws closed."""
+    import json as _j
+    D = np.load(out / "joints.npy"); t = D[:, 0]; Q = D[:, 1:6]
+    cal = _j.loads((HERE / ("calib.json" if ARM == "right" else "calib_left.json")).read_text())
+    tz = cal["rock_top_z_mm"] - cal.get("rock_height_mm", 30.0)
+    tf = sorted((out / "top").glob("*.jpg")); wf = sorted((out / "wrist").glob("*.jpg"))
+    wt = np.array([float(f.stem) for f in wf])
+    img0 = cv2.imread(str(tf[0]))
+    objs, _bins = perceive.segment_g1(img0)
+    crops = []
+    for o in objs:
+        o["xy"] = np.array(perceive.to_mm_z(o["u"], o["v"], tz + 15.0, cal))
+        a_ = np.radians(float(o.get("angle_deg") or 0.0))      # object orientation: image angle -> arm frame
+        p1 = np.array(perceive.to_mm_z(o["u"] + 20 * np.cos(a_), o["v"] + 20 * np.sin(a_), tz + 15.0, cal))
+        o["ang_arm"] = float(np.degrees(np.arctan2(*(p1 - o["xy"])[::-1])))
+        x0, y0, x1, y1 = [int(v) for v in o["box"]] if o.get("box") is not None else (int(o["u"]) - 40, int(o["v"]) - 40, int(o["u"]) + 40, int(o["v"]) + 40)
+        crops.append(img0[max(0, y0 - 15):y1 + 15, max(0, x0 - 15):x1 + 15])
+    shapes = perceive.classify_shapes(crops) if crops else []
+    label = sys.argv[sys.argv.index("--shape") + 1] if "--shape" in sys.argv else None
+    for o, sh in zip(objs, shapes):
+        o["shape"] = label or sh
+    used, res = set(), []
+    for n, (k, i_held, i_rel) in enumerate(holds(D)):
+        T = kin.fk(Q[k]); tip = T[:3, 3]
+        if tip[2] - tz > 80.0:                     # a squeeze while carrying / at the bin, not a pick from the table
+            print(f"hold {n + 1}: tip {tip[2] - tz:.0f} mm above the table -> carry squeeze, not a grasp (skipped)", flush=True)
+            continue
+        cands = [(np.hypot(*(o["xy"] - tip[:2])), m) for m, o in enumerate(objs) if m not in used]
+        d, m = min(cands) if cands else (None, None)
+        o = objs[m] if m is not None else None
+        if m is not None:
+            used.add(m)
+        r = {"n": n + 1, "t_close_s": round(float(t[k]), 2), "held_s": round(float(t[i_rel] - t[i_held]), 1),
+             "q_close": Q[k].round(1).tolist(), "tip_mm": tip.round(1).tolist(), "tip_above_table_mm": round(float(tip[2] - tz), 1),
+             "tool_z": T[:3, 2].round(3).tolist(), "jaw_x": T[:3, 0].round(3).tolist()}
+        if o is not None:
+            jaw = float(np.degrees(np.arctan2(T[1, 0], T[0, 0])))        # jaws close along tip-frame x (table projection)
+            r.update(shape=o.get("shape"), jaw_minus_obj_deg=round(((jaw - o["ang_arm"]) % 180.0), 1),
+                     tilt_from_vertical_deg=round(float(np.degrees(np.arccos(np.clip(-T[2, 2], -1, 1)))), 1))
+            r.update(colour=o["colour"], size=o.get("size"), obj_mm=o["xy"].round(1).tolist(), obj_angle_deg=o.get("angle_deg"),
+                     tip_minus_obj_mm=(tip[:2] - o["xy"]).round(1).tolist(), nearest_mm=round(float(d), 1))
+            if len(wt):
+                j_ = int(np.argmin(np.abs(wt - (t[k] - 0.25))))        # jaws still open, around the object
+                img = cv2.imread(str(wf[j_]))
+                z = perceive.grasp_zone(img, o["colour"], save=str(out / f"zone_{n + 1}.jpg"))
+                r["zone"] = {kk: z.get(kk) for kk in ("ok", "e", "f", "w", "why")}
+        res.append(r)
+        zz = r.get("zone", {})
+        print(f"grasp {n + 1}: {r.get('shape')} {r.get('size')} tilt {r.get('tilt_from_vertical_deg')} deg, jaw-vs-object {r.get('jaw_minus_obj_deg')} deg | {r.get('colour')} at {r.get('obj_mm')} | your tip-obj {r.get('tip_minus_obj_mm')} mm, "
+              f"tip {r['tip_above_table_mm']} mm above table, roll {Q[k][4]:.0f} (obj angle {r.get('obj_angle_deg')}) | "
+              f"robot's zone check on YOUR grasp: {zz.get('why')} (across {zz.get('e')}, along {zz.get('f')}, width {zz.get('w')})", flush=True)
+    (out / "grasps.json").write_text(_j.dumps(res, indent=1, default=float))
+    print(f"{len(res)} grasps -> {out / 'grasps.json'}", flush=True)
+    summary()
+
+
+def summary():
+    """All measured grasps of this arm, per shape + size: medians the planner can copy."""
+    import json as _j
+    from collections import defaultdict
+    G = defaultdict(list)
+    for f in sorted(REC.glob(f"grasps_{ARM}_*/grasps.json")):
+        for r in _j.loads(f.read_text()):
+            if r.get("tip_above_table_mm", 0) <= 80.0:
+                G[(r.get("shape"), r.get("size"))].append(r)
+    print(f"\n=== {ARM.upper()} arm: your grasps per shape (median over demos) ===", flush=True)
+    for (sh, sz), rs in sorted(G.items(), key=str):
+        med = lambda k: (float(np.median([r[k] for r in rs if r.get(k) is not None])) if any(r.get(k) is not None for r in rs) else None)
+        zf = [r["zone"]["f"] for r in rs if r.get("zone", {}).get("f") is not None]
+        ze = [r["zone"]["e"] for r in rs if r.get("zone", {}).get("e") is not None]
+        print(f"  {sh} {sz}: n={len(rs)} tip {med('tip_above_table_mm')} mm above table, tilt {med('tilt_from_vertical_deg')} deg, "
+              f"jaw-vs-object {[r.get('jaw_minus_obj_deg') for r in rs]} deg, zone across {np.round(ze, 2).tolist()} "
+              f"along {np.round(zf, 2).tolist()} (robot limits: across +-0.08, along -0.40..+0.10)", flush=True)
+
+
 if __name__ == "__main__":
     dry = "--dry" in sys.argv
+    if GRASPS and "--summary" in sys.argv:
+        summary(); sys.exit(0)
+    if GRASPS:
+        outs = [sorted(REC.glob(f"grasps_{ARM}_*"))[-1]] if "--process" in sys.argv else record()
+        for out in outs:
+            if (out / "joints.npy").exists():
+                measure(out)
+        sys.exit(0)
     if "--process" in sys.argv:
         out = sorted(REC.glob("demo_*"))[-1]
     else:
