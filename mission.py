@@ -492,7 +492,8 @@ TRY_CLOSE = __import__("os").environ.get("CHAND_TRY_CLOSE") == "1"    # user 06:
 # the fixed one. Above the object the jaws stay centred (most room on both sides while descending). Off = golden centring.
 FIXED_JAW = __import__("os").environ.get("CHAND_FIXED_JAW") == "1"
 FIXED_JAW_GAP_MM = float(__import__("os").environ.get("CHAND_FIXED_JAW_GAP_MM") or 1.0)   # target fixed pad -> object gap
-FIXED_JAW_STEPS = 2              # slides at the grasp height (each re-measured with the wrist camera)
+FIXED_JAW_STEPS = int(__import__("os").environ.get("CHAND_FIXED_JAW_STEPS") or 0)   # user 09:10: the pre-descent shift
+# was good, the grasp-height slides (reading +14 mm when it was ~3) overshot into the cube -> 0 = measure + 'on top' check only
 FIXED_JAW_STEP_MAX_MM = 12.0     # one slide at most this far (a wrong measurement only pushes the object a little)
 FIXED_JAW_ON_TOP_MM = 8.0        # fixed pad overlaps the object by more than this = the fingertip is ON it -> no close
 FIXED_JAW_DESC_MM = float(__import__("os").environ.get("CHAND_FIXED_JAW_DESC_MM") or 3.0)   # user 08:55: set the fixed pad
@@ -843,6 +844,8 @@ def g1_main():
                         fam_ = (lambda st: st.startswith("vertical"))
                         other_ = [st for st in pref_ if fam_(st) != fam_(pref_[0])]
                         pref_ = other_ + [st for st in pref_ if st not in other_]
+                    if not pref_ and PICK_RULES and allowed:    # user 09:12 (left idle): top blocked by a bin -> other style
+                        pref_ = list(allowed)
                     selection = min(pref_, key=lambda st: (tried_.get(st, 0), pref_.index(st))) if pref_ else None
                 else:
                     selection = ros.select_style(allowed, n_f, info["styles"].get(o["tid"], {}))
@@ -890,7 +893,9 @@ def g1_main():
         away from this arm's base)."""
         if ros_round:
             rock["drop_h_mm"] = execute.G1_BIN_RIM_MM + (execute.BIN_REACH_CLEAR_MM if BIN_REACH else execute.G1_DROP_CLEAR_MM)
-            return bx, by
+            if BIN_REACH and (world.snapshot()[1].get(dest) or {}).get("predicted"):
+                rock["drop_h_mm"] = execute.G1_BIN_RIM_MM + 50.0   # user 09:12: a bin cut by the image edge = centre is a
+            return bx, by                                            # guess -> release above the rim, not deep
         st_ = (DEMOS.get(a) or {}).get("drop_style", {}).get(dest)
         if not st_:
             return bx, by

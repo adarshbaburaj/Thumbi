@@ -518,7 +518,7 @@ import kin  # noqa: E402
 
 APPROACH_MM = 60.0   # back off along the tool axis before the grasp
 LIFT_MM = 70.0
-REACH_MM = (175.0, 375.0)   # min 175 (user 2026-11-20 13:55): closer grasps folded the arm into itself and it rubbed
+REACH_MM = (175.0, 400.0 if os.environ.get("CHAND_BIN_REACH") == "1" else 375.0)   # min 175 (user 2026-11-20 13:55): closer grasps folded the arm into itself and it rubbed
 MIN_PATH_R_MM = 130.0        # no tip point of the approach / lift lines closer than this to the arm's own base axis
 
 
@@ -757,7 +757,7 @@ TRAVEL_DEG_S = float(os.environ.get("CHAND_TRAVEL_DEG_S") or 0)   # review #6: f
 HOME_LIFT_FIRST = os.environ.get("CHAND_HOME_LIFT_FIRST") == "1"
 DROP_UP_OUT = os.environ.get("CHAND_DROP_UP_OUT") == "1"   # tests 28 Nov: after a drop, straight up then away, high
 BIN_REACH = os.environ.get("CHAND_BIN_REACH") == "1"     # user 08:55: extend fully to far bins, release deeper, exit straight up
-BIN_REACH_MAX_MM = 470.0 if BIN_REACH else REACH_MM[1] + 60   # kin (right arm, tool tilted out): 460 mm reachable at drop height
+BIN_REACH_MAX_MM = 470.0 if BIN_REACH else 435.0   # kin (right arm, tool tilted out): 460 mm reachable at drop height
 BIN_REACH_CLEAR_MM = 20.0                                  # release tip over the rim with BIN_REACH (was 35: drop a little deeper)
 BIN_REACH_DEEP_SHORT_MM = 20.0                             # a far bin reached within this of its centre still gets the deep release
 DROP_EXIT_MM = 200.0                                     # tip above the table when leaving a bin (rims are 100 mm)   # tests 28 Nov: straight up before any homing move
@@ -858,6 +858,42 @@ def plan_near_drop(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
                                short_mm=round(float(back), 1), why=str(first)[:80])
         return g1
     raise first
+
+
+def straight_path(q, p1, step_mm=10.0, max_dev_mm=4.0):
+    """Joint path that moves the tip in a STRAIGHT line from fk(q) to p1, 10 mm per point, each solved from the
+    previous joints, keeping the tool axis (or easing it toward vertical when that fails). Stops early where no point
+    within max_dev_mm of the line exists. Returns (list of joint vectors, fraction of the line done)."""
+    T0 = kin.fk(q); p0 = T0[:3, 3].copy(); ax0 = T0[:3, 2].copy(); p1 = np.asarray(p1, float)
+    n = max(1, int(np.ceil(np.linalg.norm(p1 - p0) / step_mm)))
+    path, qq = [], np.asarray(q, float).copy()
+    for i in range(1, n + 1):
+        p = p0 + (p1 - p0) * i / n; best = None
+        for blend in (0.0, 0.3, 0.6, 1.0):
+            ax = (1 - blend) * ax0 + blend * np.array([0, 0, -1.0]); ax /= np.linalg.norm(ax)
+            q_n, e = kin.ik(p, qq, down=False, axis=ax)
+            if e <= max_dev_mm and np.abs(q_n - qq).max() < 15.0:
+                best = q_n; break
+        if best is None:
+            return path, (i - 1) / n
+        path.append(best); qq = best
+    return path, 1.0
+
+
+def retreat_from_bin(mv, calib, back_mm=150.0, step=lambda n: None):
+    """User 09:12 (right arm dragged the green bin AFTER the drop: the next job's fast joint move started from the
+    fully stretched pose and sagged over the bin): after the rise, pull the hand STRAIGHT back toward the base at the
+    same height (slow). If no straight retreat exists: shoulder up first (lifts the tip), never a sideways sweep."""
+    T = kin.fk(mv.q); p = T[:3, 3]; r = float(np.hypot(*p[:2]))
+    tgt = np.r_[p[:2] * max(REACH_MM[0] + 60.0, r - back_mm) / max(r, 1.0), p[2]]
+    path, frac = straight_path(mv.q, tgt)
+    if path:
+        step("straight back from the bin (high)"); mv.follow(np.array(path), peak_deg_s=25)
+    if frac < 0.5:
+        q_ = mv.q.copy(); q_[1] = max(q_[1] - 20.0, np.rad2deg(kin.LIMITS["shoulder_lift"][0]) + 2)
+        step("shoulder up (no straight retreat)"); mv.move(q_, settle_s=0.2)
+    print(f"  retreat from the bin: {frac * 100:.0f} % of {back_mm:.0f} mm straight back, tip now "
+          f"{np.hypot(*kin.fk_xyz(mv.q)[:2]):.0f} mm out, {kin.fk_xyz(mv.q)[2] - table_z(calib):.0f} mm high", flush=True)
 
 
 def rise_vertical(mv, calib, z_above_table, step_mm=10.0, step=lambda n: None):
@@ -1318,12 +1354,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
                     step("up out of the bin"); mv.follow(p_[1:], peak_deg_s=25)
                 r_ = float(np.hypot(*up_[:2]))
                 back_ = np.r_[up_[:2] * max(REACH_MM[0] + 40.0, r_ - 120.0) / max(r_, 1.0), up_[2]]
-                if BIN_REACH:                            # straight horizontal line at the exit height (no joint-space dip)
-                    T_ = kin.fk(mv.q); tip_ = T_[:3, 3]
-                    back_[2] = max(back_[2], tip_[2])
-                    p_b, e_lb = line(tip_, back_, mv.q, T_[:3, 2], step_mm=10)
-                    if tip_[2] >= tz_ + G1_BIN_RIM_MM + 60 and e_lb <= 6 and len(p_b) > 1:
-                        step("away from the bin (high)"); mv.follow(p_b[1:], peak_deg_s=40)
+                if BIN_REACH:                            # straight back toward the base at the exit height (never skipped)
+                    retreat_from_bin(mv, plan["calib"], step=step)
                 else:
                     q_b, e_b = _ik_any(back_, mv.q, [np.array([0, 0, -1.0]), kin.fk(mv.q)[:3, 2]])
                     if e_b < 10:
