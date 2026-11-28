@@ -13,6 +13,8 @@ Today (bench): the big green cylinder lies on its side -> top grasp with the tes
 lift, carry over the bowl, tip it (wrist flex) as a pour gesture, hold, bring it back level, put it back where it was.
 UPRIGHT cup grasp (side grasp + pour by wrist roll) is NOT built yet: the program stops and says so.
 
+  python pour_trial.py --inspect              # 29 Nov: NO motion. capture top (full res) + both wrists + joints (read only),
+                                              # auto-detect cup/bowl, click reference points P1..P5, save JSON + pictures
   python pour_trial.py --dry                  # perception + plan + picture logs/pour/pour_plan.jpg, no motion
   python pour_trial.py --bowl-h 150           # live: SPACE starts, Q freezes, close window twice = end
 """
@@ -26,12 +28,15 @@ HERE = Path(__file__).parent
 OUT = HERE / "logs" / "pour"; OUT.mkdir(parents=True, exist_ok=True)
 ap = argparse.ArgumentParser()
 ap.add_argument("--dry", action="store_true")
-ap.add_argument("--bowl-h", type=float, default=80.0, help="bowl rim height above the table, mm (rulebook 80)")
+ap.add_argument("--inspect", action="store_true", help="no motion: capture + auto-detect + click P1..P5 + save")
+ap.add_argument("--bowl-h", type=float, default=50.0, help="bowl rim height above the table, mm (29 Nov user: 50; rulebook 80)")
+ap.add_argument("--bowl-d", type=float, default=100.0, help="bowl opening diameter, mm (29 Nov user: 10 cm; camera "
+                "outer ~106-116; the fit measures it and warns when they disagree)")
 ap.add_argument("--arm", choices=("right", "left"), default=None, help="pouring arm (default: nearer the container)")
 ap.add_argument("--tilt", type=float, default=75.0, help="pour tilt, deg")
 ap.add_argument("--hold-s", type=float, default=2.0, help="seconds held tipped over the bowl")
 ap.add_argument("--cup-h", type=float, default=150.0, help="upright container height, mm (rulebook 150)")
-ap.add_argument("--cup-d", type=float, default=None, help="upright container diameter, mm (default: measured from the camera)")
+ap.add_argument("--cup-d", type=float, default=50.0, help="upright container diameter, mm (29 Nov user: 50)")
 ap.add_argument("--pose", choices=("auto", "upright", "lying"), default="auto", help="override the camera's upright/lying call")
 ap.add_argument("--roll", type=float, default=100.0, help="upright pour: wrist roll, deg (tips the cup sideways)")
 A = ap.parse_args()
@@ -51,7 +56,138 @@ HANG_MM = {"lying": 35.0, "upright": 120.0}   # how far the object hangs below t
 OBJ_TOP_MM = {"lying": 45.0, "upright": 150.0}
 
 
+# ------------------------------------------------------------------------------------------------ 29 Nov geometry
+# The official cup (grey tube 150 x 50 mm) and bowl (grey ring, 50 mm tall) are plain dark-grey objects on the white
+# table: found as "darker than the local table" blobs, then an UPRIGHT CYLINDER MODEL (known height, diameter) is fitted
+# to each blob through the arm's 3D camera model (P_mm_to_px). The fit gives the BASE centre in the arm frame, so the cup
+# mouth (seen at 150 mm) and the bowl rim (50 mm) are never projected through the table plane. SAM "bowl" missed it.
+DARK_DIFF = 24                  # darker than the local table by this much (V); table V varies 175..200 across the frame
+
+
+def dark_objects(img, min_px=1200, max_px=60000):
+    """Dark, low-saturation blobs on the table (the grey cup and bowl): list of (filled mask, stats)."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    S, V = hsv[..., 1].astype(np.float32), hsv[..., 2].astype(np.float32)
+    small = cv2.resize(V, (V.shape[1] // 4, V.shape[0] // 4), interpolation=cv2.INTER_AREA).astype(np.uint8)
+    bg = cv2.medianBlur(small, 41).astype(np.float32)          # local table brightness (window > 2x the bowl)
+    bg = cv2.GaussianBlur(cv2.resize(bg, (V.shape[1], V.shape[0]), interpolation=cv2.INTER_LINEAR), (0, 0), 6)
+    dark = (((bg - V) > DARK_DIFF) & (S < 90)).astype(np.uint8)
+    # black tape = long straight very dark lines (a 61 px line fits in no object): cut it out so a bowl touching the
+    # tape is not merged into it; the work area starts below the top tape line (arms, cables above it)
+    vd = (V < 45).astype(np.uint8)
+    hl = cv2.morphologyEx(vd, cv2.MORPH_OPEN, np.ones((1, 61), np.uint8))
+    tape = cv2.dilate(hl | cv2.morphologyEx(vd, cv2.MORPH_OPEN, np.ones((61, 1), np.uint8)), np.ones((7, 7), np.uint8))
+    dark &= 1 - tape
+    rows = np.where(hl[:, W_ // 6: 5 * W_ // 6].mean(1) > 0.5)[0] if (W_ := V.shape[1]) else []
+    rows = [r for r in rows if r < 0.6 * V.shape[0]]
+    top_line = int(max(rows)) if len(rows) else 0
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, lab, st, cen = cv2.connectedComponentsWithStats(dark)
+    H, W = dark.shape
+    out = []
+    for i in range(1, n):
+        x, y, w, h, a = st[i]
+        if not min_px <= a <= max_px:
+            continue
+        if x <= 1 or y <= 1 or x + w >= W - 1 or y + h >= H - 1:      # cut by the frame edge (arms, cables, tape)
+            continue
+        if y <= top_line:                                            # above / on the top tape line = arms, cables
+            continue
+        cs, _ = cv2.findContours((lab == i).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(cs, key=cv2.contourArea)
+        fill = float(cv2.contourArea(c) / max(cv2.contourArea(cv2.convexHull(c)), 1))
+        if fill < 0.7:                                               # thin tape / arm parts
+            continue
+        filled = np.zeros_like(dark); cv2.drawContours(filled, [c], -1, 1, -1)
+        out.append((filled.astype(bool), dict(area=int(a), bbox=(int(x), int(y), int(w), int(h)), fill=round(fill, 2),
+                                               contour=c, centroid=(float(cen[i][0]), float(cen[i][1])))))
+    return out
+
+
+def cyl_silhouette(P, xy, z0, h, r, shape, n=36, nz=6):
+    """Filled image silhouette of an upright cylinder (base centre xy, base height z0, height h, radius r)."""
+    a = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    pts = []
+    for z in np.linspace(z0, z0 + h, nz):
+        hp = (P @ np.c_[xy[0] + r * np.cos(a), xy[1] + r * np.sin(a), np.full(n, z), np.ones(n)].T).T
+        pts.append(hp[:, :2] / hp[:, 2:3])
+    m = np.zeros(shape, np.uint8)
+    cv2.fillConvexPoly(m, cv2.convexHull(np.vstack(pts).astype(np.float32)).astype(np.int32), 1)
+    return m.astype(bool)
+
+
+def fit_upright(mask, cal, TZ, h, d, d_range=None):
+    """Upright cylinder (height h, diameter d) that best explains `mask` in this arm's camera model: base centre xy
+    (arm mm), IoU, fitted diameter (d_range = (lo, hi) lets the diameter float), pixel of the base and top centres."""
+    P = np.asarray(cal["P_mm_to_px"], float)
+    ys, xs = np.nonzero(mask)
+    xy = np.array(perceive.to_mm_z(xs.mean(), ys.mean(), TZ + h / 2, cal), float)
+    x0, y0 = max(0, xs.min() - 60), max(0, ys.min() - 60)
+    x1, y1 = min(mask.shape[1], xs.max() + 60), min(mask.shape[0], ys.max() + 60)
+    sub = mask[y0:y1, x0:x1]
+    T = np.array([[1, 0, -x0], [0, 1, -y0], [0, 0, 1.0]]) @ P
+
+    def iou(p, dd):
+        s_ = cyl_silhouette(T, p, TZ, h, dd / 2, sub.shape)
+        return (s_ & sub).sum() / max(1, (s_ | sub).sum())
+    ds = [d] if d_range is None else list(np.arange(d_range[0], d_range[1] + 0.1, 5.0))
+    best = max(((iou(xy, dd), xy, dd) for dd in ds), key=lambda b: b[0])
+    for step, span in ((6.0, 7), (2.0, 4), (0.7, 3)):
+        c, dd0 = best[1], best[2]
+        for dd in ([dd0] if d_range is None else [dd0 - step, dd0, dd0 + step]):
+            for dx in np.arange(-span, span + 1) * step:
+                for dy in np.arange(-span, span + 1) * step:
+                    v = iou(c + [dx, dy], dd)
+                    if v > best[0]:
+                        best = (v, c + [dx, dy], dd)
+    v, xy, dd = best
+
+    def px(z):
+        hp = P @ [xy[0], xy[1], z, 1.0]
+        return (hp[:2] / hp[2]).tolist()
+    return dict(xy=np.asarray(xy, float).tolist(), iou=round(float(v), 3), d=round(float(dd), 1), h=h,
+                base_px=px(TZ), top_px=px(TZ + h), r_mm=round(float(np.hypot(*xy)), 1))
+
+
+def find_scene_geo(img, cal, tz):
+    """Bowl = the biggest dark blob, cup = the best upright-cup fit among the others. Fits in BOTH arm frames."""
+    objs = dark_objects(img)
+    if not objs:
+        return None, None, "no dark objects on the table"
+    objs.sort(key=lambda o: -o[1]["area"])
+    bm, bst = objs[0]
+    bowl_fit = {a: fit_upright(bm, cal[a], tz[a], A.bowl_h, A.bowl_d, d_range=(0.7 * A.bowl_d, 1.3 * A.bowl_d)) for a in cal}
+    cups = []
+    for m, st in objs[1:]:
+        f = {a: fit_upright(m, cal[a], tz[a], A.cup_h, A.cup_d) for a in cal}
+        cups.append((max(f[a]["iou"] for a in f), m, st, f))
+    if not cups:
+        return bm, None, "only one dark object (bowl?) - no cup"
+    sc, cm, cst, cf = max(cups, key=lambda c: c[0])
+    d_cam = {a: bowl_fit[a]["d"] for a in bowl_fit}
+    if any(abs(v - A.bowl_d) > 0.2 * A.bowl_d for v in d_cam.values()):
+        print(f"WARNING: bowl diameter from the camera {d_cam} mm vs --bowl-d {A.bowl_d:.0f} mm: re-measure", flush=True)
+    cup = {"u": cst["centroid"][0], "v": cst["centroid"][1], "contour": cst["contour"], "pose": "upright", "prompt": "dark-geo",
+           "score": round(float(sc), 2), "aspect": 1.0, "fit": cf, "mask": cm}
+    return bm, dict(cup, bowl_fit=bowl_fit), "ok"
+
+
 def find_scene(img):
+    cal = {a: two_arm.calib(a) for a in ("right", "left")}
+    tz = {a: execute.table_z(cal[a]) for a in cal}
+    bowl, cup, why = find_scene_geo(img, cal, tz)
+    if cup is not None:
+        print(f"geometry: cup base {np.round(cup['fit']['right']['xy']).tolist()} mm right frame (r {cup['fit']['right']['r_mm']:.0f}, "
+              f"IoU {cup['fit']['right']['iou']}); bowl centre {np.round(cup['bowl_fit']['right']['xy']).tolist()} "
+              f"(r {cup['bowl_fit']['right']['r_mm']:.0f} right / {cup['bowl_fit']['left']['r_mm']:.0f} left), "
+              f"diameter {cup['bowl_fit']['right']['d']:.0f} mm from the camera", flush=True)
+        return bowl, cup, why
+    print(f"geometry: {why} -> SAM fallback", flush=True)
+    return find_scene_sam(img)
+
+
+def find_scene_sam(img):
     import sam3_detect
     res = sam3_detect.segment_many(img, {**BOWL_PROMPT, **CUP_PROMPTS}) or {}
     _, bins = perceive.segment_g1(img)                    # Game 1 bins on the table: never the bowl, never pick from them
@@ -88,8 +224,13 @@ def find_scene(img):
                   "aspect": round(max(w, h) / max(1.0, min(w, h)), 2)}, "ok"
 
 
-def bowl_geometry(bowl, cal, tz, rim_h):
-    """Rim circle in this arm's mm (at rim height: the camera sees the rim, not the base)."""
+def bowl_geometry(bowl, cal, tz, rim_h, fit=None):
+    """Rim circle in this arm's mm (at rim height: the camera sees the rim, not the base). 29 Nov: from the upright
+    model fit when there is one (centre = base centre, radius = fitted opening / 2)."""
+    if fit is not None:
+        centre = np.asarray(fit["xy"], float); rad = fit["d"] / 2
+        a = np.linspace(0, 2 * np.pi, 120, endpoint=False)
+        return centre, rad, centre + rad * np.c_[np.cos(a), np.sin(a)]
     cs, _ = cv2.findContours(bowl.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     c = max(cs, key=cv2.contourArea).reshape(-1, 2)
     pts = np.array([perceive.to_mm_z(u, v, tz + rim_h, cal) for u, v in c[:: max(1, len(c) // 120)]])
@@ -123,8 +264,12 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     c_, TZ = cal[arm], tz[arm]
     # the camera sees the TOP rim: its centre and size at height H
     (uc, vc), rad_px = cv2.minEnclosingCircle(cup["contour"])
-    cxy = np.array(perceive.to_mm_z(uc, vc, TZ + H, c_))
-    D = A.cup_d or float(np.linalg.norm(np.array(perceive.to_mm_z(uc + rad_px, vc, TZ + H, c_)) - cxy) * 2)
+    if cup.get("fit"):                                           # 29 Nov: base centre from the upright model fit
+        cxy = np.array(cup["fit"][arm]["xy"], float); D = A.cup_d
+        uc, vc = cup["fit"][arm]["top_px"]; rad_px = 0.5 * D * 0.9
+    else:
+        cxy = np.array(perceive.to_mm_z(uc, vc, TZ + H, c_))
+        D = A.cup_d or float(np.linalg.norm(np.array(perceive.to_mm_z(uc + rad_px, vc, TZ + H, c_)) - cxy) * 2)
     grip_h = min(max(20.0, GRIP_FRAC * H), H - 20.0)
     rock = {"shape": "cylinder", "id": "pour_cup", "size": "large", "style": "low_side", "grasp": {"style": "low_side"},
             "x_mm": float(cxy[0]), "y_mm": float(cxy[1]), "approach_tilt_deg": SIDE_TILT_DEG, "width_mm": D, "grip_h_mm": grip_h}
@@ -143,7 +288,7 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     bottom_t = Rg.T @ (cup_c - tip0)
     tool_off = tip0 - cup_c                                      # tip relative to the cup bottom centre (world, at grasp az)
     az0 = np.arctan2(cxy[1], cxy[0])
-    centre, rad, rim = bowl_geometry(bowl, c_, TZ, A.bowl_h)
+    centre, rad, rim = bowl_geometry(bowl, c_, TZ, A.bowl_h, (cup.get("bowl_fit") or {}).get(arm))
 
     def tool_axis(xy):
         u = np.asarray(xy) / np.linalg.norm(xy); t = np.radians(SIDE_TILT_DEG)
@@ -212,10 +357,181 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
           f"(bowl radius {rad:.0f}), {mouth[2] - TZ:.0f} mm high", flush=True)
     return dict(arm=arm, plan=plan, skill=sk, rise=rise, across=across, q_over=q_over, pour_path=path, put_back="backout",
                 log={"arm": arm, "pose": "upright", "cup_xy": cxy.tolist(), "cup_d": D, "grip_h": grip_h,
-                     "spot": spot.tolist(), "roll": sgn * A.roll}, what=f"wrist roll {sgn * A.roll:+.0f} deg")
+                     "spot": spot.tolist(), "roll": sgn * A.roll, "mouth_at_pour": mouth.tolist(), "mouth_to_bowl_centre_mm": dc,
+                     "bowl_centre": centre.tolist(), "bowl_radius": rad}, what=f"wrist roll {sgn * A.roll:+.0f} deg")
+
+# ------------------------------------------------------------------------------------------------ 29 Nov --inspect
+REF_POINTS = [  # key, label, physical height of what is clicked (mm above the table; None = table)
+    ("1", "P1 cup mouth centre", "cup_h"), ("2", "P2 cup grasp point", "grip_h"), ("3", "P3 bowl rim centre", "bowl_h"),
+    ("4", "P4 rice entry target", "bowl_h"), ("5", "P5 bowl lip grasp", "bowl_h"),
+    ("6", "cup rim end A", "cup_h"), ("7", "cup rim end B", "cup_h"), ("8", "bowl rim end A", "bowl_h"),
+    ("9", "bowl rim end B", "bowl_h"), ("0", "safe intermediate region", None), ("d", "pour direction (from P1)", "cup_h")]
+
+
+def read_joints_readonly(arm):
+    """Present joint positions WITHOUT touching torque or settings (opens the bus, reads, closes, torque unchanged)."""
+    try:
+        from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
+        port, aid = two_arm.PORTS[arm]
+        f = SOFollower(SOFollowerRobotConfig(port=port, id=aid))
+        f.bus.connect()
+        try:
+            pos = f.bus.sync_read("Present_Position")
+        finally:
+            f.bus.disconnect(disable_torque=False)
+        return {k: round(float(v), 2) for k, v in pos.items()}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def inspect_mode():
+    """NO MOTION. Capture, auto-detect + plan (dry), click reference points, save. Keys: 1-5 P1..P5, 6-9 rim ends,
+    0 safe region, d pour direction, then click; u = undo the selected label, s = save, q = save + quit."""
+    import hashlib, tkinter as tk
+    from PIL import Image, ImageTk
+    ts = time.strftime("%Y%m%d_%H%M%S"); out = OUT / f"inspect_{ts}"; out.mkdir(parents=True, exist_ok=True)
+    cal = {a: two_arm.calib(a) for a in ("right", "left")}; cal_all.update(cal)
+    tz = {a: execute.table_z(cal[a]) for a in cal}
+    cam = cams.Cams.start(("top", "right_wrist", "left_wrist")); atexit.register(cam.stop)
+    full = cam.fresh_full("top", settle_frames=4); t_cap = time.time()
+    img = cv2.resize(full, (640, 480), interpolation=cv2.INTER_AREA)
+    wr = {w: cam.fresh(w, settle_frames=2) for w in ("right_wrist", "left_wrist")}
+    joints = {a: read_joints_readonly(a) for a in ("right", "left")}
+    print("joints (read only):", json.dumps(joints), flush=True)
+    bowl, cup, why = find_scene(img)
+    vis = img.copy(); plan_log = None
+    if bowl is not None:
+        cs, _ = cv2.findContours(bowl.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(vis, cs, -1, (255, 255, 0), 1)
+    if cup is not None:
+        for nm, f_, col in (("cup", cup["fit"]["right"], (0, 255, 0)), ("bowl", cup["bowl_fit"]["right"], (0, 200, 0))):
+            sil = cyl_silhouette(np.asarray(cal["right"]["P_mm_to_px"], float), f_["xy"], tz["right"], f_["h"], f_["d"] / 2, img.shape[:2])
+            cs, _ = cv2.findContours(sil.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(vis, cs, -1, col, 1)
+            cv2.circle(vis, tuple(int(round(x)) for x in f_["top_px"]), 3, (255, 0, 255), -1)
+            cv2.circle(vis, tuple(int(round(x)) for x in f_["base_px"]), 3, (0, 200, 255), -1)
+        skill = json.loads((HERE / "skill.json").read_text())
+        try:
+            J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
+            plan_log = J["log"] if J else {"plan": "STOP (see console)"}
+        except Exception as e:
+            plan_log = {"plan_error": repr(e)}
+        if plan_log and "mouth_at_pour" in plan_log:
+            c_, TZ = cal[plan_log["arm"]], tz[plan_log["arm"]]
+            a_ = tuple(int(round(x)) for x in cup["fit"][plan_log["arm"]]["top_px"])
+            b_ = px_of(np.array(plan_log["mouth_at_pour"][:2]), A.bowl_h, c_, TZ)
+            cv2.arrowedLine(vis, a_, b_, (255, 0, 255), 1, tipLength=0.08)
+    # full-res display: the original + the 640 overlay drawings scaled up
+    k = full.shape[1] / 640.0
+    over = (vis != img).any(-1)
+    big_vis = cv2.resize(vis, (full.shape[1], full.shape[0]), interpolation=cv2.INTER_NEAREST)
+    big_m = cv2.resize(over.astype(np.uint8), (full.shape[1], full.shape[0]), interpolation=cv2.INTER_NEAREST).astype(bool)
+    base = full.copy(); base[big_m] = big_vis[big_m]
+    heights = {"cup_h": A.cup_h, "grip_h": min(max(20.0, GRIP_FRAC * A.cup_h), A.cup_h - 20.0), "bowl_h": A.bowl_h}
+    pts, sel = {}, ["1"]
+    names = {k_: (lab, h_) for k_, lab, h_ in REF_POINTS}
+    disp_scale = 0.75
+
+    def annotated():
+        a_ = base.copy()
+        for k_, (u, v) in pts.items():
+            col = (0, 0, 255) if k_ in "12345" else (255, 128, 0)
+            cv2.drawMarker(a_, (int(u), int(v)), col, cv2.MARKER_CROSS, 22, 2)
+            cv2.putText(a_, names[k_][0].split(" ")[0] if k_ in "12345" else names[k_][0], (int(u) + 8, int(v) - 8), 0, 0.6, col, 2)
+        if "1" in pts and "4" in pts:                                 # dotted line P1 -> P4
+            p1, p4 = np.array(pts["1"], float), np.array(pts["4"], float)
+            for f_ in np.linspace(0, 1, 40)[::2]:
+                cv2.circle(a_, tuple((p1 + f_ * (p4 - p1)).astype(int)), 2, (0, 0, 255), -1)
+        if "1" in pts and "d" in pts:
+            cv2.arrowedLine(a_, tuple(map(int, pts["1"])), tuple(map(int, pts["d"])), (255, 0, 0), 2, tipLength=0.1)
+        return a_
+
+    def to_mm(k_, u, v):
+        h_ = heights.get(names[k_][1], 0.0) if names[k_][1] else 0.0
+        return {a: np.round(perceive.to_mm_z(u / k, v / k, tz[a] + h_, cal[a]), 1).tolist() for a in cal} | {"z_mm": h_}
+
+    def save():
+        ann = annotated()
+        cv2.imwrite(str(out / "top_full.png"), full); cv2.imwrite(str(out / "top_640.png"), img)
+        cv2.imwrite(str(out / "top_annotated.png"), ann)
+        for w, im in wr.items():
+            cv2.imwrite(str(out / f"{w}.jpg"), im)
+        fp = {a: hashlib.sha256((HERE / CAL[a]).read_bytes()).hexdigest()[:16] for a in CAL}
+        ref = {k_: {"label": names[k_][0], "px_full": [round(u, 1), round(v, 1)], "px_640": [round(u / k, 1), round(v / k, 1)],
+                    "mm": to_mm(k_, u, v)} for k_, (u, v) in pts.items()}
+        auto = {}
+        if cup is not None:
+            auto = {"cup": {a: {kk: vv for kk, vv in cup["fit"][a].items()} for a in cal},
+                    "bowl": {a: dict(cup["bowl_fit"][a]) for a in cal}}
+        cmp_ = {}
+        if cup is not None:                                     # clicked vs automatic (same physical height, right frame)
+            for k_, ref_xy in (("1", cup["fit"]["right"]["xy"]), ("3", cup["bowl_fit"]["right"]["xy"])):
+                if k_ in ref:
+                    cmp_[names[k_][0]] = round(float(np.hypot(*(np.array(ref[k_]["mm"]["right"]) - ref_xy))), 1)
+        doc = {"time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_cap)), "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "resolution_full": [full.shape[1], full.shape[0]], "resolution_work": [640, 480],
+               "calib_fingerprint_sha256_16": fp, "calib_files": CAL, "table_z": tz, "joints_readonly": joints,
+               "dimensions_mm": {"cup_h": A.cup_h, "cup_d": A.cup_d, "bowl_h": A.bowl_h, "bowl_d": A.bowl_d,
+                                 "grip_h": heights["grip_h"]},
+               "points": ref, "auto": auto, "clicked_vs_auto_mm": cmp_, "plan": plan_log, "detection": why}
+        json.dump(doc, open(out / "refpoints.json", "w"), indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
+        print(f"SAVED {out} (points {list(pts)}; clicked vs auto mm {cmp_})", flush=True)
+        return cmp_
+
+    root = tk.Tk(); root.title("POUR INSPECT (no motion) - 1-5 / 6-9 / 0 / d select, click, u undo, s save, q save+quit")
+    cv_ = tk.Canvas(root, width=int(full.shape[1] * disp_scale), height=int(full.shape[0] * disp_scale)); cv_.pack()
+    info = tk.Label(root, font=("Sans", 12), anchor="w", justify="left"); info.pack(fill="x")
+    st = {"quit": False, "msg": ""}
+
+    def redraw():
+        a_ = cv2.resize(annotated(), (int(full.shape[1] * disp_scale), int(full.shape[0] * disp_scale)))
+        im = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(a_, cv2.COLOR_BGR2RGB)))
+        cv_.delete("all"); cv_.create_image(0, 0, anchor="nw", image=im); cv_.image = im
+        todo = [names[k_][0] for k_ in "12345" if k_ not in pts]
+        info.configure(text=f"selected: [{sel[0]}] {names[sel[0]][0]}   |   still needed: {', '.join(todo) or 'none (s = save)'}\n"
+                            f"{st['msg']}")
+
+    def click(ev):
+        u, v = ev.x / disp_scale, ev.y / disp_scale
+        pts[sel[0]] = (u, v)
+        mm = to_mm(sel[0], u, v)
+        st["msg"] = f"{names[sel[0]][0]}: px ({u:.0f},{v:.0f}) -> right {mm['right']} mm, left {mm['left']} mm at z {mm['z_mm']:.0f}"
+        nxt = [k_ for k_ in "12345" if k_ not in pts]
+        if sel[0] in "12345" and nxt:
+            sel[0] = nxt[0]
+        redraw()
+
+    def key(ev):
+        c = (ev.char or "").lower()
+        if c in names:
+            sel[0] = c
+        elif c == "u":
+            pts.pop(sel[0], None)
+        elif c == "s":
+            st["msg"] = f"saved, clicked vs auto mm: {save()}"
+        elif c == "q":
+            save(); st["quit"] = True
+        redraw()
+    cv_.bind("<Button-1>", click); root.bind("<Key>", key)
+    root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True))
+    redraw()
+    while not st["quit"]:
+        try:
+            root.update()
+        except tk.TclError:
+            break
+        time.sleep(0.03)
+    try: root.destroy()
+    except Exception: pass
+    print(f"INSPECT done: {out}", flush=True)
+
+
+CAL = {"right": "calib.json", "left": "calib_left.json"}
 
 
 def main():
+    if A.inspect:
+        return inspect_mode()
     cal = {"right": json.loads((HERE / "calib.json").read_text()), "left": json.loads((HERE / "calib_left.json").read_text())}
     cal_all.update(cal)
     skill = json.loads((HERE / "skill.json").read_text())
