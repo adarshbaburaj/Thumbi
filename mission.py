@@ -658,7 +658,7 @@ BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the 
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
 ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 6)   # 15:30 user: handovers only after N own binned (0 = off); 17:05 user: 2 -> 6
-ASSIST_IDLE_UNLOCK = __import__("os").environ.get("CHAND_ASSIST_IDLE_UNLOCK", "0") == "1"   # 16:10 early help when nothing own left; 17:15 user: STRICT 6 first -> off by default
+ASSIST_IDLE_UNLOCK = __import__("os").environ.get("CHAND_ASSIST_IDLE_UNLOCK", "1") != "0"   # 16:10 early help when nothing own left; 17:15 off; 19:25 user "arm not sitting": ON again
 # 17:05 user: higher-point shapes first. Live 27-28 Nov points per attempt (held/attempt x points): prism S .87, dodeca S .86, dodeca L .82 |
 # prism L .62, cube L .52 | cyl S .35, cyl L .25, cube S .20 -> 3 tiers, ahead of the onion ring (ring order kept inside a tier)
 POINTS_FIRST = __import__("os").environ.get("CHAND_POINTS_FIRST", "1") != "0"

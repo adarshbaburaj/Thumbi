@@ -552,8 +552,21 @@ def segment_g1(img, bins=None, keep_out=None, rejected=None, diagnostics=False):
     if BIN_COMPLETE:                                     # user 07:48: a bin cut by the image edge -> predict the full bin
         bins = complete_clipped_bins(bins, img.shape[1], img.shape[0])
     in_bin = np.zeros(img.shape[:2], np.uint8)
-    for b in bins.values():
-        if "mask" in b:
+    for c_, b in bins.items():
+        if BIN_REJECT_TIGHT:
+            m_ = np.zeros(img.shape[:2], np.uint8)
+            sm_ = sam_bins.get(c_)
+            if sm_ is not None and "mask" in sm_:
+                pts_ = cv2.findNonZero(sm_["mask"].astype(np.uint8))
+                if pts_ is not None:
+                    cv2.fillPoly(m_, [cv2.convexHull(pts_)], 1)   # the bin + its contents, nothing above the rim
+            elif "mask" in b:
+                m_ = b["mask"].astype(np.uint8)
+            else:
+                cv2.drawContours(m_, [np.asarray(b.get("visible_contour", b["contour"]), np.int32)], -1, 1, -1)
+            b["reject_mask"] = m_ > 0
+            in_bin |= m_
+        elif "mask" in b:
             in_bin |= b["mask"].astype(np.uint8)
         else:
             cv2.drawContours(in_bin, [b["contour"]], -1, 1, -1)
@@ -734,7 +747,9 @@ class G1World:
             self.rejected = rejected
             for c, b in bins_now.items():
                 bm = np.zeros(img.shape[:2], np.uint8)
-                if "mask" in b:
+                if b.get("reject_mask") is not None:      # 19:20: remember the TIGHT bin area, not the predicted outline
+                    bm = b["reject_mask"].astype(np.uint8)
+                elif "mask" in b:
                     bm = b["mask"].astype(np.uint8)
                 else:
                     cv2.drawContours(bm, [b["contour"]], -1, 1, -1)
@@ -989,6 +1004,11 @@ def scene(img, calib):
 # images: 2026-11-22 test), its colour must match the target's, the pink grips give the closing axis.
 PINK_HSV = ((158, 110, 120), (179, 255, 255))
 BIN_COMPLETE = os.environ.get("CHAND_BIN_COMPLETE") == "1"
+# 19:20 (live 18:53: left arm idle the last 50 s with its half full): the 'never pick here' area used the PREDICTED full-bin
+# outline of colour bins (no mask) - grown ~100 px UP over the table - and colour bins merged with same-colour objects next to
+# them: 24 of 33 table objects were rejected 'in bin', the world tracked 9. Now the TIGHT area: SAM bin mask (filled hull)
+# for every colour SAM found, else the VISIBLE colour outline; predicted outlines only aim the drops (unchanged).
+BIN_REJECT_TIGHT = os.environ.get("CHAND_BIN_REJECT_TIGHT", "1") != "0"
 BIN_INSIDE_LINE = os.environ.get("CHAND_BIN_INSIDE_LINE", "1") != "0"
 # inner edge of the black tape, measured on the live top frame 28 Nov 13:40 (640x480; the bottom tape is below the image)
 BLACK_LINE_POLY = np.array([[38, 168], [591, 168], [628, 480], [1, 480]], np.float32)
@@ -1039,7 +1059,7 @@ def complete_clipped_bins(bins, W, H, margin=3):
             k_ = BIN_COMPLETE_BLEND   # visible part (drops at the far rim). Go only part of the way from the visible centroid.
             ctr = np.array([b["u"] + k_ * (ctr[0] - b["u"]), b["v"] + k_ * (ctr[1] - b["v"])])
         nb.update(u=float(ctr[0]), v=float(ctr[1]), contour=np.round(poly).astype(np.int32).reshape(-1, 1, 2),
-                  predicted=True, visible_uv=(b.get("u"), b.get("v")))
+                  predicted=True, visible_uv=(b.get("u"), b.get("v")), visible_contour=b["contour"])
         out[c] = nb
     return out
 COLOUR_STRICT = os.environ.get("CHAND_COLOUR_STRICT") == "1"   # tests 28 Nov: drop bright-pink + colourless detections
