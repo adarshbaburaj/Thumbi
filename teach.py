@@ -94,11 +94,14 @@ def record(task="rock"):
                     if first is None: first = f
                 if ok2: vw_wrist.write(w)
             view = f.copy() if ok else np.zeros((480, 640, 3), np.uint8)
+            wview = cv2.resize(w, (640, 480)) if ok2 else np.zeros((480, 640, 3), np.uint8)
+            cv2.putText(wview, "RIGHT WRIST", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
             head = f"{'REC %.1fs' % (time.time() - t0) if rec else 'not recording'} | {'teleop' if teleop else 'PAUSED'}"
             if task != "rock":
                 head += f" | saved {len(saved)}/{T['target']}"
             cv2.putText(view, head, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255) if rec else (0, 128, 0), 2)
             cv2.putText(view, msg, (8, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 0, 0), 2)
+            view = np.hstack([view, wview])               # top camera | right wrist camera
             img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB)))
             panel.configure(image=img); panel.image = img; root.update()
             c = keys.pop(0) if keys else ""
