@@ -492,6 +492,7 @@ BIN_LINE = __import__("os").environ.get("CHAND_BIN_LINE") == "1"      # user 06:
 PICK_RULES = __import__("os").environ.get("CHAND_PICK_RULES") == "1"   # user 07:25: 4 colours only, nearest first,
                                                                         # 3 tries (normal / side / again) then next object
 IGNORE_NEIGHBOURS = __import__("os").environ.get("CHAND_IGNORE_NEIGHBOURS") == "1"
+ORIENT_TOL_DEG = 15.0 if __import__("os").environ.get("CHAND_PICK_RULES") == "1" else 5.0   # 6G: 5 deg idled the right arm
 BIN_KEEP_PX = 20                                                        # jaws stay this far from every bin outline (px)   # user 07:15: just grab it
 SPEED_RAMP = __import__("os").environ.get("CHAND_SPEED_RAMP") == "1"      # user 07:05: start at 60 deg/s travel, +20 per
 SPEED_START, SPEED_STEP_UP, SPEED_STEP_DOWN, SPEED_MAX = 60.0, 20.0, 30.0, 150.0   # carried delivery, -30 on a carry loss
@@ -907,7 +908,7 @@ def g1_main():
             except Exception as e:
                 pl, err = None, f"planner crashed: {e}"
             if ros_round and pl is not None:
-                checks, _ = grasp_inspect.plan_checks(pl, deliver=True)
+                checks, _ = grasp_inspect.plan_checks(pl, deliver=True, max_orientation_error_deg=ORIENT_TOL_DEG)
                 if pl["rock"]["style"].startswith("vertical"):
                     checks["vertical"] = kin.fk(pl["q_grasp"])[2, 2] <= -np.cos(np.radians(12))
                 if not all(checks.values()):
@@ -1444,8 +1445,12 @@ def g1_main():
                     release = grasp_inspect.to_px([*jaw_xy, rim_z], cal[a])
                     if cv2.pointPolygonTest(bin_before["contour"].astype(np.float32),
                                             tuple(map(float, release)), True) < 12:
-                        arms[a]["bad_bins"].add(dest)
-                        raise ValueError("planned jaw centre misses the inset of the destination bin")
+                        if not BIN_FALLBACK:
+                            arms[a]["bad_bins"].add(dest)
+                            raise ValueError("planned jaw centre misses the inset of the destination bin")
+                        # 6G 07:19: the 360 mm reach limit puts a far bin's drop at its near edge -> this check idled both
+                        # arms AND blacklisted the bin; the user wants the drop as close as reachable, never a freeze
+                        print(f"  [{a}] {dest} drop at the bin's near edge / just short (reach limit) -> going ahead", flush=True)
                     preview = initial_bin_frame.copy()
                     cv2.drawContours(preview, [np.asarray(bin_before["contour"], np.int32)], -1, (0, 255, 255), 2)
                     for polygon in footprint_mm(a, o, rock["style"], rock.get("close_dir_mm")):
@@ -1570,7 +1575,7 @@ def g1_main():
                         if name == "descend" and LEVEL != "dumb":
                             wrist_centre()
                             if ros_round:
-                                checks, _ = grasp_inspect.plan_checks(plan, deliver=True)
+                                checks, _ = grasp_inspect.plan_checks(plan, deliver=True, max_orientation_error_deg=ORIENT_TOL_DEG)
                                 if not all(checks.values()):
                                     raise _JobAbort("grasp zone: corrected path rejected")
                                 if rock.get("style", "").startswith("vertical"):
@@ -1635,7 +1640,7 @@ def g1_main():
                                     print(f"  [{a}] wrist centring: would re-orient the gripper ({why_}) -> kept the pose", flush=True)
                                     break
                                 if ros_round:
-                                    checks, _ = grasp_inspect.plan_checks(new, deliver=True)
+                                    checks, _ = grasp_inspect.plan_checks(new, deliver=True, max_orientation_error_deg=ORIENT_TOL_DEG)
                                     clear, _ = approach_clear(a, {**o, "u": o["u"] + (to_px(a, x + sh[0], y + sh[1]) - to_px(a, x, y))[0],
                                                                  "v": o["v"] + (to_px(a, x + sh[0], y + sh[1]) - to_px(a, x, y))[1]},
                                                               rock["style"], rock.get("close_dir_mm"))
