@@ -129,7 +129,7 @@ def ros_shell(args):
 def ros_launch_args(rnd, arms):
     if arms == "left":
         raise ValueError("ROS Game 1 supports arms both or right only")
-    return ["ros2", "launch", "thumbi_r1", "round1.launch.py", f"arms:={arms}", "allow_live:=true", "check:=false",
+    return ["ros2", "launch", "thumbi_r1", "round1.launch.py", f"arms:={arms}", "allow_live:=true", "check:=true", "laya:=true",   # 13:20 user: Laya checks the grasp (advisory, logged)
             "view:=true", f"round:={rnd}", f"repo:={HERE}"]
 
 

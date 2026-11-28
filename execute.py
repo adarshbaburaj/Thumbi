@@ -1133,7 +1133,7 @@ FOLD_LIFT_MM = 110.0      # first lift: just above the tallest object (80 mm)
 PARK_R_MM, PARK_H_MM, PARK_TILT_DEG = 160.0, 180.0, 40.0
 
 
-def park_q(rest_q, calib):
+def park_q(rest_q, calib, r_mm=PARK_R_MM, h_mm=PARK_H_MM):
     """PARK pose for use DURING a round (user 2026-11-22: going home must not spread): the hand pulled back toward the
     base (r 160 mm, 180 mm over the table) on the rest pose's side, gripper DOWN tilted 40 deg outward - reached from any
     grasp by a straight retraction with no wrist flip (the folded rest pose has the gripper pointing UP, and flipping
@@ -1142,8 +1142,22 @@ def park_q(rest_q, calib):
     rt = kin.fk_xyz(rest_q); u = rt[:2] / max(1e-6, np.hypot(rt[0], rt[1]))
     ax = np.r_[u * np.sin(np.radians(PARK_TILT_DEG)), -np.cos(np.radians(PARK_TILT_DEG))]
     seed = np.array([-np.degrees(np.arctan2(u[1], u[0])), -70.0, 35.0, 90.0, float(rest_q[4])])   # gripper-down posture
-    q, e = kin.ik(np.r_[u * PARK_R_MM, tz + PARK_H_MM], seed, down=False, axis=ax)
+    q, e = kin.ik(np.r_[u * r_mm, tz + h_mm], seed, down=False, axis=ax)
     return q if e < 4 else None
+
+
+STAND_UP = os.environ.get("CHAND_STAND_UP", "1") != "0"
+
+
+def stand_q(rest_q, calib):
+    """User 13:20: the first move from rest went down, pushed objects and slammed them around (133 deg joint swing with
+    the wrist flip, shoulder 12 deg behind). START = arms STANDING UP first: the park pose (high, gripper down, near the
+    base); the left arm can't reach r 160 / h 180 -> r 180 (offline: R 160/180, L 180/180, tip >= 180 mm all the way)."""
+    for r_, h_ in ((PARK_R_MM, PARK_H_MM), (180.0, 180.0), (180.0, 160.0), (160.0, 160.0)):
+        q = park_q(rest_q, calib, r_, h_)
+        if q is not None:
+            return q
+    return None
 
 
 def fold_path(q_from, rest_q, calib, n=30):

@@ -590,7 +590,8 @@ def _lying(o):
 
 
 LYING_LOW = __import__("os").environ.get("CHAND_LYING_LOW") == "1"     # 13:10 user: a LYING cylinder low from the side first
-CENTRE_FIRST = __import__("os").environ.get("CHAND_CENTRE_FIRST") == "1"   # 13:10 user: centre objects were left untried
+CENTRE_FIRST = __import__("os").environ.get("CHAND_CENTRE_FIRST") == "1"
+EASY_FIRST = __import__("os").environ.get("CHAND_EASY_FIRST", "1") != "0"   # 13:20 user: easiest object first (prisms 8-14 % today)   # 13:10 user: centre objects were left untried
 
 
 def shape_styles(shape, allowed, lying=False):
@@ -1644,6 +1645,11 @@ def g1_main():
                                  and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 80)
                 if DECLUSTER_ORDER == "staged":          # user 10:45: objects next to a bin LAST
                     return near_bin_px(obj, bins), neighbours, -score
+                if EASY_FIRST:                           # 13:20 user: the EASIER one first = alone, no same-colour object
+                    centre_ = abs(side(a, obj["u"], obj["v"])) < MID_MARGIN_PX   # near (13:17 the wrist centring locked
+                    twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")   # onto a
+                                and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 130 for other_obj in objs)
+                    return neighbours > 0, twin_, neighbours, obj.get("shape") == PRISM, not centre_, -score   # green twin)
                 if CENTRE_FIRST:                         # 13:10: easy (<= 1 neighbour) first, CENTRE objects before others
                     centre_ = abs(side(a, obj["u"], obj["v"])) < MID_MARGIN_PX
                     return neighbours > 1, not centre_, neighbours, -score
@@ -1835,6 +1841,15 @@ def g1_main():
                         arms[a]["status"] = f"{o['id']} -> {dest} bin: {name}"
                         if ros_round and name.startswith("close"):
                             rec["descent_completed"] = True
+                        if name == "lift" and execute.CONTACT_LOG and not DRY:   # 13:15 user: the moment of CONTACT (jaws closed,
+                            try:                                                    # still at grasp height, before the lift)
+                                gdir = HERE / "logs" / "grasp_frames"; gdir.mkdir(parents=True, exist_ok=True)
+                                tag = f"{time.strftime('%H%M%S')}_{a}_{o['id']}_try{info['failed'].get(o['tid'], 0) + 1}"
+                                cv2.imwrite(str(gdir / f"{tag}_closed_wrist.jpg"), cam.fresh(f"{a}_wrist", settle_frames=1))
+                                cv2.imwrite(str(gdir / f"{tag}_closed_top.jpg"), cam.fresh("top", settle_frames=0))
+                                rec["contact_frame"] = tag; rec["contact_joints_deg"] = mv.read().tolist()
+                            except Exception as e_:
+                                print("  contact photo failed:", e_, flush=True)
                         if name.startswith("close"):        # 2026-11-22: photo of every grasp (where the object sits vs
                             try:                            # the fingers), to diagnose misses instead of guessing
                                 gdir = HERE / "logs" / "grasp_frames"; gdir.mkdir(parents=True, exist_ok=True)
@@ -1848,15 +1863,6 @@ def g1_main():
                                 print("  grasp photo failed:", e_, flush=True)
                             if ros_round and w_img is None:
                                 raise _JobAbort("grasp zone: wrist frame unavailable")
-                        if name == "lift" and execute.CONTACT_LOG and not DRY:   # 13:15 user: the moment of CONTACT (jaws closed,
-                            try:                                                    # still at grasp height, before the lift)
-                                gdir = HERE / "logs" / "grasp_frames"; gdir.mkdir(parents=True, exist_ok=True)
-                                tag = f"{time.strftime('%H%M%S')}_{a}_{o['id']}_try{info['failed'].get(o['tid'], 0) + 1}"
-                                cv2.imwrite(str(gdir / f"{tag}_closed_wrist.jpg"), cam.fresh(f"{a}_wrist", settle_frames=1))
-                                cv2.imwrite(str(gdir / f"{tag}_closed_top.jpg"), cam.fresh("top", settle_frames=0))
-                                rec["contact_frame"] = tag; rec["contact_joints_deg"] = mv.read().tolist()
-                            except Exception as e_:
-                                print("  contact photo failed:", e_, flush=True)
                             if GRASP_ZONE and w_img is not None:
                                 z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone.jpg")
                                 rec.setdefault("zone", []).append(z_)
@@ -2403,9 +2409,29 @@ def g1_main():
             finally:
                 info["assist"] = None
 
+    def stand_up(a):
+        """13:20 user: from rest, first STAND UP (park pose, high, gripper down) slowly, then go for the object."""
+        mv = arms[a]["mv"]; qs = execute.stand_q(arms[a]["rest"], cal[a])
+        if qs is None:
+            print(f"  [{a}] stand up: no standing pose -> old approach", flush=True); return
+        tz_ = execute.table_z(cal[a]); q0 = np.asarray(mv.q, float)
+        path_ = [q0 + (qs - q0) * t_ for t_ in np.linspace(0, 1, 25)[1:]]
+        low_ = min(kin.fk_xyz(q_)[2] - tz_ for q_ in path_)
+        if low_ < 120:
+            print(f"  [{a}] stand up: path dips to {low_:.0f} mm -> skipped", flush=True); return
+        arms[a]["status"] = "standing up"
+        if check_events: ros.event("phase", arm=a, phase="stand up", object=None, bin=None, style=None)
+        mv.set_clip(execute.BASE_CLIP_DEG); mv.cap = None
+        mv.follow(path_, peak_deg_s=30); mv.move(qs, settle_s=0.3)
+        print(f"  [{a}] stood up (tip {kin.fk_xyz(qs)[2] - tz_:.0f} mm over the table, lowest on the way {low_:.0f})", flush=True)
+
     def run(a, o, bp, plan=None):
+        from_rest = arms[a]["at_rest"]
+
         def wrap():
             try:
+                if execute.STAND_UP and from_rest and not DRY:
+                    stand_up(a)
                 job(a, o, bp, plan)
             except KeyboardInterrupt:
                 pass
