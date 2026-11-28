@@ -1670,7 +1670,10 @@ def g1_main():
                 cands = [c_ for c_ in cands if not near_c(c_[1])]
             elif any(not near_c(c_[1]) for c_ in cands):
                 cands = [c_ for c_ in cands if not near_c(c_[1])]
-            layers_ = onion_layers({o_["tid"]: (o_["u"], o_["v"]) for o_ in objs})
+            # 14:40 user (onion did not show at 14:08: the global outer ring was blocked/other side): peel THIS arm's own
+            # pile - objects on its side of the centre line (+ the centre band)
+            own_ = {o_["tid"]: (o_["u"], o_["v"]) for o_ in objs if side(a, o_["u"], o_["v"]) > -CENTRE_PX}
+            layers_ = onion_layers(own_) if own_ else {}
         if ISOLATED_FIRST:
             # Prefer fewer nearby objects; retain the existing score as the tiebreaker.
             def candidate_order(candidate):
@@ -1697,11 +1700,28 @@ def g1_main():
             cands.sort(key=lambda c: -c[0])
         for score, o, bp in cands[:8]:                  # plans ahead for the 8 best, in the background
             request_plan(a, o, bp)
-        for score, o, bp in cands:
+        pend_ring_ = None                                # 14:40 user: outer ring first - an outer plan still being
+        for score, o, bp in cands:                       # computed is waited for (< 3 s), never jumped over
             got = plans.get(plan_key(a, o, bp))
+            ring_ = layers_.get(o["tid"], 99) if ONION and len(names) == 2 and cands else 0
+            if got is None and pend_ring_ is None and time.time() - info.setdefault("pend_t", {}).setdefault((a, o["tid"]), time.time()) < 3.0:
+                pend_ring_ = ring_
+            if pend_ring_ is not None and ring_ > pend_ring_:
+                break
             if got is not None and got[0] is not None:
                 if score < -5000 and want_assist:
                     break                              # a normal-priority handover is waiting: ask for it below
+                if ONION and len(names) == 2 and layers_:
+                    lo_ = layers_.get(o["tid"], 99); outer_ = [t_ for t_, l_ in layers_.items() if l_ < lo_]
+                    if outer_ and info.setdefault("onion_said", {}).get(a) != (o["tid"], lo_):
+                        info["onion_said"][a] = (o["tid"], lo_)
+                        live_ = {o_["tid"]: o_ for o_ in objs}; in_c = {c_[1]["tid"] for c_ in cands}
+                        why_ = {}
+                        for t_ in outer_[:6]:
+                            f_ = next((str(v_[1])[:40] for k_, v_ in plans.items() if k_[0] == a and k_[1] == t_ and v_[0] is None), None)
+                            why_[live_[t_]["id"] if t_ in live_ else t_] = (f_ or ("plan not ready" if t_ in in_c else
+                                                                                   "not allowed (bin side / handover / blocked / tries)"))
+                        print(f"  [{a}] ONION: {o['id']} is ring {lo_}; outer ones skipped: {why_}", flush=True)
                 return score, o, bp, got[0]
         normal_left = any(s_ > -5000 for s_, _, _ in cands)
         if want_assist and not normal_left and arms[a]["job"] is None:
