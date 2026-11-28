@@ -1554,7 +1554,7 @@ def g1_main():
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
         for k_ in [k_ for k_, t_ in crowded_t.items() if time.time() - t_ > 3.0]:   # 'crowded' expires: re-check it
             plans.pop(k_, None); crowded_t.pop(k_, None)   # (live 24 Nov: green L stayed skipped after its neighbour was binned)
-        cands = []; want_assist = []; skip_ = {}
+        cands = []; want_assist = []; skip_ = {}; locked_ = []
         allow_hard = not any(eligible(o) for o in objs)     # hard objects only once nothing else is left
         for o in objs:
             if not eligible(o, allow_hard) or any(o["tid"] == c["tid"] for c in other):
@@ -1649,12 +1649,17 @@ def g1_main():
                 elif not PICK_RULES and (sh_ == "cube" or (("cylinder" in sh_ or "dodecahedron" in sh_) and not _lying(o))):
                     score += 3000                      # (standing cylinders are often named 'dodecahedron': round top)
                                                        # PICK_RULES (07:25): NEAREST first among the non-hard shapes
-            if (handoff or cross) and ASSIST_AFTER and info.get("own_binned", {}).get(a, 0) < ASSIST_AFTER:
+            lock_ = bool((handoff or cross) and ASSIST_AFTER and info.get("own_binned", {}).get(a, 0) < ASSIST_AFTER)
+            if lock_:                                  # 15:30 user STRICT: no handover/assist before 2 own drops binned ...
                 skip_["assist locked (< %d own binned)" % ASSIST_AFTER] = skip_.get("assist locked (< %d own binned)" % ASSIST_AFTER, 0) + 1
-                continue                               # 15:30 user STRICT: no handover/assist before 2 own drops binned
             if handoff or cross:
                 score -= 10000                         # own-side work first; handovers when nothing else is left
-            cands.append((score, o, bp))
+            (locked_ if lock_ else cands).append((score, o, bp))
+        if not cands and locked_:                        # 16:10 (R2: right arm idle ~half the round, 5 cubes for the red
+            cands = locked_                              # bin locked): ... unless it has NOTHING of its own left to try
+            if info.setdefault("assist_unlock_said", {}).get(a) != len(locked_):
+                info["assist_unlock_said"][a] = len(locked_)
+                print(f"  [{a}] nothing of its own left -> handovers allowed before {ASSIST_AFTER} own binned ({len(locked_)})", flush=True)
         if not cands:                                    # say WHY an arm stands idle (live 2026-11-23: the right arm
             live_ = {o_["tid"]: o_["id"] for o_ in objs}  # rested 4 min: objects/bin out of its reach, nothing printed)
             fails = sorted({(k[1], str(v[1])[:80]) for k, v in plans.items() if k[0] == a and v[0] is None and k[1] in live_})
