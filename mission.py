@@ -487,6 +487,14 @@ GRASP_ZONE = True
 LEVEL = __import__("os").environ.get("CHAND_LEVEL", "smart")
 ALONG_NUDGE = __import__("os").environ.get("CHAND_ALONG_NUDGE") == "1"     # tests 28 Nov: closed-loop along-the-fingers nudge
 TRY_CLOSE = __import__("os").environ.get("CHAND_TRY_CLOSE") == "1"    # user 06:30: off the dot -> close anyway, force decides
+# user 28 Nov 08:40 FIXED-JAW GRASP: top grasps put the FIXED finger right against the object's side (wrist camera, at the
+# grasp height, slides the hand across until the fixed pad is ~1 mm from the object), the MOVING finger closes it against
+# the fixed one. Above the object the jaws stay centred (most room on both sides while descending). Off = golden centring.
+FIXED_JAW = __import__("os").environ.get("CHAND_FIXED_JAW") == "1"
+FIXED_JAW_GAP_MM = float(__import__("os").environ.get("CHAND_FIXED_JAW_GAP_MM") or 1.0)   # target fixed pad -> object gap
+FIXED_JAW_STEPS = 2              # slides at the grasp height (each re-measured with the wrist camera)
+FIXED_JAW_STEP_MAX_MM = 12.0     # one slide at most this far (a wrong measurement only pushes the object a little)
+FIXED_JAW_ON_TOP_MM = 8.0        # fixed pad overlaps the object by more than this = the fingertip is ON it -> no close
 BIN_LINE = __import__("os").environ.get("CHAND_BIN_LINE") == "1"      # user 06:30: split line between the 4 bins (2 + 2); no
                                                                         # shared-zone waiting unless a job CROSSES the line
 PICK_RULES = __import__("os").environ.get("CHAND_PICK_RULES") == "1"   # user 07:25: 4 colours only, nearest first,
@@ -1574,7 +1582,7 @@ def g1_main():
                                 print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
                                 if ros_round:
                                     rec["preclose_joints_deg"] = mv.read().tolist()
-                                    if not TRY_CLOSE and ("e" not in z_ or (not z_.get("ok") and not ALONG_NUDGE)):   # tests: ROS nudges too
+                                    if not TRY_CLOSE and ("e" not in z_ or (not z_.get("ok") and not ALONG_NUDGE and not FIXED_JAW)):   # tests: ROS nudges too
                                         raise _JobAbort(f"grasp zone: {z_['why']}")
                                 for k_ in range(0 if (ros_round and not ALONG_NUDGE) or LEVEL != "smart" else ZONE_NUDGES + (2 if ALONG_NUDGE else 0)):
                                     if z_["ok"]:
@@ -1607,7 +1615,7 @@ def g1_main():
                                             print(f"  [{a}] along nudge went the wrong way -> sign flipped for this arm", flush=True)
                                         print(f"  [{a}] grasp zone after along nudge: {z_['why']}", flush=True)
                                         continue
-                                    if not z_.get("across_only"):
+                                    if FIXED_JAW or not z_.get("across_only"):   # fixed jaw: across = the slide below
                                         break
                                     # NUDGE at the grasp height: object width gives mm per gap; image-right grip = tool -x
                                     mm_per_gap = OBJ_W_MM.get(o["size"], 30.0) / max(z_["w"], 0.2)
@@ -1623,6 +1631,42 @@ def g1_main():
                                     z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone{k_ + 1}.jpg")
                                     rec["zone"].append(z_)
                                     print(f"  [{a}] grasp zone after nudge: {z_['why']}", flush=True)
+                                if (FIXED_JAW and "f" in z_ and arms[a].get("finger_sign") is not None
+                                        and str(rock.get("style", "")).startswith("vertical")):
+                                    # FIXED-JAW GRASP (user 28 Nov 08:40): slide across at the grasp height until the fixed
+                                    # pad is FIXED_JAW_GAP_MM from the object; tool -x = towards the moving finger
+                                    fj, g_prev = None, None
+                                    for k2 in range(FIXED_JAW_STEPS + 1):
+                                        fj = perceive.fixed_jaw_gap(w_img, o.get("colour"), moving_right=arms[a]["finger_sign"] > 0,
+                                                                    obj_w_mm=OBJ_W_MM.get(o["size"], 30.0), save=gdir / f"{tag}_fixed{k2}.jpg")
+                                        rec.setdefault("fixed_jaw", []).append(fj)
+                                        print(f"  [{a}] fixed jaw: {fj['why']}", flush=True)
+                                        g_ = fj.get("gap_mm")
+                                        if g_ is None or g_ < -FIXED_JAW_ON_TOP_MM or g_ <= FIXED_JAW_GAP_MM + 1.5 or g_ > 30.0:
+                                            break
+                                        if g_prev is not None and g_ > g_prev + 2.0:      # slid the wrong way: stop, don't guess
+                                            print(f"  [{a}] fixed jaw: gap grew {g_prev:+.1f} -> {g_:+.1f} mm -> stop sliding", flush=True)
+                                            break
+                                        if k2 == FIXED_JAW_STEPS:
+                                            break
+                                        s_mm = float(min(g_ - FIXED_JAW_GAP_MM, FIXED_JAW_STEP_MAX_MM))
+                                        Tq = kin.fk(mv.q); xh = Tq[:3, 0].copy(); xh[2] = 0.0; xh /= max(1e-6, np.linalg.norm(xh))
+                                        q_n, e_ik = kin.ik(Tq[:3, 3] - s_mm * xh, mv.q, down=False, axis=Tq[:3, 2])
+                                        if e_ik > 3.0:
+                                            break
+                                        print(f"  [{a}] fixed jaw: slide {s_mm:.1f} mm towards the object", flush=True)
+                                        mv.move(q_n, settle_s=0.3)
+                                        g_prev = g_
+                                        w_img = cam.fresh(f"{a}_wrist", settle_frames=1)
+                                    g_ = (fj or {}).get("gap_mm")
+                                    if g_ is not None and g_ < -FIXED_JAW_ON_TOP_MM:
+                                        raise _JobAbort(f"fixed jaw ON the object ({g_:+.1f} mm): no close")
+                                    if g_ is not None:      # across judged by the fixed jaw, along + height by the zone check
+                                        z_ = dict(z_, ok=bool(ZONE_F[0] <= z_["f"] <= ZONE_F[1] and z_["w"] >= ZONE_W_MIN
+                                                              and g_ <= FIXED_JAW_GAP_MM + 4.0),
+                                                  why=f"fixed jaw {g_:+.1f} mm" + ("" if ZONE_F[0] <= z_["f"] <= ZONE_F[1] else f", {z_['f']:+.2f} gap along")
+                                                      + ("" if z_["w"] >= ZONE_W_MIN else ", fingertips too high"))
+                                        print(f"  [{a}] grasp zone (fixed jaw): {'OK' if z_['ok'] else z_['why']}", flush=True)
                                 if ros_round:
                                     rec["preclose_joints_deg"] = mv.read().tolist()      # after any nudges
                                 if not z_["ok"] and TRY_CLOSE:

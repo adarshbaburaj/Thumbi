@@ -1049,6 +1049,7 @@ def wrist_object(img, colour, fingers, pink_mask):
         c = np.array([xs.mean(), ys.mean()])
         proj = (np.c_[xs, ys] - mid) @ lat
         cand = {"c": c.round(1).tolist(), "e_px": float(np.median(proj)), "w_px": float(np.percentile(proj, 97) - np.percentile(proj, 3)),
+                "lo_px": float(np.percentile(proj, 3)), "hi_px": float(np.percentile(proj, 97)),   # edges (fixed-jaw grasp)
                 "area": area, "score": float(d["score"])}
         key = abs(cand["e_px"]) + 0.3 * abs(c[1] - mid[1])           # nearest to the gap between the grips
         if best is None or key < best[0]:
@@ -1080,6 +1081,7 @@ def wrist_object(img, colour, fingers, pink_mask):
                 ys, xs = np.nonzero(mk); c = np.array([xs.mean(), ys.mean()]); proj = (np.c_[xs, ys] - mid) @ lat
                 best = (0.0, {"c": c.round(1).tolist(), "e_px": float(np.median(proj)),
                               "w_px": float(np.percentile(proj, 97) - np.percentile(proj, 3)), "area": int(mk.sum()),
+                              "lo_px": float(np.percentile(proj, 3)), "hi_px": float(np.percentile(proj, 97)),
                               "score": 0.0, "src": "colour" if v_min >= 40 else "colour-dark"})
                 break
     return None if best is None else best[1]
@@ -1121,4 +1123,41 @@ def grasp_zone(img, colour, save=None):
             cv2.circle(vis, tuple(int(v) for v in o["c"]), 8, (0, 255, 0) if not bad else (0, 0, 255), -1)
     if vis is not None:
         cv2.putText(vis, r["why"][:60], (10, 30), 0, 0.7, (0, 255, 255), 2); cv2.imwrite(str(save), vis)
+    return r
+
+
+def fixed_jaw_gap(img, colour, moving_right=True, obj_w_mm=30.0, save=None):
+    """FIXED-JAW GRASP (user 28 Nov 08:40): the fixed finger goes right next to the object's body and the moving finger
+    closes it against the fixed one. At the grasp height (tips beside the object) measure, across the jaws, the gap
+    from the FIXED grip's inner pad face to the object's near edge. moving_right: the moving grip is the image-right
+    pink blob (every run so far, both arms). mm from the object's known width (same scale as the zone nudge).
+    Returns dict(gap_mm, gap_px, mm_per_px, why) or dict(why) when it cannot be measured."""
+    fing, pm = wrist_fingers(img)
+    if fing is None:
+        return {"why": "grips not visible"}
+    o = wrist_object(img, colour, fing, pm)
+    if o is None or "lo_px" not in o:
+        return {"why": "object not in the wrist view"}
+    a_, b_ = np.asarray(fing[0], float), np.asarray(fing[1], float)
+    lat = (b_ - a_) / max(1e-6, np.linalg.norm(b_ - a_)); mid = (a_ + b_) / 2
+    fixed = a_ if moving_right else b_
+    # inner face of the fixed pad = the edge of its pink blob that faces the other grip
+    n, lab, _, cen = cv2.connectedComponentsWithStats((pm > 0).astype(np.uint8))
+    if n < 2:
+        return {"why": "fixed grip blob not found"}
+    i = 1 + int(np.argmin([np.hypot(*(cen[k] - fixed)) for k in range(1, n)]))
+    ys, xs = np.nonzero(lab == i); proj = (np.c_[xs, ys] - mid) @ lat
+    if moving_right:      # fixed on the left: face = its rightmost part, object near edge = its left edge
+        face = float(np.percentile(proj, 97)); gap_px = o["lo_px"] - face
+    else:
+        face = float(np.percentile(proj, 3)); gap_px = face - o["hi_px"]
+    mmpp = float(np.clip(obj_w_mm / max(o["w_px"], 1.0), 0.05, 0.6))
+    r = {"gap_px": round(gap_px, 1), "gap_mm": round(gap_px * mmpp, 1), "mm_per_px": round(mmpp, 3), "w_px": round(o["w_px"], 1),
+         "why": f"fixed jaw {gap_px * mmpp:+.1f} mm from the object"}
+    if save is not None:
+        vis = img.copy()
+        for x_, col in ((face, (255, 0, 255)), (o["lo_px"] if moving_right else o["hi_px"], (0, 255, 0))):
+            p0 = mid + lat * x_; nrm = np.array([-lat[1], lat[0]])
+            cv2.line(vis, tuple(int(v) for v in p0 - 120 * nrm), tuple(int(v) for v in p0 + 120 * nrm), col, 2)
+        cv2.putText(vis, r["why"], (10, 30), 0, 0.7, (255, 0, 255), 2); cv2.imwrite(str(save), vis)
     return r
