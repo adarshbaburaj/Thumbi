@@ -489,6 +489,8 @@ ALONG_NUDGE = __import__("os").environ.get("CHAND_ALONG_NUDGE") == "1"     # tes
 TRY_CLOSE = __import__("os").environ.get("CHAND_TRY_CLOSE") == "1"    # user 06:30: off the dot -> close anyway, force decides
 BIN_LINE = __import__("os").environ.get("CHAND_BIN_LINE") == "1"      # user 06:30: split line between the 4 bins (2 + 2); no
                                                                         # shared-zone waiting unless a job CROSSES the line
+SPEED_RAMP = __import__("os").environ.get("CHAND_SPEED_RAMP") == "1"      # user 07:05: start at 60 deg/s travel, +20 per
+SPEED_START, SPEED_STEP_UP, SPEED_STEP_DOWN, SPEED_MAX = 60.0, 20.0, 30.0, 150.0   # carried delivery, -30 on a carry loss
 BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
 BIN_MEM = {}                                                            # last-seen position, never freeze
 FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first
@@ -657,7 +659,9 @@ def g1_main():
     # user: the 3 most similar demos (shape, size, position) are tries 1-3. Arms without demos keep the predictor.
     import grasp_brain
     BRAIN = grasp_brain.GraspBrain()
-    print(f"grasp brain: {len(BRAIN.tries)} tries in memory | TEST LEVEL {LEVEL} ALONG_NUDGE {ALONG_NUDGE} | VLM {perceive.VLM_URL} fast {perceive.FAST_URL}",
+    if SPEED_RAMP:
+        execute.TRAVEL_DEG_S = SPEED_START
+    print(f"grasp brain: {len(BRAIN.tries)} tries in memory | TEST LEVEL {LEVEL} ALONG_NUDGE {ALONG_NUDGE} | SPEED_RAMP {SPEED_RAMP} start {execute.TRAVEL_DEG_S or 'tune.json'} | VLM {perceive.VLM_URL} fast {perceive.FAST_URL}",
           flush=True)
     autocal.banner(lambda m_: print(m_, flush=True))   # profile (competition freeze?) + calibration fingerprints
     DEMOS = {}
@@ -1721,6 +1725,14 @@ def g1_main():
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
+            if SPEED_RAMP and not DRY:                   # user 07:05: earn speed with successful carries
+                sp_ = execute.TRAVEL_DEG_S or SPEED_START
+                if ok:
+                    execute.TRAVEL_DEG_S = min(SPEED_MAX, sp_ + SPEED_STEP_UP)
+                elif res.get("held") and not (res.get("at_drop") or {}).get("held", False):
+                    execute.TRAVEL_DEG_S = max(SPEED_START, sp_ - SPEED_STEP_DOWN)   # lost on the way: slower
+                if execute.TRAVEL_DEG_S != sp_:
+                    print(f"  SPEED RAMP: travel {sp_:.0f} -> {execute.TRAVEL_DEG_S:.0f} deg/s ({'carried to the bin' if ok else 'lost during carry'})", flush=True)
             if ros_round and not DRY:
                 ok = ok and rec.get("delivery_verified") is True
             if res_flags["returned"] and ok:                # wrong shape, its bin across the border: put back down
@@ -1793,6 +1805,10 @@ def g1_main():
             st.update(quit=True, preserve_pose=True)
         except execute.Contact as e:                  # GUARD: arm blocked -> it is frozen; back out the way it came
             rec["result"] = f"contact stop: {e}"
+            if SPEED_RAMP and not DRY:
+                sp_ = execute.TRAVEL_DEG_S or SPEED_START
+                execute.TRAVEL_DEG_S = max(SPEED_START, sp_ - SPEED_STEP_DOWN)
+                print(f"  SPEED RAMP: travel {sp_:.0f} -> {execute.TRAVEL_DEG_S:.0f} deg/s (contact stop)", flush=True)
             arms[a]["status"] = f"CONTACT: {e} -> backing off"
             info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
             if ros_round:
