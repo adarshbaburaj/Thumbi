@@ -324,7 +324,12 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
                 plans[tilt] = grasp_for(tilt, cxy, c_, sk, D, grip_h); models[tilt] = cup_model(plans[tilt], cxy, TZ)
             except ValueError as e:
                 why_not[f"tilt{tilt:.0f}"] = f"no side grasp: {e}"
-        cands = lib_candidates(models, TZ)
+        ck = (arm, round(float(cxy[0])), round(float(cxy[1])))
+        if _LIB_CACHE.get(arm, {}).get("key") == ck:
+            cands = _LIB_CACHE[arm]["cands"]
+        else:
+            cands = lib_candidates(models, TZ)
+        _LIB_CACHE[arm] = dict(key=ck, cands=cands, models=models, plans=plans)
         zone = reach_zones(cands, models, cxy, rad, TZ, cal, tz, arm)
         draw_zones(vis, zone, cal, arm, TZ)
         res = best_for_bowl(cands, models, centre, rad, TZ)
@@ -573,6 +578,7 @@ def lib_candidates(models, TZ):
 
 
 OBSTACLES = []                  # (xy in the pouring arm frame, radius mm): e.g. the left finger holding the bowl
+_LIB_CACHE = {}                 # arm -> {models, plans, cands} from the last plan_upright (same cup)
 
 
 def hits_obstacle(P_):
@@ -1045,9 +1051,12 @@ LIP_OPEN_PCT = 50.0
 LIP_HOVER_MM = 30.0             # hover this far above the rim before the straight descent
 
 
-def lip_poses(b_xy, rad, TZ, seed):
-    """Vertical-tool poses (hover, grip) at the rim point facing this arm's base, tool +x pointing radially OUT."""
-    v = -np.asarray(b_xy, float) / np.linalg.norm(b_xy)              # bowl centre -> this arm's base = outward here
+def lip_poses(b_xy, rad, TZ, seed, v=None):
+    """Vertical-tool poses (hover, grip) at a rim point (outward unit v; default: facing this arm's base), tool +x
+    pointing radially OUT."""
+    if v is None:
+        v = -np.asarray(b_xy, float) / np.linalg.norm(b_xy)          # bowl centre -> this arm's base = outward here
+    v = np.asarray(v, float) / np.linalg.norm(v)
     face = np.asarray(b_xy, float) + v * (rad + BOWL_WALL_MM + LIP_OUT_MM)
     z_g = TZ + A.bowl_h - LIP_GRIP_DEPTH_MM; z_h = TZ + A.bowl_h + LIP_HOVER_MM
     q0, e0 = kin.ik(np.r_[face, z_h], seed, down=True)
@@ -1072,9 +1081,9 @@ def lip_poses(b_xy, rad, TZ, seed):
     return dict(q_hover=best, q_grip=q_g, face=face, v=v, z_g=z_g, z_h=z_h)
 
 
-def lip_grip(mo, b_xy, rad, TZ, cam, arm, say, gdir):
+def lip_grip(mo, b_xy, rad, TZ, cam, arm, v, say, gdir):
     """Hover -> straight down beside the wall -> close (force cap). Returns dict(ok, poses, close)."""
-    P = lip_poses(b_xy, rad, TZ, mo.q)
+    P = lip_poses(b_xy, rad, TZ, mo.q, v=v)
     if P is None:
         return dict(ok=False, why="no vertical lip pose with the fixed jaw outside")
     say(f"lip grip: hover over the rim at {np.round(P['face']).tolist()}")
@@ -1119,6 +1128,43 @@ def lip_release(mo, TZ):
         mo.follow(np.vstack([mo.q, up]), peak_deg_s=15)
 
 
+LIP_OBST_R_MM = 20.0            # gripper at the lip: moving finger ~15 mm inside the wall, fixed finger outside, ~30 mm wide
+LIP_OBST_OUT_MM = 5.0           # ... so the column is centred 5 mm OUTSIDE the wall (reaches ~15 mm into the bowl)
+
+
+def set_hold_obstacle(b_other, rad, cal, tz, other, arm, v=None):
+    """The holding arm's gripper as an obstacle for the pour sweep: a column of radius LIP_OBST_R_MM centred ON the
+    bowl wall at the side facing the holding arm's base (29 Nov: the first version, 49 mm around a point outside the
+    wall, reached 9 mm from the bowl centre and blocked every pour)."""
+    v = (-np.asarray(b_other, float) / np.linalg.norm(b_other)) if v is None else np.asarray(v, float) / np.linalg.norm(v)
+    wall = np.asarray(b_other, float) + v * (rad + BOWL_WALL_MM / 2 + LIP_OBST_OUT_MM)
+    OBSTACLES.clear(); OBSTACLES.append((xy_to_other(wall, A.bowl_h, cal, tz, other, arm).tolist(), LIP_OBST_R_MM))
+    return wall
+
+
+HOLD_SIDE_OFFSETS = (0, 20, -20, 40, -40, 60, -60, 80, -80, 100, -100, 120, -120)
+
+
+def choose_hold_side(b_l, b_r, rad, cal, tz, other, arm):
+    """Rim point for the lip grip (outward unit v in the holding arm's frame): nearest to 'facing its base' that the
+    holding arm can reach with the fixed jaw outside AND that leaves a valid pour (sweep clear of the gripper).
+    Uses the library candidates cached by the last plan_upright. Returns (v, offset_deg) or (None, None)."""
+    C = _LIB_CACHE.get(arm)
+    if C is None:
+        return None, None
+    v0 = -np.asarray(b_l, float) / np.linalg.norm(b_l)
+    for off in HOLD_SIDE_OFFSETS:
+        a = np.radians(off); v = np.array([np.cos(a) * v0[0] - np.sin(a) * v0[1], np.sin(a) * v0[0] + np.cos(a) * v0[1]])
+        if lip_poses(b_l, rad, tz[other], np.zeros(5), v=v) is None:
+            continue
+        set_hold_obstacle(b_l, rad, cal, tz, other, arm, v=v)
+        ok = best_for_bowl(C["cands"], C["models"], np.asarray(b_r, float), rad, tz[arm]) is not None
+        OBSTACLES.clear()
+        if ok:
+            return v, off
+    return None, None
+
+
 def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
     """Two arms: the other arm pushes the bowl into the pour zone and holds it; the pouring arm pours."""
     import tkinter as tk
@@ -1139,11 +1185,20 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
     no_push = float(np.linalg.norm(t_l - b_l)) < 5.0
     if st0 is None and not no_push:
         print("STOP: the bowl cannot be pushed from a reachable side"); return
+    v_hold = None
     if A.option == 2:
-        LP = lip_poses(b_l if no_push else t_l, rad, tz[other], np.zeros(5))
+        v_hold, off_ = choose_hold_side(b_l if no_push else t_l, b_r if no_push else t_r, rad, cal, tz, other, arm)
+        print(f"HOLD SIDE: " + (f"{off_:+d} deg from facing the {other} base" if v_hold is not None else "none clear of the pour"), flush=True)
+        LP = lip_poses(b_l if no_push else t_l, rad, tz[other], np.zeros(5), v=v_hold)
         print(f"LIP GRIP ({other} arm): " + (f"fixed finger face at {np.round(LP['face']).tolist()}, {A.bowl_h - LIP_GRIP_DEPTH_MM:.0f} mm "
               f"over the table, jaws across the wall (fixed outside)" if LP else "NO vertical lip pose (finger rest fallback)"), flush=True)
     if A.dry:
+        if no_push:                                          # check the pour plan WITH the holding gripper as obstacle
+            set_hold_obstacle(b_l, rad, cal, tz, other, arm, v=v_hold)
+            bwl, cp, _ = find_scene_geo(img0, cal, tz)
+            vis_ = img0.copy(); J2 = plan_upright(img0, vis_, bwl, cp, cal, tz, skill) if cp is not None else None
+            print("DRY: pour plan with the holding gripper as obstacle: " + ("OK" if J2 and "log" in J2 else "NONE"), flush=True)
+            OBSTACLES.clear()
         print("DRY: push + pour plan only, no motion. Picture: logs/pour/pour_plan.jpg"); return
 
     root = tk.Tk(); root.title("POUR (two arms) - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=64, height=4); lab.pack()
@@ -1228,11 +1283,13 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
         b_r_, b_l_, im = look()
         if b_r_ is None:
             raise RuntimeError("bowl not seen after pushing")
-        v = -b_l_ / np.linalg.norm(b_l_)
+        v_h, off_h = choose_hold_side(b_l_, b_r_, rad, cal, tz, other, arm)
+        v = v_h if v_h is not None else -b_l_ / np.linalg.norm(b_l_)
+        print(f"  [{other}] hold side {off_h if off_h is not None else 'default'} deg from facing its base", flush=True)
         hold_xy = b_l_ + v * (rad + BOWL_WALL_MM + FINGER_R_MM - HOLD_IN_MM)
         if A.option == 2:                                    # the lip grip sits at the same side of the rim
             hold_xy = b_l_ + v * (rad + BOWL_WALL_MM + LIP_OUT_MM)
-        OBSTACLES.clear(); OBSTACLES.append((xy_to_other(hold_xy, 0.0, cal, tz, other, arm).tolist(), FINGER_R_MM + 35.0))
+        set_hold_obstacle(b_l_, rad, cal, tz, other, arm, v=v)
         vis2 = im.copy()
         bowl_m, cup2, why = find_scene_geo(im, cal, tz)
         J = plan_upright(im, vis2, bowl_m, cup2, cal, tz, skill) if cup2 is not None else None
@@ -1243,7 +1300,7 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
         if A.option == 2:                                    # 29 Nov option 2: GRIP the lip
             gdir = OUT / f"lip_{time.strftime('%H%M%S')}"; gdir.mkdir(parents=True, exist_ok=True)
             mo.gripper(LIP_OPEN_PCT, wait=0.4)
-            L_ = lip_grip(mo, b_l_, rad, TZo, cam, other, lambda t_: (print(f"  [{other}] {t_}", flush=True), ui(f"{other}: {t_}")), gdir)
+            L_ = lip_grip(mo, b_l_, rad, TZo, cam, other, v, lambda t_: (print(f"  [{other}] {t_}", flush=True), ui(f"{other}: {t_}")), gdir)
             res["lip"] = L_; lip_ok = L_["ok"]; res["lip_held"] = lip_ok
             if not lip_ok:
                 print(f"  [{other}] lip grip failed ({L_.get('why')}) -> finger rest instead", flush=True)
