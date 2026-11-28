@@ -489,6 +489,8 @@ ALONG_NUDGE = __import__("os").environ.get("CHAND_ALONG_NUDGE") == "1"     # tes
 TRY_CLOSE = __import__("os").environ.get("CHAND_TRY_CLOSE") == "1"    # user 06:30: off the dot -> close anyway, force decides
 BIN_LINE = __import__("os").environ.get("CHAND_BIN_LINE") == "1"      # user 06:30: split line between the 4 bins (2 + 2); no
                                                                         # shared-zone waiting unless a job CROSSES the line
+IGNORE_NEIGHBOURS = __import__("os").environ.get("CHAND_IGNORE_NEIGHBOURS") == "1"
+BIN_KEEP_PX = 20                                                        # jaws stay this far from every bin outline (px)   # user 07:15: just grab it
 SPEED_RAMP = __import__("os").environ.get("CHAND_SPEED_RAMP") == "1"      # user 07:05: start at 60 deg/s travel, +20 per
 SPEED_START, SPEED_STEP_UP, SPEED_STEP_DOWN, SPEED_MAX = 60.0, 20.0, 30.0, 150.0   # carried delivery, -30 on a carry loss
 BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
@@ -602,7 +604,7 @@ def g1_main():
         import ros_round1 as ros
         import grasp_inspect
         # test matrix 28 Nov (user): ROS may drive BOTH arms (round_server arms:=both); still Round 1 + guard on
-        if rnd != 1 or execute.NEAR_DROP or execute.GUARD_MODE != "on":
+        if rnd != 1 or (execute.NEAR_DROP and not BIN_FALLBACK) or execute.GUARD_MODE != "on":   # tests: near drop = put it down short of a far bin
             raise ValueError("ROS worker requires Round 1, near-drop disabled, and guard on")
     # test matrix: the runtime checker (System 2 VLM + Laya System 1, advisory) also reads Python runs: phase/hold
     # events as THUMBI_EVENT lines on stdout + wrist frames in /dev/shm. Off unless CHAND_CHECK_EVENTS=1.
@@ -726,7 +728,7 @@ def g1_main():
         fp = np.zeros((480, 640), np.uint8)
         for poly in footprint_mm(a, o, style, close_dir):
             cv2.fillPoly(fp, [np.round([mm_to_px(a, q) for q in poly]).astype(np.int32)], 1)
-        for o2 in objs_:
+        for o2 in ([] if IGNORE_NEIGHBOURS else objs_):   # user 07:15: neighbours may be touched; bins never
             if o2.get("tid") == o.get("tid") or o2.get("contour") is None:
                 continue
             m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(o2["contour"], np.int32)], -1, 1, -1)
@@ -734,6 +736,8 @@ def g1_main():
                 return False, o2.get("id", "object")
         for cb, bn in bins_.items():
             m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(bn["contour"], np.int32)], -1, 1, -1)
+            if BIN_FALLBACK:                         # 6C 07:15: jaws closed on a prism AND the yellow bin wall -> keep the
+                m2 = cv2.dilate(m2, np.ones((2 * BIN_KEEP_PX + 1, 2 * BIN_KEEP_PX + 1), np.uint8))   # jaws ~2 cm off every bin
             if (m2 & fp).sum() > 15:
                 return False, f"{cb} bin"
         return True, None
@@ -1271,7 +1275,8 @@ def g1_main():
                     continue
             info["cross"][(a, o["tid"])] = cross
             if not handoff:
-                bp = ros.bin_centre(b) if ros_round else _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
+                bp = (ros.bin_centre(b) if ros_round and not BIN_FALLBACK      # 07:15: far bin -> nearest reachable point
+                      else _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM))))   # inside it
             if any(np.hypot(o["u"] - c["u"], o["v"] - c["v"]) < CLAIM_PX or np.hypot(bp[0] - c["bu"], bp[1] - c["bv"]) < CLAIM_PX
                    for c in other):          # never both arms at the same spot or over the same bin
                 continue
@@ -1719,6 +1724,14 @@ def g1_main():
                     plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
                     res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
                                              rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round else "g1")
+                    if BIN_FALLBACK and res.get("held"):        # user 07:15: did it REALLY leave the jaws? (wrist camera)
+                        try:
+                            zw_ = grasp_zone(cam.fresh(f"{a}_wrist", settle_frames=1), o.get("colour"), gdir / f"{tag}_after_drop.jpg")
+                            rec["wrist_after_drop"] = zw_.get("why")
+                            gone_ = zw_.get("why") == "object not in the wrist view"
+                            print(f"  [{a}] wrist camera after the drop: {'jaws EMPTY (dropped)' if gone_ else 'CHECK: ' + str(zw_.get('why'))}", flush=True)
+                        except Exception as e_:
+                            print(f"  [{a}] wrist check after the drop failed: {e_}", flush=True)
                     if ros_round and "release_pixel" in rec:
                         frame = cam.fresh("top", settle_frames=2)
                         cv2.imwrite(str(evidence_dir / "after.jpg"), frame)
