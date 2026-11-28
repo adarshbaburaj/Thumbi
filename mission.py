@@ -500,6 +500,8 @@ SPEED_START, SPEED_STEP_UP, SPEED_STEP_DOWN, SPEED_MAX = 60.0, 20.0, 30.0, 150.0
 BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
 BIN_MEM = {}                                                            # last-seen position, never freeze
 FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first
+PROX_WATCH = __import__("os").environ.get("CHAND_PROX_WATCH") == "1"   # user 07:35: proximity watch instead of the line
+PROX_PX = 110.0                                                         # ~13 cm in the top image
 LINE_TOL_PX = 25.0                                                      # fingertips this far past the line = 'crossed'
 ALONG_TARGET = -0.15                                                        # middle of the user's teleop grasps (-0.06..-0.24)
 assert LEVEL in ("smart", "okay", "dumb"), f"CHAND_LEVEL must be smart|okay|dumb, not {LEVEL!r}"
@@ -746,6 +748,24 @@ def g1_main():
                 return False, f"{cb} bin"
         return True, None
 
+    def overlap_of(a, o, style, close_dir=None):
+        """(pixels of other objects, pixels INSIDE a bin outline) under the style's footprint (crowded ranking)."""
+        objs_, bins_ = world.snapshot()
+        fp = np.zeros((480, 640), np.uint8)
+        for poly in footprint_mm(a, o, style, close_dir):
+            cv2.fillPoly(fp, [np.round([mm_to_px(a, q) for q in poly]).astype(np.int32)], 1)
+        ob = 0
+        for o2 in objs_:
+            if o2.get("tid") == o.get("tid") or o2.get("contour") is None:
+                continue
+            m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(o2["contour"], np.int32)], -1, 1, -1)
+            ob += int((m2 & fp).sum())
+        bn = 0
+        for bn_ in bins_.values():
+            m2 = np.zeros_like(fp); cv2.drawContours(m2, [np.asarray(bn_["contour"], np.int32)], -1, 1, -1)
+            bn += int((m2 & fp).sum())
+        return ob, bn
+
     def g_rock(a, o):
         """Rock for the planner from the grasp predictor (perceive.grasp_candidates): try #k = number of failed tries
         on this object, so a miss is retried with the next-best grasp angle/point. Falls back to the mask centre."""
@@ -779,6 +799,16 @@ def g1_main():
                     blocked[st] = hit_
             if blocked:
                 print(f"  [{a}] {o['id']}: styles blocked {blocked}", flush=True)
+            if len(blocked) == len(grasp_brain.STYLES) and PICK_RULES:
+                # user 07:35: crowded -> still grab, with the style that has the best chance (least footprint overlap);
+                # never a style whose jaws would go INTO a bin outline
+                ov_ = {st: overlap_of(a, o, st, cd_(1 if st == "vertical_2" else 0) if st.startswith("vertical") else None)
+                       for st in grasp_brain.STYLES}
+                ok_st = [st for st, (ob_, bn_) in ov_.items() if bn_ == 0]
+                if ok_st:
+                    best_ = min(ok_st, key=lambda st: ov_[st][0])
+                    print(f"  [{a}] {o['id']}: crowded -> best chance '{best_}' (overlap {ov_[best_][0]} px)", flush=True)
+                    blocked = {st: v for st, v in blocked.items() if st != best_}
             if len(blocked) == len(grasp_brain.STYLES):
                 raise ValueError(f"crowded: every grasp style would hit something {blocked}")
             allowed = [st for st in grasp_brain.STYLES if st not in blocked and not (near_bin and st in ("tilted", "low_side"))   # live 12: a side grasp
@@ -1198,6 +1228,24 @@ def g1_main():
         try:
             o_, b_ = world.snapshot()
             set_bin_line(b_)
+            if PROX_WATCH:
+                def prox_watch():
+                    """user 07:35 (replaces the line watcher): log when the two grippers come close (top-image px)."""
+                    last_ = 0.0
+                    while not st["quit"]:
+                        try:
+                            tp_ = {x_: to_px(x_, *kin.fk_xyz(arms[x_]["mv"].q)[:2]) for x_ in names}
+                            d_ = float(np.hypot(*(np.asarray(tp_["right"]) - np.asarray(tp_["left"]))))
+                            if d_ < PROX_PX and time.time() - last_ > 2.0:
+                                last_ = time.time()
+                                print(f"  ARMS CLOSE: grippers {d_:.0f} px apart (< {PROX_PX:.0f})", flush=True)
+                                if check_events:
+                                    ros.event("arms_close", px=round(d_), right=[round(float(v)) for v in tp_["right"]],
+                                              left=[round(float(v)) for v in tp_["left"]])
+                        except Exception:
+                            pass
+                        time.sleep(0.3)
+                threading.Thread(target=prox_watch, daemon=True).start()
             if BIN_LINE:
                 def line_watch():
                     """user 06:30: no shared-zone waiting; instead watch both fingertips (FK -> top px) against the bin

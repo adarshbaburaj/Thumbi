@@ -754,7 +754,9 @@ LOW_DEEP_MM = 6.0                                  # fingertips this far past th
 G1_OPEN_LARGE = 45.0     # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
 G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
 TRAVEL_DEG_S = float(os.environ.get("CHAND_TRAVEL_DEG_S") or 0)   # review #6: fast travel only when asked (0 = tune.json)
-HOME_LIFT_FIRST = os.environ.get("CHAND_HOME_LIFT_FIRST") == "1"   # tests 28 Nov: straight up before any homing move
+HOME_LIFT_FIRST = os.environ.get("CHAND_HOME_LIFT_FIRST") == "1"
+DROP_UP_OUT = os.environ.get("CHAND_DROP_UP_OUT") == "1"   # tests 28 Nov: after a drop, straight up then away, high
+DROP_EXIT_MM = 200.0                                     # tip above the table when leaving a bin (rims are 100 mm)   # tests 28 Nov: straight up before any homing move
 SLOW_CAP_DEG_S = 60.0     # tests 28 Nov: grasp (descend/close/lift) and drop phases never faster than this
 CARRY_CAP_DEG_S = 100.0   # holding an object: fast, but not full travel speed (the object must stay in the jaws)
 G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
@@ -1267,6 +1269,17 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
             if "drop_line" in plan and len(plan["drop_line"]) > 1:
                 mv.follow(plan["drop_line"][::-1][1:], peak_deg_s=25)     # straight back up out of the bin
             mv.move(plan["above_bin"], settle_s=0.2)     # fingers out of the bin before anything else
+            if DROP_UP_OUT:                              # user 07:35: green + yellow bins were dragged -> straight UP high,
+                tz_ = table_z(plan["calib"]); T_ = kin.fk(mv.q); tip_ = T_[:3, 3]   # then AWAY from the bin at that height
+                up_ = np.r_[tip_[:2], max(tip_[2], tz_ + DROP_EXIT_MM)]
+                p_, e_ = line(tip_, up_, mv.q, T_[:3, 2], step_mm=10)
+                if e_ <= 6 and len(p_) > 1:
+                    step("up out of the bin"); mv.follow(p_[1:], peak_deg_s=25)
+                r_ = float(np.hypot(*up_[:2]))
+                back_ = np.r_[up_[:2] * max(REACH_MM[0] + 40.0, r_ - 120.0) / max(r_, 1.0), up_[2]]
+                q_b, e_b = _ik_any(back_, mv.q, [np.array([0, 0, -1.0]), kin.fk(mv.q)[:3, 2]])
+                if e_b < 10:
+                    step("away from the bin (high)"); mv.move(q_b, settle_s=0.1)
     else:
         mv.gripper(g_open, wait=0.3)
     if isinstance(end_pose, str) and end_pose == "stay":
