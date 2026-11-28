@@ -47,7 +47,8 @@ PROFILE = dict(
     CHAND_DESCEND_DEG_S="35", CHAND_BIN_REACH="1",
     # 28 Nov 11:40 cleanup (user: golden grasp + fixes): FIXED_JAW and ALONG_NUDGE OFF (removed from the profile)
     CHAND_NO_MEMORY_SHIFT="1", CHAND_SAFE_CENTRE="1", CHAND_ROS_LADDER="1", CHAND_HELD_COLOUR="1",
-    CHAND_NO_BLIND_DROP="1", CHAND_INDEPENDENT="1", CHAND_APPROACH_HIGH="1")
+    CHAND_NO_BLIND_DROP="1", CHAND_INDEPENDENT="1", CHAND_APPROACH_HIGH="1",
+    CHAND_BIN_LOCK="1")   # 11:52: Rounds 1+2 bins fixed -> locked + fast carry
 OFFLINE = dict(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", ROS_LOCALHOST_ONLY="1")
 ROS_SOURCE = f"source /opt/ros/humble/setup.bash && source {shlex.quote(str(HERE / 'ros2_ws/install/ament/setup.bash'))}"
 ROS_ACTION = "/thumbi/run_round"

@@ -163,13 +163,16 @@ class Mover:
         """Hold the commanded pose until the arm REALLY got there (all joints within tol) or max_s ran out."""
         q = self.q if q is None else np.asarray(q, float)
         tol = ARRIVE_TOL_DEG if tol is None else tol; max_s = ARRIVE_MAX_S if max_s is None else max_s
-        t0 = time.perf_counter(); e = q - self.read()
+        t0 = time.perf_counter(); qm = self.read(); e = q - qm; hist = [qm]
         while np.abs(e).max() > tol and time.perf_counter() - t0 < max_s:
             if self.hold and self.hold():
                 time.sleep(0.05); continue
             self._send(q + self.bias, self.grip)
             time.sleep(1 / HZ)
-            qm = self.read(); self._guard(q, qm); e = q - qm
+            qm = self.read(); self._guard(q, qm); e = q - qm; hist.append(qm)
+            # 11:36: 2 s waits ended 5-10 deg off (steady sag, not motion) -> done once it has STOPPED moving
+            if len(hist) > 8 and np.abs(hist[-1] - hist[-8]).max() < 0.4:
+                break
         w = time.perf_counter() - t0
         if w > 0.05:
             print(f"  [{self.name}] arrival wait {w:.1f} s, still off {np.round(e, 1)}", flush=True)
@@ -388,12 +391,14 @@ class Mover:
         self.q, self.grip = q_to, grip
         return e
 
-    def follow(self, path, grip=None, peak_deg_s=None):
+    def follow(self, path, grip=None, peak_deg_s=None, peak_abs=None):
         """Stream a joint path (N x 5) without stopping at each waypoint: constant speed along the path,
         eased in/out over the whole length, same integral sag bias as move()."""
         grip = self.grip if grip is None else grip
         # explicit slow speeds (approach/lift lines, 12-25 deg/s) scale with the live 'descend_deg_s' (default 25)
         peak_deg_s = (TRAVEL_DEG_S or tune.get("peak_deg_s")) if peak_deg_s is None else peak_deg_s * (DESCEND_DEG_S or tune.get("descend_deg_s")) / 25.0
+        if peak_abs is not None:                       # an exact speed (home: HOME_DEG_S), no tune / ramp scaling
+            peak_deg_s = float(peak_abs)
         if getattr(self, "cap", None):
             peak_deg_s = min(peak_deg_s, self.cap)
         KI = tune.get("sag_ki")
@@ -793,7 +798,7 @@ G1_DROP_CLEAR_MM = 35.0    # release tip this far above the rim: grasp is ~10 mm
                            # bottom hangs ~15 mm below the tip -> ~20 mm over the rim; tallest object (L cylinder) 8 cm
 G1_DROP_INTO_MM = 65.0     # release tip height above the table, INSIDE the bin (rim 100): user 2026-11-22 "go deep"
 G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
-LOW_GRASP_H_MM = {"small": 7.5, "large": 14.5}   # user 10:55: 3.5 mm deeper (was 11 / 18)   # low side grasp: fingertip height = about the object's middle
+LOW_GRASP_H_MM = {"small": 4.0, "large": 11.0}   # user 11:50: 3.5 mm deeper again (10:55: 7.5 / 14.5, before 11 / 18)   # low side grasp: fingertip height = about the object's middle
 LOW_DEEP_MM = 6.0                                  # fingertips this far past the object centre (object deep in the jaws)
 G1_OPEN_LARGE = 45.0     # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
 G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
@@ -809,7 +814,7 @@ SLOW_CAP_DEG_S = float(os.environ.get("CHAND_SLOW_CAP_DEG_S") or 60.0)   # user 
 SLOW_CAP_DEG_S_DEFAULT = 60.0
 DESCEND_DEG_S = float(os.environ.get("CHAND_DESCEND_DEG_S") or 0)   # user 07:38: faster grasp/drop lines (0 = tune.json)    # tests 28 Nov: grasp (descend/close/lift) and drop phases never faster than this
 CARRY_CAP_DEG_S = 100.0   # holding an object: fast, but not full travel speed (the object must stay in the jaws)
-G1_DZ = {"small": 1.5, "large": 4.5}    # user 10:55: both arms missed by 3-4 mm -> 3.5 mm deeper (was 5 / 8)
+G1_DZ = {"small": -2.0, "large": 1.0}   # user 11:50: 3.5 mm deeper AGAIN (10:55 was 1.5 / 4.5, before 5 / 8)
 _G1_DZ_BEFORE_1055 = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
                                         # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
 
@@ -885,7 +890,7 @@ def _ik_any(p, seed, axes):
 # ~30-40 deg/s; moves 'ended' with the arm 40-140 deg behind (6164 clamp warnings), wrist photos were taken mid-motion
 # and 4/6 closes were on air. Fix: a bigger clip ONLY in high travel/carry phases (mission step), and ARRIVE: a travel
 # move is not over until the arm is really within ARRIVE_TOL_DEG of the target (max ARRIVE_MAX_S).
-SPEED_LEVELS = {"normal": (60.0, 150.0, 15.0, 5.0), "fast": (120.0, 180.0, 40.0, 5.0), "faster": (150.0, 200.0, 55.0, 10.0),
+SPEED_LEVELS = {"normal": (60.0, 150.0, 15.0, 5.0), "fast": (120.0, 180.0, 40.0, 10.0),   # fast clip 10: 11:36 travel lagged 68 deg at 5 "faster": (150.0, 200.0, 55.0, 10.0),
                 "fastest": (180.0, 220.0, 70.0, 15.0)}
 SPEED_LEVEL = os.environ.get("CHAND_SPEED_LEVEL") or ("fast" if os.environ.get("CHAND_FAST_TRAVEL") == "1" else "normal")
 SPEED_LEVEL = SPEED_LEVEL if SPEED_LEVEL in SPEED_LEVELS else "normal"
@@ -894,6 +899,7 @@ CARRY_DEG_S_SLOW = 15.0
 TRAVEL_CLIP_DEG = SPEED_LEVELS[SPEED_LEVEL][3]
 CARRY_CLIP_DEG = min(TRAVEL_CLIP_DEG, 10.0)    # holding an object: never more than 10 deg/tick
 BASE_CLIP_DEG = 5.0                            # two_arm.MAX_REL: grasp, drop, near-table, nudge/push, everything else
+HOME_CLIP_DEG, HOME_DEG_S = 15.0, 180.0     # user 11:50: rest/park is a KNOWN high pose -> go there as fast as the servos can
 ARRIVE_TOL_DEG, ARRIVE_MAX_S = 3.0, 1.0      # 11:09: 3 s waits often ended 10 deg off anyway (sag) -> 1 s
 CARRY_DEG_S = SPEED_LEVELS[SPEED_LEVEL][2]         # carry speed with an object (~60 % of the 25 deg/s line speed; was the 40 deg/s big-move speed)
 LARGE_CLEAR_MM = 30.0      # extra carry height for large objects (a 45 mm cube hangs ~40 mm below the tip)
@@ -1171,12 +1177,12 @@ def go_home_safe(mv, rest_q, calib, step=lambda n: None, park=False):
             P = fold_path(mv.q, qp, calib)
             if P is not None:
                 step("park: straight retraction")
-                mv.follow(P, peak_deg_s=None if FAST_TRAVEL else 30); mv.move(qp, settle_s=0.2)   # high, straight line
+                mv.follow(P, peak_deg_s=30, peak_abs=HOME_DEG_S if FAST_TRAVEL else None); mv.move(qp, settle_s=0.2)   # high, straight line
                 return
     P = fold_path(mv.q, rest_q, calib)
     if P is not None:
         step("home: fold back (straight line)")
-        mv.follow(P, peak_deg_s=None if FAST_TRAVEL else 30)
+        mv.follow(P, peak_deg_s=30, peak_abs=HOME_DEG_S if FAST_TRAVEL else None)
         mv.move(np.asarray(rest_q, float), settle_s=0.3)
         return
     _go_home_lift_first(mv, rest_q, calib, step)

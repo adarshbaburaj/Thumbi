@@ -532,6 +532,9 @@ ROS_LADDER = _E("CHAND_ROS_LADDER") == "1"             # golden in-place retry (
 HELD_COLOUR = _E("CHAND_HELD_COLOUR") == "1"           # after the lift: colour between the jaws must match
 NO_BLIND_DROP = _E("CHAND_NO_BLIND_DROP") == "1"       # a bin not seen at the job start = no job (no last-seen position)
 INDEPENDENT = _E("CHAND_INDEPENDENT") == "1"           # arms never wait for each other; handovers = normal jobs
+BIN_LOCK = _E("CHAND_BIN_LOCK") == "1"                 # user 11:52: Rounds 1+2 bins never move -> lock them, carry FAST
+BIN_LOCK_MOVED_PX, BIN_LOCK_LOOKS = 30, 3              # re-lock a bin only if it is seen >30 px away 3 looks running
+FAST_CARRY_DEG_S = 70.0                                # carry base with locked bins (x 35/25 = 98 deg/s, cap 100, clip 10)
 BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
 BIN_MEM = {}                                                            # last-seen position, never freeze
 FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first
@@ -1380,8 +1383,8 @@ def g1_main():
             def hstep(n):                            # speed test: travel clip only for the high retraction / fold
                 arms[a].update(status=n)
                 hi_ = n.startswith(("park:", "home: fold", "home: high"))
-                mv.set_clip(execute.TRAVEL_CLIP_DEG if hi_ else execute.BASE_CLIP_DEG)
-                mv.arrive = execute.FAST_TRAVEL and hi_
+                mv.set_clip((execute.HOME_CLIP_DEG if execute.FAST_TRAVEL else execute.TRAVEL_CLIP_DEG) if hi_ else execute.BASE_CLIP_DEG)
+                mv.arrive = False                    # 11:50: rest is a known pose; the next move starts from there anyway
             execute.go_home_safe(mv, arms[a]["rest"], cal[a], step=hstep, park=True)
         finally:
             mv.set_clip(execute.BASE_CLIP_DEG); mv.arrive = False
@@ -1472,6 +1475,32 @@ def g1_main():
     def near_bin_px(o, bins):
         return any(bn.get("contour") is not None and cv2.pointPolygonTest(np.asarray(bn["contour"], np.float32),
                    (float(o["u"]), float(o["v"])), True) > -NEAR_BIN_PX for bn in bins.values())
+
+    def lock_bins(bins):
+        """User 11:52 (Rounds 1+2: bins never move): once all 4 bins are seen, use those positions for the round (no
+        jitter, no 'bin not seen' waits) and carry fast. A bin is re-locked only if seen >30 px away 3 looks running."""
+        if not (BIN_LOCK and rnd in (1, 2)):
+            return bins
+        L = info.setdefault("bin_lock", {}); n_ = info.setdefault("bin_moved", {})
+        if not L:
+            if len(bins) >= 4:
+                L.update({c_: dict(b_) for c_, b_ in bins.items()})
+                print("  BINS LOCKED: " + ", ".join(f"{c_} ({b_['u']},{b_['v']})" for c_, b_ in sorted(L.items())), flush=True)
+                if execute.FAST_TRAVEL:
+                    execute.CARRY_DEG_S = max(execute.CARRY_DEG_S, FAST_CARRY_DEG_S)
+                    print(f"  carry to the locked bins: {execute.CARRY_DEG_S:.0f}", flush=True)
+            return bins
+        for c_, b_ in bins.items():
+            if c_ not in L:
+                L[c_] = dict(b_); continue
+            if np.hypot(b_["u"] - L[c_]["u"], b_["v"] - L[c_]["v"]) > BIN_LOCK_MOVED_PX:
+                n_[c_] = n_.get(c_, 0) + 1
+                if n_[c_] >= BIN_LOCK_LOOKS:
+                    print(f"  BIN {c_} really moved ({L[c_]['u']},{L[c_]['v']}) -> ({b_['u']},{b_['v']}): re-locked", flush=True)
+                    L[c_] = dict(b_); n_[c_] = 0
+            else:
+                n_[c_] = 0
+        return {**bins, **L}
 
     def choose(a, objs, bins, only=None):
         """Best object for arm a: most points first, then shortest (arm->object + object->bin), own side preferred."""
@@ -1708,6 +1737,10 @@ def g1_main():
                     initial_bin_frame = cam.fresh("top", settle_frames=0)
                     cv2.imwrite(str(evidence_dir / "before.jpg"), initial_bin_frame)
                     bin_before = perceive.detect_bins(initial_bin_frame).get(dest)
+                    if dest in info.get("bin_lock", {}) and rnd in (1, 2):
+                        if bin_before is None or np.hypot(bin_before["u"] - info["bin_lock"][dest]["u"],
+                                                          bin_before["v"] - info["bin_lock"][dest]["v"]) > BIN_LOCK_MOVED_PX:
+                            bin_before = info["bin_lock"][dest]       # fixed bins: the locked position (arm may hide it)
                     if bin_before is None and NO_BLIND_DROP:
                         raise ValueError("destination bin not seen at the job start (no blind drops)")
                     if bin_before is None and BIN_FALLBACK and dest in BIN_MEM:
@@ -2563,6 +2596,7 @@ def g1_main():
             if st["pause"]:
                 time.sleep(0.05); continue
             objs, bins = world.snapshot()
+            bins = lock_bins(bins)
             collect_plans()
             if time.time() - info.get("stat_t", 0) > 10:                 # status line for the log every 10 s
                 info["stat_t"] = time.time()
