@@ -83,7 +83,7 @@ class RoundServer(Node):
 
     # ------------------------------------------------------------ action
     def admit(self, goal):
-        if not 5 <= goal.timeout_seconds <= 300:
+        if not 5 <= goal.timeout_seconds <= int(os.environ.get("CHAND_MAX_ROUND_S", "300")):   # tests: longer rounds
             return GoalResponse.REJECT
         if not goal.dry_run and not self.get_parameter("allow_live").value:
             return GoalResponse.REJECT

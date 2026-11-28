@@ -2040,6 +2040,9 @@ def g1_main():
                     left = [o["id"] for o in objs]
                     ui(f"DONE: nothing pickable left ({len(left)} left alone: {left}) -> declare completion")
                     info["done_t"] = info["done_t"] or round(time.time() - info["t0"], 1)
+                    if BIN_FALLBACK and not objs:            # user 07:25: keep working until the TABLE is empty, then stop
+                        ui("TABLE EMPTY: every object is in a bin -> round over")
+                        break
             time.sleep(0.1)
     finally:
         st["quit"] = True; world.stop(); planner.shutdown(wait=False, cancel_futures=True)
