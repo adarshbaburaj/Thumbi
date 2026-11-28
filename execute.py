@@ -484,7 +484,7 @@ class Mover:
                   f"overload trip or torque off?", flush=True)
         return held, pos, load, cur
 
-    def grasp_ff(self, close_cmd, deg_s=20.0, lag_deg=2.0, load_pct=None, force_pct=None, log=None):
+    def grasp_ff(self, close_cmd, deg_s=20.0, lag_deg=2.0, load_pct=None, force_pct=None, log=None, fast_to=None, fast_deg_s=60.0):
         """Force-feedback close: close slowly; contact = the jaw stops following the command (lag) or the
         load rises. On contact, keep commanding the FULL close: the gripper's Torque_Limit caps the squeeze at
         force_pct (default tune 'grip_force_pct'), the same force whatever the object or pad compliance. Then check
@@ -498,12 +498,13 @@ class Mover:
         trace, contact, cmd = [], None, pos0
         n_hit = 0
         while cmd > close_cmd:
-            cmd = max(close_cmd, cmd - deg_s / HZ)
+            cmd = max(close_cmd, cmd - (fast_deg_s if fast_to is not None and cmd > fast_to else deg_s) / HZ)
             self._send(self.q + self.bias, cmd)
             time.sleep(1 / HZ)
             pos, load, cur = self.grip_sense()
             trace.append((round(cmd, 2), round(pos, 2), load, cur))
-            hit = (pos - cmd) > lag_deg or (load_pct is not None and abs(load) > load_pct)
+            fast_ = fast_to is not None and cmd > fast_to      # free-air lag at 60 deg/s is larger: 8 deg there
+            hit = (pos - cmd) > (8.0 if fast_ else lag_deg) or (load_pct is not None and abs(load) > load_pct)
             n_hit = n_hit + 1 if hit else 0
             if n_hit >= 3:
                 contact = pos
@@ -1397,8 +1398,14 @@ def push_object(mv, calib, plan, step=lambda n: None):
 
 
 MAX_GRASPS = 4
+# 15:30 user 'faster grasp + home' (live 14:41/15:25: descend 9-10 s, close 6-11 s per job). 0 / empty env = old values.
+GRASP_SETTLE_S = float(os.environ.get("CHAND_GRASP_SETTLE_S") or 0.5)          # was 1.2 s at grasp height
+DESCEND_LINE_DEG_S = float(os.environ.get("CHAND_DESCEND_LINE_DEG_S") or 35.0)  # was 25 (final straight line down)
+STAND_DEG_S = float(os.environ.get("CHAND_STAND_DEG_S") or 60.0)                # stand up / high path, was 30
+# jaw % where today's objects touched: large 23-29, small 17-19 -> fast (60 deg/s) down to a few % above, then 20 deg/s
+CLOSE_FAST_TO = {} if os.environ.get("CHAND_CLOSE_FAST") == "0" else {"large": 35.0, "small": 26.0}
 CENTRE_OPEN = float(os.environ.get("CHAND_CENTRE_OPEN") or 45.0)   # 14:25 user (0 = off): jaw % while descending + centring
-CONTACT_LOG = __import__("os").environ.get("CHAND_CONTACT_LOG", "1") != "0"   # 13:15 user: see what happens AT contact (grip trace per close)
+CONTACT_LOG = __import__("os").environ.get("CHAND_CONTACT_LOG", "0") == "1"   # 15:30: off by default (speed); =1 to log   # 13:15 user: see what happens AT contact (grip trace per close)
 
 
 def _add_shift(plan, dp):
@@ -1448,7 +1455,7 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         mv.move(plan["q_pre"], grip=g_desc)
     # (the wrist-camera jacobian self-calibration is no longer needed: depth/side come from Jev's 'where' choice)
     mv.bias_limit = MAX_BIAS_NEAR_TABLE              # near the table: never wind up into it
-    step("descend");  mv.follow(plan["descend"][1:], grip=g_desc, peak_deg_s=25); mv.move(plan["q_grasp"], grip=g_desc, settle_s=1.2)
+    step("descend");  mv.follow(plan["descend"][1:], grip=g_desc, peak_deg_s=DESCEND_LINE_DEG_S); mv.move(plan["q_grasp"], grip=g_desc, settle_s=GRASP_SETTLE_S)
     # (user, 04:55: the arms were in a perfect position and the camera servo moved them away -> NO camera
     #  corrections before the first grasps; all troubleshooting starts only after 3 simple grasps failed)
     # ---- grasp ladder (user, 04:55): keep it simple first.
@@ -1462,7 +1469,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         step(f"close: {label}")
         if g_desc < g_open and not out.get("widened"):   # centred at g_desc: now open fully (moving jaw only) and close
             mv.gripper(g_open, wait=0.3); out["widened"] = [round(g_desc, 1), round(g_open, 1)]
-        ff = mv.grasp_ff(GRIP_CLOSED)
+        rk_ = plan.get("rock") or {}                     # 15:30: close FAST down to just wider than the object, then slow
+        ff = mv.grasp_ff(GRIP_CLOSED, fast_to=(CLOSE_FAST_TO.get(rk_.get("size")) if CLOSE_FAST_TO else None))
         out["grasps"].append({kk: ff[kk] for kk in ("contact", "held", "pos", "load")} | {"how": label, "shift": plan.get("shift")}
                              | ({"cur": ff.get("cur"), "force": ff.get("force"), "trace": ff.get("trace", [])[::2]} if CONTACT_LOG else {}))
         viz.text(f"grasp '{label}': contact {ff['contact']} -> {'FEELS OBJECT' if ff['held'] else 'closed on air'}", "INFO" if ff["held"] else "WARN")

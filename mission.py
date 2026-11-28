@@ -631,6 +631,7 @@ MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
+ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 2)   # 15:30 user: handovers only after N own binned (0 = off)
 JUST_DROP = __import__("os").environ.get("CHAND_JUST_DROP", "1") != "0"   # 15:25 user: over the bin = drop, no stop
 SKIP_OFF = __import__("os").environ.get("CHAND_SKIP_OFF", "1") != "0"   # 14:50 user: object not under the grasp -> next one
 R3_PAUSE = __import__("os").environ.get("CHAND_R3_PAUSE", "1") != "0"   # 14:05 user: Round 3 pause-look-go before the drop
@@ -1642,6 +1643,9 @@ def g1_main():
                 elif not PICK_RULES and (sh_ == "cube" or (("cylinder" in sh_ or "dodecahedron" in sh_) and not _lying(o))):
                     score += 3000                      # (standing cylinders are often named 'dodecahedron': round top)
                                                        # PICK_RULES (07:25): NEAREST first among the non-hard shapes
+            if (handoff or cross) and ASSIST_AFTER and info.get("own_binned", {}).get(a, 0) < ASSIST_AFTER:
+                skip_["assist locked (< %d own binned)" % ASSIST_AFTER] = skip_.get("assist locked (< %d own binned)" % ASSIST_AFTER, 0) + 1
+                continue                               # 15:30 user STRICT: no handover/assist before 2 own drops binned
             if handoff or cross:
                 score -= 10000                         # own-side work first; handovers when nothing else is left
             cands.append((score, o, bp))
@@ -2285,7 +2289,8 @@ def g1_main():
                                 last = None; time.sleep(0.4); continue
                             # out of reach too long: hand it over to the other arm
                             objs_, bins_ = world.snapshot(); b_arm_ = next(n_ for n_ in names if n_ != a)
-                            hp_ = handoff_spot(a, b_arm_, objs_, bins_) if len(names) == 2 else None
+                            hp_ = (handoff_spot(a, b_arm_, objs_, bins_) if len(names) == 2 and not (ASSIST_AFTER and
+                                   info.get("own_binned", {}).get(a, 0) < ASSIST_AFTER) else None)   # 15:30 assist rule
                             if hp_ is not None:
                                 hx_, hy_ = to_mm(a, *hp_, OBJ_TOP_MM.get(o["size"], 30.0))
                                 try:
@@ -2462,6 +2467,10 @@ def g1_main():
             elif ok:
                 with lock:
                     info["binned"].append(o["id"]); info["points"] += o["points"] if rnd > 1 else perceive.POINTS.get((o.get("shape"), o["size"]), 0)
+                    if not rock.get("handoff"):        # own drop straight into a bin (assist rule counter)
+                        ob_ = info.setdefault("own_binned", {}); ob_[a] = ob_.get(a, 0) + 1
+                        if ASSIST_AFTER and ob_[a] == ASSIST_AFTER:
+                            print(f"  [{a}] {ASSIST_AFTER} own objects binned -> handovers/assists now allowed", flush=True)
                 world.forget(o["tid"])
                 if DRY: sim_gone.append((o["u"], o["v"]))
                 if not DRY and res.get("shift_rt") is not None:
@@ -2580,7 +2589,7 @@ def g1_main():
         arms[a]["status"] = "standing up"
         if check_events: ros.event("phase", arm=a, phase="stand up", object=None, bin=None, style=None)
         mv.set_clip(execute.BASE_CLIP_DEG); mv.cap = None
-        mv.follow(path_, peak_deg_s=30); mv.move(qs, settle_s=0.3)
+        mv.follow(path_, peak_deg_s=execute.STAND_DEG_S); mv.move(qs, settle_s=0.15)
         print(f"  [{a}] stood up (tip {kin.fk_xyz(qs)[2] - tz_:.0f} mm over the table, lowest on the way {low_:.0f})", flush=True)
 
     def run(a, o, bp, plan=None):
