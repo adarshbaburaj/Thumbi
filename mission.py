@@ -631,6 +631,7 @@ MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
+SKIP_OFF = __import__("os").environ.get("CHAND_SKIP_OFF", "1") != "0"   # 14:50 user: object not under the grasp -> next one
 R3_PAUSE = __import__("os").environ.get("CHAND_R3_PAUSE", "1") != "0"   # 14:05 user: Round 3 pause-look-go before the drop
 R3_STILL_PX, R3_STILL_S, R3_FAR_S, R3_MAX_S = 8, 6.0, 8.0, 25.0   # bin 'stopped' = < 8 px between looks; max waits (s)
 OBJ_MOVED_PX = 12      # Round 3: object moved more than this before the descent -> abort and re-plan
@@ -1683,9 +1684,10 @@ def g1_main():
                 if DECLUSTER_ORDER == "staged":          # user 10:45: objects next to a bin LAST
                     return near_bin_px(obj, bins), neighbours, -score
                 if ONION and len(names) == 2:            # 13:35 user: outer ring first, then the next ring (easy rules inside)
+                    tries_ = info["failed"].get(obj["tid"], 0) if SKIP_OFF else 0   # 14:50: skipped objects to the back
                     twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")
                                 and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 130 for other_obj in objs)
-                    return layers_.get(obj["tid"], 99), neighbours > 0, twin_, obj.get("shape") == PRISM, -score
+                    return tries_, layers_.get(obj["tid"], 99), neighbours > 0, twin_, obj.get("shape") == PRISM, -score
                 if EASY_FIRST:                           # 13:20 user: the EASIER one first = alone, no same-colour object
                     centre_ = abs(side(a, obj["u"], obj["v"])) < MID_MARGIN_PX   # near (13:17 the wrist centring locked
                     twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")   # onto a
@@ -1926,6 +1928,9 @@ def g1_main():
                                 if "not judged" in z_.get("why", "") and execute.CENTRE_OPEN > 0:
                                     z_ = dict(z_, ok=False)          # 14:25 user: blind is NOT ok (18 % vs 58 % when judged)
                                 rec.setdefault("zone", []).append(z_)
+                                if SKIP_OFF and not z_["ok"]:        # 14:50 user: not under the grasp -> NEXT object now
+                                    print(f"  [{a}] grasp zone: {z_['why']} -> skip, next object", flush=True)   # (14:41: ON
+                                    raise _JobAbort(f"grasp zone: {z_['why']} (skip)")   # 2/2 binned, off 0/4, 27-39 s each)
                                 print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
                                 if ros_round:
                                     rec["preclose_joints_deg"] = mv.read().tolist()
@@ -2499,9 +2504,10 @@ def g1_main():
                     pass   # Still at the pre-grasp pose.
                 else:
                     execute._retreat(mv, plan)
-                if ros_round:
+                if ros_round and not (SKIP_OFF and str(e).endswith("(skip)")):
                     home(a)
                     arms[a]["at_rest"] = True
+                # (skip: stay up at the pre-grasp pose; the next approach lifts straight up first - no fold + stand up)
             if str(e).startswith("grasp zone"):           # jaws NOT closed (object off the dot): counts as a try
                 info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1
                 if info["failed"][o["tid"]] == MAX_TRIES:

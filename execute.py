@@ -1205,7 +1205,7 @@ def go_home_safe(mv, rest_q, calib, step=lambda n: None, park=False):
                 q_ = mv.q.copy(); q_[1] = max(q_[1] - 25.0, np.rad2deg(kin.LIMITS["shoulder_lift"][0]) + 2)
                 step("home: shoulder up first"); mv.move(q_)
     if park:
-        qp = park_q(rest_q, calib)
+        qp = stand_q(rest_q, calib) if STAND_UP else park_q(rest_q, calib)   # 14:50: left has no r160 park -> was a full fold
         if qp is not None:
             P = fold_path(mv.q, qp, calib)
             if P is not None:

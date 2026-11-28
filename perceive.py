@@ -220,8 +220,9 @@ def detect_bins(img):
                 bx, by, bw, bh = cv2.boundingRect(x_); mo_ = cv2.moments(x_)   # bin 4284 px, cut by the image bottom)
                 if mo_["m00"] <= 0 or cv2.pointPolygonTest(BLACK_LINE_POLY, (mo_["m10"] / mo_["m00"], mo_["m01"] / mo_["m00"]), False) < 0:
                     return False
-                edge = by + bh >= img.shape[0] - 2 or bx <= 1 or bx + bw >= img.shape[1] - 2
-                return cv2.contourArea(x_) >= (BIN_MIN_EDGE if edge else BIN_MIN_IN)
+                bottom = by + bh >= img.shape[0] - 2           # 14:50: red bin only a 16 px strip at the bottom (~1500 px)
+                edge = bottom or bx <= 1 or bx + bw >= img.shape[1] - 2
+                return cv2.contourArea(x_) >= (BIN_MIN_BOTTOM if bottom and bw >= 2.5 * bh else BIN_MIN_EDGE if edge else BIN_MIN_IN)
             cs = [x for x in cs if _in(x)]
         else:
             cs = [x for x in cs if cv2.contourArea(x) >= G1_BIN_MIN_AREA]
@@ -542,7 +543,12 @@ def segment_g1(img, bins=None, keep_out=None, rejected=None, diagnostics=False):
     sam_bins = _bins_from_sam(img, many.get(G1_BIN_PROMPT))
     if bins is None:
         bins = detect_bins(img)
-    bins = {**{c: b for c, b in bins.items() if c not in sam_bins}, **sam_bins}
+    if BIN_INSIDE_LINE:   # 14:50: SAM put the green bin 25 px off (merged a green object) and won over the colour bins
+        # (35/35 frames right) -> colour bins first; SAM only for a colour the colour finder missed, inside the black line
+        bins = {**{c: b for c, b in sam_bins.items() if c not in bins
+                   and cv2.pointPolygonTest(BLACK_LINE_POLY, (float(b["u"]), float(b["v"])), False) >= 0}, **bins}
+    else:
+        bins = {**{c: b for c, b in bins.items() if c not in sam_bins}, **sam_bins}
     if BIN_COMPLETE:                                     # user 07:48: a bin cut by the image edge -> predict the full bin
         bins = complete_clipped_bins(bins, img.shape[1], img.shape[0])
     in_bin = np.zeros(img.shape[:2], np.uint8)
@@ -986,7 +992,8 @@ BIN_COMPLETE = os.environ.get("CHAND_BIN_COMPLETE") == "1"
 BIN_INSIDE_LINE = os.environ.get("CHAND_BIN_INSIDE_LINE", "1") != "0"
 # inner edge of the black tape, measured on the live top frame 28 Nov 13:40 (640x480; the bottom tape is below the image)
 BLACK_LINE_POLY = np.array([[38, 168], [591, 168], [628, 480], [1, 480]], np.float32)
-BIN_MIN_IN, BIN_MIN_EDGE = 3500, 2500   # px: bins 4300-14400 (red cut by the image edge 4284); objects <= ~3100
+BIN_COMPLETE_BLEND = float(os.environ.get("CHAND_BIN_COMPLETE_BLEND") or 0.4)   # 0 = visible centroid, 1 = full prediction
+BIN_MIN_IN, BIN_MIN_EDGE, BIN_MIN_BOTTOM = 3500, 2500, 1200   # bottom: a wide flat strip (bin cut by the image bottom)   # px: bins 4300-14400 (red cut by the image edge 4284); objects <= ~3100
 BIN_MIN_V = 130                     # bins are ON the table: box centre below this image row (the tape top is ~150)
 BIN_FULL_PX = (150.0, 115.0)        # fallback full-bin rectangle (long, short) in top px when no bin is fully in view
 
@@ -1028,6 +1035,9 @@ def complete_clipped_bins(bins, W, H, margin=3):
         h0, h1 = ax[0] * dims[0] / 2, ax[1] * dims[1] / 2
         poly = np.array([ctr - h0 - h1, ctr + h0 - h1, ctr + h0 + h1, ctr - h0 + h1])
         nb = dict(b)
+        if BIN_INSIDE_LINE:   # 14:55: no bin fully in view -> 'full size' over-estimated, centres pushed 22-45 px past the
+            k_ = BIN_COMPLETE_BLEND   # visible part (drops at the far rim). Go only part of the way from the visible centroid.
+            ctr = np.array([b["u"] + k_ * (ctr[0] - b["u"]), b["v"] + k_ * (ctr[1] - b["v"])])
         nb.update(u=float(ctr[0]), v=float(ctr[1]), contour=np.round(poly).astype(np.int32).reshape(-1, 1, 2),
                   predicted=True, visible_uv=(b.get("u"), b.get("v")))
         out[c] = nb
