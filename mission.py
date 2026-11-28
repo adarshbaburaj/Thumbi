@@ -566,6 +566,8 @@ ALONG_TARGET = -0.15                                                        # mi
 # (35 %). At the grasp height: step across/along (measured response per step), then down (touch-stop), until inside the window.
 # The close decision itself stays the old one (no regression): servo only moves the jaws toward the better spot.
 SERVO = __import__("os").environ.get("CHAND_SERVO", "1") != "0"
+HIGH_SIDE_RETRY = __import__("os").environ.get("CHAND_HIGH_SIDE_RETRY", "1") != "0"   # 17:35 user: prism/dodeca top failed -> side next, not the back
+RELOOK = __import__("os").environ.get("CHAND_RELOOK", "1") != "0"   # 17:30: closed on air -> re-open to 45 %, re-look + servo, close again in place (ROS)
 SERVO_WIN_E, SERVO_WIN_F, SERVO_WIN_W = 0.08, (-0.30, -0.05), 0.42
 SERVO_TGT_F = -0.17                 # middle of the window = the user's demos (along median ~ -0.17, w ~0.5)
 SERVO_STEPS = int(__import__("os").environ.get("CHAND_SERVO_STEPS") or 5)
@@ -1718,6 +1720,8 @@ def g1_main():
                     return near_bin_px(obj, bins), neighbours, -score
                 if ONION and len(names) == 2:            # 13:35 user: outer ring first, then the next ring (easy rules inside)
                     tries_ = info["failed"].get(obj["tid"], 0) if SKIP_OFF else 0   # 14:50: skipped objects to the back
+                    if HIGH_SIDE_RETRY and tries_ == 1 and obj.get("shape") in (PRISM, "dodecahedron"):
+                        tries_ = 0          # 17:35 user: prisms/dodecas (high points) stay in front -> 2nd try = SIDE (PICK_RULES)
                     twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")
                                 and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 130 for other_obj in objs)
                     # 15:00 user: PRISMS first (5 points) within each ring, then the rest by points; easy rules after
@@ -2416,7 +2420,7 @@ def g1_main():
 
                     plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
                     res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
-                                             rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round and not ROS_LADDER else "g1",
+                                             rebin=None if rock.get("handoff") else rebin, ladder=("relook" if RELOOK else False) if ros_round and not ROS_LADDER else "g1",
                                              bin_wait=bin_wait if (rnd == 3 and R3_PAUSE and not DRY and not rock.get("handoff")) else None)
                     if FAST_CHECKS and not DRY:
                         def _after_checks(img_w_=cam.fresh(f"{a}_wrist", settle_frames=0) if res.get("held") else None,

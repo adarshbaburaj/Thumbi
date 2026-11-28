@@ -1536,6 +1536,13 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         if not slid:                                 # stay exactly here (a grasp-zone nudge may have moved us off q_grasp)
             mv.gripper(G1_RETRY_OPEN, wait=0.3); mv.move(mv.q, grip=G1_RETRY_OPEN, settle_s=0.6)
         ff = close("2 wider" + (" + 10 mm deeper" if slid else ""))
+    if ladder == "relook" and not ff["held"]:
+        # 17:30 user (efficiency): closed on air -> do NOT lift/home/re-approach (~20 s). Stay at the grasp height, open
+        # to the centring width (both grips in the wrist view), and close again: the mission's close step re-runs the
+        # wrist look + servo (the object usually moved) and its skip rule. Only jaws move here, no new arm motion.
+        mv.gripper(g_desc, wait=0.3); mv.move(mv.q, grip=g_desc, settle_s=0.4)
+        out.pop("widened", None)                     # widen again after the re-centring, like the first close
+        ff = close("2 re-look in place")
     if ladder is True and not ff["held"]:
         slide_deeper(10.0, 45.0); ff = close("2 wider + 10 mm deeper")
     if ladder is True and not ff["held"]:
