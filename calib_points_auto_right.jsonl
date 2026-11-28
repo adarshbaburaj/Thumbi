@@ -47,3 +47,22 @@
 {"t": "2026-11-28 01:20:49", "kind": "wrist", "px": [188.0, 182.0], "z_top_mm": 16.854545454545455, "true_xy": [244.2, 131.2], "shape": null, "size": "large"}
 {"t": "2026-11-28 01:21:11", "kind": "wrist", "px": [188.0, 182.0], "z_top_mm": 16.854545454545455, "true_xy": [244.2, 131.2], "shape": "cylinder", "size": "large"}
 {"t": "2026-11-28 01:21:54", "kind": "wrist", "px": [188.0, 182.0], "z_top_mm": 16.854545454545455, "true_xy": [244.2, 131.2], "shape": "cylinder", "size": "large"}
+{"t": "2026-11-28 04:13:14", "kind": "held", "px": [251.0, 127.0], "z_top_mm": 1.8545454545454554, "true_xy": [168.7, 200.8], "size": "small", "shape": "cylinder", "jaw_centre_mm": [168.7, 200.8, -9.0], "style": "vertical_1", "binned": true}
+{"t": "2026-11-28 04:58:28", "kind": "wrist", "px": [209.0, 146.0], "z_top_mm": 16.854545454545455, "true_xy": [195.1, 126.7], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 04:58:46", "kind": "wrist", "px": [284.0, 148.0], "z_top_mm": 16.854545454545455, "true_xy": [198.6, 204.6], "shape": "cube", "size": "large"}
+{"t": "2026-11-28 04:59:08", "kind": "wrist", "px": [217.0, 128.0], "z_top_mm": 16.854545454545455, "true_xy": [190.6, 120.7], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 04:59:40", "kind": "wrist", "px": [280.0, 169.0], "z_top_mm": 16.854545454545455, "true_xy": [220.2, 202.7], "shape": "cube", "size": "large"}
+{"t": "2026-11-28 04:59:54", "kind": "wrist", "px": [228.0, 209.0], "z_top_mm": 1.8545454545454554, "true_xy": [269.8, 128.0], "shape": "cylinder", "size": "small"}
+{"t": "2026-11-28 05:00:22", "kind": "wrist", "px": [296.0, 223.0], "z_top_mm": 1.8545454545454554, "true_xy": [282.7, 219.9], "shape": "cube", "size": "small"}
+{"t": "2026-11-28 05:34:30", "kind": "wrist", "px": [183.0, 198.0], "z_top_mm": 16.854545454545455, "true_xy": [256.6, 62.7], "shape": "cylinder", "size": "large"}
+{"t": "2026-11-28 05:34:59", "kind": "held", "px": [280.0, 212.0], "z_top_mm": 16.854545454545455, "true_xy": [257.3, 192.4], "size": "large", "shape": "cube", "jaw_centre_mm": [257.3, 192.4, -8.8], "style": "vertical_2", "binned": true}
+{"t": "2026-11-28 05:35:12", "kind": "wrist", "px": [294.0, 151.0], "z_top_mm": 1.8545454545454554, "true_xy": [197.2, 214.8], "shape": "cylinder", "size": "small"}
+{"t": "2026-11-28 06:11:32", "kind": "wrist", "px": [217.0, 263.0], "z_top_mm": 1.8545454545454554, "true_xy": [223.5, 110.2], "shape": "cylinder", "size": "small"}
+{"t": "2026-11-28 06:12:39", "kind": "wrist", "px": [276.0, 268.0], "z_top_mm": 16.854545454545455, "true_xy": [232.6, 189.8], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 06:13:14", "kind": "wrist", "px": [211.0, 264.0], "z_top_mm": 1.8545454545454554, "true_xy": [224.6, 103.0], "shape": "cylinder", "size": "small"}
+{"t": "2026-11-28 06:19:15", "kind": "held", "px": [219.0, 200.0], "z_top_mm": 16.854545454545455, "true_xy": [147.3, 109.5], "size": "large", "shape": "cube", "jaw_centre_mm": [147.3, 109.5, -10.3], "style": "vertical_1", "binned": false}
+{"t": "2026-11-28 06:19:59", "kind": "held", "px": [275.0, 223.0], "z_top_mm": 16.854545454545455, "true_xy": [175.1, 172.6], "size": "large", "shape": "cube", "jaw_centre_mm": [175.1, 172.6, -8.8], "style": "vertical_1", "binned": false}
+{"t": "2026-11-28 06:59:16", "kind": "held", "px": [240.0, 242.0], "z_top_mm": 16.854545454545455, "true_xy": [190.5, 147.7], "size": "large", "shape": "cube", "jaw_centre_mm": [190.5, 147.7, -14.0], "style": "vertical_1", "binned": false}
+{"t": "2026-11-28 07:17:47", "kind": "held", "px": [275.0, 181.0], "z_top_mm": 1.8545454545454554, "true_xy": [115.3, 175.1], "size": "small", "shape": "cube", "jaw_centre_mm": [115.3, 175.1, -12.8], "style": "tilted", "binned": false}
+{"t": "2026-11-28 07:18:25", "kind": "held", "px": [188.0, 260.0], "z_top_mm": 1.8545454545454554, "true_xy": [215.8, 73.0], "size": "small", "shape": "dodecahedron", "jaw_centre_mm": [215.8, 73.0, -10.3], "style": "vertical_2", "binned": false}
+{"t": "2026-11-28 07:34:59", "kind": "held", "px": [288.0, 259.0], "z_top_mm": 16.854545454545455, "true_xy": [216.9, 194.5], "size": "large", "shape": "dodecahedron", "jaw_centre_mm": [216.9, 194.5, -5.1], "style": "vertical_1", "binned": false}

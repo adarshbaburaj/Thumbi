@@ -500,6 +500,7 @@ SPEED_START, SPEED_STEP_UP, SPEED_STEP_DOWN, SPEED_MAX = 60.0, 20.0, 30.0, 150.0
 BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
 BIN_MEM = {}                                                            # last-seen position, never freeze
 FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first
+ISOLATED_FIRST = __import__("os").environ.get("CHAND_ISOLATED_FIRST") == "1"
 PROX_WATCH = __import__("os").environ.get("CHAND_PROX_WATCH") == "1"   # user 07:35: proximity watch instead of the line
 PROX_PX = 110.0                                                         # ~13 cm in the top image
 LINE_TOL_PX = 25.0                                                      # fingertips this far past the line = 'crossed'
@@ -1372,7 +1373,16 @@ def g1_main():
                 info["idle_why"][a] = fails
                 print(f"  [{a}] IDLE - cannot plan: " + "; ".join(f"{live_[t]}: {e}" for t, e in fails), flush=True)
                 viz.text(f"{a} idle: " + "; ".join(f"{live_[t]}: {e}" for t, e in fails)[:200])
-        cands.sort(key=lambda c: -c[0])
+        if ISOLATED_FIRST:
+            # Prefer fewer nearby objects; retain the existing score as the tiebreaker.
+            def candidate_order(candidate):
+                score, obj, _ = candidate
+                neighbours = sum(1 for other_obj in objs if other_obj["tid"] != obj["tid"]
+                                 and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 80)
+                return neighbours, -score
+            cands.sort(key=candidate_order)
+        else:
+            cands.sort(key=lambda c: -c[0])
         for score, o, bp in cands[:8]:                  # plans ahead for the 8 best, in the background
             request_plan(a, o, bp)
         for score, o, bp in cands:

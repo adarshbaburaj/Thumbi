@@ -92,3 +92,11 @@ ros2 topic echo /thumbi/runtime_check
 ```
 
 Verified (software only, arm off): colcon build; ROS dry goal warm → ready → GO → 2 simulated deliveries → SUCCEEDED (`logs/g1_round1_20261128_032306_dry.json`); plan image published at each new top frame; runtime_check gives ok for a held red cube during carry and MISMATCH for empty jaws during carry. Not verified: anything on the moving arm.
+
+2026-11-28: Round 1 launch defaults `bin_complete:=true`, enabling clipped-bin completion and the table-row filter. Set `bin_complete:=false` to restore the previous launch behavior. Predicted centres can lie outside the camera frame and require physical validation; release checks still use the visible bin observation. Build with `colcon build --packages-select thumbi_r1 --build-base build/ament --install-base install/ament` from `ros2_ws`.
+
+2026-11-28: Round 1 launch defaults `isolated_first:=true`. The scheduler ranks objects by the number of other tracked object centres within 80 top-camera pixels, then uses the existing job score. This radius is an initial image-space heuristic and needs live validation. Set `isolated_first:=false` to restore the previous ranking. Existing clearance checks still apply.
+
+2026-11-28: Laya remains disabled by default (`laya:=false`). Stale advisory processes from earlier stopped launches, including a Laya worker, were terminated to free resources. Historical Laya verdicts are advisory and are not validated as grasp outcomes.
+
+2026-11-28 operator preference: Continue sorting other feasible objects when a bin or object is temporarily out of view. Use a last-seen or predicted bin location where available and report uncertainty. Defer an affected delivery when its destination or a feasible release path cannot be established. A partially clipped bin is addressed by `bin_complete`; the current `BIN_FALLBACK` also bypasses release checks and requires revision before use for this preference.

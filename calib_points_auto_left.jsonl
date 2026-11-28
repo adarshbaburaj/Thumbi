@@ -27,3 +27,36 @@
 {"t": "2026-11-27 23:51:06", "kind": "wrist", "px": [456.0, 256.0], "z_top_mm": 19.33, "true_xy": [292.8, -66.5], "shape": "dodecahedron", "size": "large"}
 {"t": "2026-11-27 23:51:32", "kind": "wrist", "px": [456.0, 256.0], "z_top_mm": 19.33, "true_xy": [292.8, -66.5], "shape": "dodecahedron", "size": "large"}
 {"t": "2026-11-27 23:51:55", "kind": "wrist", "px": [456.0, 256.0], "z_top_mm": 19.33, "true_xy": [292.8, -66.5], "shape": "dodecahedron", "size": "large"}
+{"t": "2026-11-28 04:03:30", "kind": "wrist", "px": [459.0, 143.0], "z_top_mm": 19.33, "true_xy": [188.1, -54.6], "shape": "cube", "size": "large"}
+{"t": "2026-11-28 04:03:59", "kind": "held", "px": [459.0, 143.0], "z_top_mm": 19.33, "true_xy": [178.9, -49.5], "size": "large", "shape": "cube", "jaw_centre_mm": [178.9, -49.5, -1.7], "style": "vertical_1", "binned": true}
+{"t": "2026-11-28 04:04:59", "kind": "wrist", "px": [392.0, 192.0], "z_top_mm": 19.33, "true_xy": [229.4, -125.1], "shape": "dodecahedron", "size": "large"}
+{"t": "2026-11-28 04:05:12", "kind": "wrist", "px": [475.0, 208.0], "z_top_mm": 4.329999999999998, "true_xy": [233.0, -74.7], "shape": "dodecahedron", "size": "small"}
+{"t": "2026-11-28 04:05:36", "kind": "wrist", "px": [475.0, 208.0], "z_top_mm": 4.329999999999998, "true_xy": [212.5, -47.5], "shape": "dodecahedron", "size": "small"}
+{"t": "2026-11-28 04:06:28", "kind": "wrist", "px": [430.0, 238.0], "z_top_mm": 4.329999999999998, "true_xy": [271.7, -91.2], "shape": "dodecahedron", "size": "small"}
+{"t": "2026-11-28 04:10:18", "kind": "wrist", "px": [404.0, 131.0], "z_top_mm": 19.33, "true_xy": [166.7, -105.4], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 04:10:45", "kind": "held", "px": [404.0, 131.0], "z_top_mm": 19.33, "true_xy": [167.8, -103.4], "size": "large", "shape": "pentagonal prism", "jaw_centre_mm": [167.8, -103.4, -6.9], "style": "vertical_1", "binned": true}
+{"t": "2026-11-28 04:10:53", "kind": "wrist", "px": [492.0, 182.0], "z_top_mm": 4.329999999999998, "true_xy": [199.0, -32.0], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 04:11:32", "kind": "wrist", "px": [509.0, 174.0], "z_top_mm": 4.329999999999998, "true_xy": [166.8, -3.3], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 04:11:58", "kind": "wrist", "px": [446.0, 216.0], "z_top_mm": 4.329999999999998, "true_xy": [244.3, -75.9], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 04:12:28", "kind": "wrist", "px": [453.0, 211.0], "z_top_mm": 4.329999999999998, "true_xy": [235.8, -40.7], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 04:13:41", "kind": "wrist", "px": [510.0, 173.0], "z_top_mm": 4.329999999999998, "true_xy": [186.2, -14.8], "shape": null, "size": "small"}
+{"t": "2026-11-28 04:13:54", "kind": "wrist", "px": [453.0, 211.0], "z_top_mm": 4.329999999999998, "true_xy": [237.6, -69.2], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 04:14:11", "kind": "wrist", "px": [510.0, 173.0], "z_top_mm": 4.329999999999998, "true_xy": [176.4, -8.3], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 04:14:22", "kind": "wrist", "px": [453.0, 211.0], "z_top_mm": 4.329999999999998, "true_xy": [237.6, -69.2], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 04:58:31", "kind": "wrist", "px": [504.0, 165.0], "z_top_mm": 19.33, "true_xy": [209.5, 23.0], "shape": "cube", "size": "large"}
+{"t": "2026-11-28 04:59:06", "kind": "wrist", "px": [504.0, 165.0], "z_top_mm": 19.33, "true_xy": [228.8, -5.3], "shape": "cube", "size": "large"}
+{"t": "2026-11-28 04:59:23", "kind": "wrist", "px": [433.0, 146.0], "z_top_mm": 19.33, "true_xy": [215.4, -102.6], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 04:59:50", "kind": "wrist", "px": [493.0, 221.0], "z_top_mm": 4.329999999999998, "true_xy": [291.1, 12.3], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 05:00:10", "kind": "wrist", "px": [441.0, 147.0], "z_top_mm": 19.33, "true_xy": [215.1, -93.7], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 05:00:24", "kind": "wrist", "px": [493.0, 221.0], "z_top_mm": 4.329999999999998, "true_xy": [287.0, -26.1], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 05:34:32", "kind": "wrist", "px": [506.0, 226.0], "z_top_mm": 19.33, "true_xy": [319.9, 10.5], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 05:34:51", "kind": "wrist", "px": [444.0, 202.0], "z_top_mm": 4.329999999999998, "true_xy": [277.3, -70.7], "shape": "pentagonal prism", "size": "small"}
+{"t": "2026-11-28 05:35:14", "kind": "held", "px": [444.0, 202.0], "z_top_mm": 4.329999999999998, "true_xy": [272.9, -61.9], "size": "small", "shape": "pentagonal prism", "jaw_centre_mm": [272.9, -61.9, -6.9], "style": "vertical_1", "binned": true}
+{"t": "2026-11-28 05:35:45", "kind": "wrist", "px": [487.0, 238.0], "z_top_mm": 19.33, "true_xy": [305.1, -18.4], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 06:11:53", "kind": "wrist", "px": [472.0, 306.0], "z_top_mm": 19.33, "true_xy": [254.3, -50.5], "shape": "pentagonal prism", "size": "large"}
+{"t": "2026-11-28 06:12:25", "kind": "held", "px": [472.0, 306.0], "z_top_mm": 19.33, "true_xy": [245.4, -43.8], "size": "large", "shape": "pentagonal prism", "jaw_centre_mm": [245.4, -43.8, 0.7], "style": "vertical_1", "binned": true}
+{"t": "2026-11-28 06:13:01", "kind": "wrist", "px": [416.0, 298.0], "z_top_mm": 19.33, "true_xy": [260.8, -75.8], "shape": "cube", "size": "large"}
+{"t": "2026-11-28 06:13:31", "kind": "wrist", "px": [488.0, 335.0], "z_top_mm": 19.33, "true_xy": [310.3, -56.0], "shape": "cube", "size": "large"}
+{"t": "2026-11-28 06:20:30", "kind": "held", "px": [399.0, 222.0], "z_top_mm": 4.329999999999998, "true_xy": [196.4, -109.1], "size": "small", "shape": "dodecahedron", "jaw_centre_mm": [196.4, -109.1, -9.2], "style": "vertical_1", "binned": false}
+{"t": "2026-11-28 06:50:36", "kind": "held", "px": [508.0, 280.0], "z_top_mm": 4.329999999999998, "true_xy": [242.0, 20.5], "size": "small", "shape": "pentagonal prism", "jaw_centre_mm": [242.0, 20.5, -9.3], "style": "vertical_1", "binned": true}
+{"t": "2026-11-28 07:16:52", "kind": "held", "px": [531.0, 252.0], "z_top_mm": 4.329999999999998, "true_xy": [210.9, 39.3], "size": "small", "shape": "cube", "jaw_centre_mm": [210.9, 39.3, -4.6], "style": "vertical_1", "binned": true}
