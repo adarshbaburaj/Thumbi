@@ -819,7 +819,7 @@ def main():
     cal = {"right": json.loads((HERE / "calib.json").read_text()), "left": json.loads((HERE / "calib_left.json").read_text())}
     cal_all.update(cal)
     skill = json.loads((HERE / "skill.json").read_text())
-    cam = cams.Cams.start(("top",)); atexit.register(cam.stop)
+    cam = cams.Cams.start(("top", "right_wrist", "left_wrist") if (A.look or not A.dry) else ("top",)); atexit.register(cam.stop)
     time.sleep(1.5)                                       # 29 Nov: first frames are still adjusting exposure
     img = cam.fresh("top", settle_frames=4)
     img = cv2.resize(img, (640, int(img.shape[0] * 640 / img.shape[1]))) if img.shape[1] > 640 else img
