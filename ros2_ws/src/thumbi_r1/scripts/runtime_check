@@ -109,6 +109,9 @@ class Checker:
 
     # ------------------------------------------------------------ inputs
     def on_event(self, d):
+        if d.get("kind") == "line_cross":            # 28 Nov: second opinion on a bin-split-line crossing (top frame)
+            threading.Thread(target=self.check_line, args=(d,), daemon=True).start()
+            return
         a = d.get("arm") or "right"
         if a not in self.st:
             return
@@ -160,12 +163,34 @@ class Checker:
             s["last_frame_t"], s["busy"] = mt, True
             threading.Thread(target=self.ask, args=(a, frame.read_bytes(), mt, ph, s["dropped"]), daemon=True).start()
 
-    def _vlm(self, jpg, text, extra, max_tokens):
+    def check_line(self, d):
+        """Advisory: draw the split line on the newest top frame, ask the line VLM (Gemma :8092 by default) yes/no."""
+        import cv2
+        import numpy as np
+        url = os.environ.get("CHECK_LINE_VLM", "http://127.0.0.1:8092")
+        t0 = time.time()
+        try:
+            img = cv2.imread("/dev/shm/thumbi_top.jpg")
+            k = img.shape[1] / 640.0
+            m_ = np.array(d["line_mid"], float) * k; dr = np.array(d["line_dir"], float)
+            cv2.line(img, tuple(int(x) for x in m_ - 600 * dr), tuple(int(x) for x in m_ + 600 * dr), (0, 255, 255), 2)
+            ok, buf = cv2.imencode(".jpg", img)
+            q = ("Top view of a table with two robot arms, one at the top-left and one at the top-right. A YELLOW line splits "
+                 "the table between them. Is the gripper of the " + ("top-left" if d["arm"] == "right" else "top-right") +
+                 " arm on the OTHER side of the yellow line (crossing it)? Answer yes or no.")
+            ans = self._vlm(buf.tobytes(), q, {"grammar": 'root ::= "yes" | "no"'}, 3, url=url).strip()
+            v = "CROSSED" if ans.startswith("yes") else "not crossed"
+        except Exception as e:                        # noqa: BLE001 - advisory
+            ans, v = str(e)[:100], "vlm_unavailable"
+        self.emit({"source": "line", "arm": d.get("arm"), "past_px": d.get("past_px"), "tip_px": d.get("tip_px"),
+                   "vlm_url": url, "vlm": ans, "verdict": v, "latency_s": round(time.time() - t0, 2)})
+
+    def _vlm(self, jpg, text, extra, max_tokens, url=None):
         url = "data:image/jpeg;base64," + base64.b64encode(jpg).decode()
         body = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
                                                           {"type": "text", "text": text}]}],
                 "temperature": 0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": False}, **extra}
-        req = urllib.request.Request(self.vlm_url + "/v1/chat/completions", json.dumps(body).encode(),
+        req = urllib.request.Request((url or self.vlm_url) + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         return json.load(urllib.request.urlopen(req, timeout=8))["choices"][0]["message"]["content"]
 

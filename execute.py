@@ -321,7 +321,10 @@ class Mover:
         grip = self.grip if grip is None else grip
         q_from, q_to = self.q.copy(), np.asarray(q_to, float)
         d = np.abs(q_to - q_from).max()
-        T = max(tune.get("min_move_s"), 1.875 * d / tune.get("peak_deg_s"))   # min-jerk peak speed = 1.875 * d / T
+        pk_ = tune.get("peak_deg_s")
+        if getattr(self, "cap", None):            # tests 28 Nov (user): fast travel; grasp/drop/carry capped per phase
+            pk_ = min(pk_, self.cap)
+        T = max(tune.get("min_move_s"), 1.875 * d / pk_)   # min-jerk peak speed = 1.875 * d / T
         KI = tune.get("sag_ki")
         n = int(T * HZ)
         t_next = time.perf_counter()
@@ -360,6 +363,8 @@ class Mover:
         grip = self.grip if grip is None else grip
         # explicit slow speeds (approach/lift lines, 12-25 deg/s) scale with the live 'descend_deg_s' (default 25)
         peak_deg_s = tune.get("peak_deg_s") if peak_deg_s is None else peak_deg_s * tune.get("descend_deg_s") / 25.0
+        if getattr(self, "cap", None):
+            peak_deg_s = min(peak_deg_s, self.cap)
         KI = tune.get("sag_ki")
         P = np.vstack([self.q, np.asarray(path, float)])
         seg = np.abs(np.diff(P, axis=0)).max(axis=1)
@@ -747,6 +752,8 @@ LOW_GRASP_H_MM = {"small": 11.0, "large": 18.0}   # low side grasp: fingertip he
 LOW_DEEP_MM = 6.0                                  # fingertips this far past the object centre (object deep in the jaws)
 G1_OPEN_LARGE = 45.0     # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
 G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
+SLOW_CAP_DEG_S = 60.0     # tests 28 Nov: grasp (descend/close/lift) and drop phases never faster than this
+CARRY_CAP_DEG_S = 100.0   # holding an object: fast, but not full travel speed (the object must stay in the jaws)
 G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
                                         # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
 

@@ -486,6 +486,13 @@ GRASP_ZONE = True
 # no grasp-zone gate, no wrist centring). Contact guard, clearance checks and the golden grip stay ON at every level.
 LEVEL = __import__("os").environ.get("CHAND_LEVEL", "smart")
 ALONG_NUDGE = __import__("os").environ.get("CHAND_ALONG_NUDGE") == "1"     # tests 28 Nov: closed-loop along-the-fingers nudge
+TRY_CLOSE = __import__("os").environ.get("CHAND_TRY_CLOSE") == "1"    # user 06:30: off the dot -> close anyway, force decides
+BIN_LINE = __import__("os").environ.get("CHAND_BIN_LINE") == "1"      # user 06:30: split line between the 4 bins (2 + 2); no
+                                                                        # shared-zone waiting unless a job CROSSES the line
+BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
+BIN_MEM = {}                                                            # last-seen position, never freeze
+FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first
+LINE_TOL_PX = 25.0                                                      # fingertips this far past the line = 'crossed'
 ALONG_TARGET = -0.15                                                        # middle of the user's teleop grasps (-0.06..-0.24)
 assert LEVEL in ("smart", "okay", "dumb"), f"CHAND_LEVEL must be smart|okay|dumb, not {LEVEL!r}"
 if LEVEL == "dumb":
@@ -504,6 +511,15 @@ JAW_SPAN_MM = 75.0                                        # open jaws incl. fing
 SHAPE_STYLE = __import__("os").environ.get("CHAND_SHAPE_STYLE") == "1"
 PRISM = "pentagonal prism"
 LOW_SIDE_MAX_R_MM = 350.0   # smoke test 28 Nov: prism at r 362 -> low_side rock at 376 mm = outside REACH_MM -> top instead
+
+
+def _lying(o):
+    """Elongated in the top view (min-area rectangle sides > 1.5:1) = a cylinder lying on its side."""
+    c = o.get("contour")
+    if c is None:
+        return False
+    w, h = cv2.minAreaRect(np.asarray(c, np.float32).reshape(-1, 1, 2))[1]
+    return max(w, h) > 1.5 * max(1.0, min(w, h))
 
 
 def shape_styles(shape, allowed):
@@ -613,9 +629,20 @@ def g1_main():
     if len(names) == 2:                         # midline between the two bases (perpendicular bisector), in px
         b0, b1 = base_px["right"], base_px["left"]
         mid, nrm = (b0 + b1) / 2, (b1 - b0) / np.linalg.norm(b1 - b0)
+        mid0 = mid.copy()
         side = lambda a, u, v: float(np.dot(np.array([u, v]) - mid, nrm)) * (-1 if a == "right" else 1)  # >0: own side
+
+        def set_bin_line(bins):
+            """CHAND_BIN_LINE: move the split line (same direction) to halfway between the 2nd and 3rd bin -> 2 bins per arm."""
+            if not BIN_LINE or len(bins) < 4:
+                return
+            pr = sorted(float(np.dot(np.array([b["u"], b["v"]], float) - mid0, nrm)) for b in bins.values())
+            mid[:] = mid0 + 0.5 * (pr[1] + pr[2]) * nrm
+            print(f"BIN LINE: split between the bins at px {np.round(mid).tolist()} (moved {0.5 * (pr[1] + pr[2]):+.0f} px "
+                  f"from the bases' midline); own bins: " + str({a_: [c for c, b in bins.items() if side(a_, b['u'], b['v']) >= 0] for a_ in names}), flush=True)
     else:
         side = lambda a, u, v: 1e9
+        set_bin_line = lambda bins: None
 
     # ---------------------------------------------------------------- planner pool (plans are computed AHEAD)
     import multiprocessing as mp
@@ -1103,7 +1130,7 @@ def g1_main():
         return n < MAX_TRIES + HARD_EXTRA and _dest(o, rnd) is not None
 
     def needs_zone(a, pts):
-        return len(names) == 2 and any(side(a, u, v) < MID_MARGIN_PX for u, v in pts)
+        return len(names) == 2 and any(side(a, u, v) < (0.0 if BIN_LINE else MID_MARGIN_PX) for u, v in pts)
 
     def home(a):
         """Safe way home (execute.go_home_safe); while this arm's hand is near the border it holds the shared zone so
@@ -1111,6 +1138,7 @@ def g1_main():
         if DRY:
             return
         mv = arms[a]["mv"]
+        mv.cap = None                                # travel home at full speed (only grasp / carry / drop are capped)
         near = needs_zone(a, [tuple(tip_px(a))])
         if near:
             while not ZONE.acquire(timeout=0.2):
@@ -1151,6 +1179,27 @@ def g1_main():
     if len(names) == 2:
         try:
             o_, b_ = world.snapshot()
+            set_bin_line(b_)
+            if BIN_LINE:
+                def line_watch():
+                    """user 06:30: no shared-zone waiting; instead watch both fingertips (FK -> top px) against the bin
+                    split line; a crossing is logged + sent to the checker node (Gemma confirms on the top frame)."""
+                    last_ = {x_: 0.0 for x_ in names}
+                    while not st["quit"]:
+                        for x_ in names:
+                            try:
+                                tip_ = kin.fk_xyz(arms[x_]["mv"].q); uu, vv = to_px(x_, tip_[0], tip_[1]); s_ = side(x_, uu, vv)
+                            except Exception:
+                                continue
+                            if s_ < -LINE_TOL_PX and time.time() - last_[x_] > 2.0:
+                                last_[x_] = time.time()
+                                print(f"  [{x_}] LINE CROSSED: fingertips {-s_:.0f} px past the bin split line", flush=True)
+                                if check_events:
+                                    ros.event("line_cross", arm=x_, past_px=round(-s_), tip_px=[round(float(uu)), round(float(vv))],
+                                              line_mid=[round(float(mid[0])), round(float(mid[1]))],
+                                              line_dir=[round(float(-nrm[1]), 3), round(float(nrm[0]), 3)])
+                        time.sleep(0.3)
+                threading.Thread(target=line_watch, daemon=True).start()
             hs = {f"{a_}->{b2}": handoff_spot(a_, b2, o_, b_) for a_ in names for b2 in names if b2 != a_}
             print("handoff spots (px):", {k: (None if v is None else [round(v[0]), round(v[1])]) for k, v in hs.items()},
                   {k: (None if v is None else [round(float(np.hypot(*to_mm(a_, *v, 30.0)))) for a_ in names]) for k, v in hs.items()}, "mm from (right, left) base", flush=True)
@@ -1159,6 +1208,9 @@ def g1_main():
 
     def choose(a, objs, bins):
         """Best object for arm a: most points first, then shortest (arm->object + object->bin), own side preferred."""
+        if BIN_FALLBACK:                                 # remember every bin; a bin missing from this view = last seen
+            BIN_MEM.update({c_: dict(b_) for c_, b_ in bins.items()})
+            bins = {**BIN_MEM, **bins}
         if info["assist_req"] == a:
             info["assist_req"] = None                    # re-requested below only if this arm still wants a handover
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
@@ -1225,8 +1277,15 @@ def g1_main():
                 continue
             cost = r + np.hypot(bx - x, by - y) + (150 if side(a, o["u"], o["v"]) < 0 else 0)
             score = (o["points"] if rnd > 1 else (2 if o["size"] == "large" else 1)) * 1000 - cost
-            if SHAPE_STYLE and o.get("shape") == PRISM:
-                score -= 20000                         # user 2026-11-28: the prism LAST (after everything else)
+            if FRONT_FIRST:                            # user 06:45 (crowded table): FRONT first = nearest to this arm's
+                score = (200 if o["size"] == "large" else 0) - 3.0 * r - 0.5 * np.hypot(bx - x, by - y)   # base, so the
+                # objects behind are not knocked over / do not block the jaws; easy/hard shape tiers below still dominate
+            if SHAPE_STYLE:                            # user 06:40: EASY first (cubes, standing cylinders), HARD last
+                sh_ = str(o.get("shape") or "")         # (prisms, lying cylinders)
+                if sh_ == PRISM or ("cylinder" in sh_ and _lying(o)):
+                    score -= 20000
+                elif sh_ == "cube" or (("cylinder" in sh_ or "dodecahedron" in sh_) and not _lying(o)):
+                    score += 3000                      # (standing cylinders are often named 'dodecahedron': round top)
             if handoff or cross:
                 score -= 10000                         # own-side work first; handovers when nothing else is left
             cands.append((score, o, bp))
@@ -1342,6 +1401,9 @@ def g1_main():
                     initial_bin_frame = cam.fresh("top", settle_frames=0)
                     cv2.imwrite(str(evidence_dir / "before.jpg"), initial_bin_frame)
                     bin_before = perceive.detect_bins(initial_bin_frame).get(dest)
+                    if bin_before is None and BIN_FALLBACK and dest in BIN_MEM:
+                        bin_before = BIN_MEM[dest]
+                        print(f"  [{a}] {dest} bin not seen now -> using its last-seen position", flush=True)
                     if bin_before is None:
                         arms[a]["bad_bins"].add(dest)
                         raise ValueError("pre-approach view lacks the destination bin")
@@ -1375,6 +1437,9 @@ def g1_main():
                 else:
                     def step(name):
                         if st["quit"]: raise KeyboardInterrupt
+                        # user 06:35: travel fast, grasping + dropping at most 60 deg/s (execute.SLOW_CAP_DEG_S)
+                        mv.cap = (execute.SLOW_CAP_DEG_S if name in ("descend", "lift", "drop", "release", "open") or name.startswith("close")
+                                  else execute.CARRY_CAP_DEG_S if name == "carry" else None)
                         if check_events and not ros_round:          # test matrix: advisory checker input only
                             ros.event("phase", arm=a, phase=name, object=o["id"], bin=dest, style=rock.get("style"))
                             if name == "carry" and not DRY:
@@ -1414,7 +1479,7 @@ def g1_main():
                                 print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
                                 if ros_round:
                                     rec["preclose_joints_deg"] = mv.read().tolist()
-                                    if "e" not in z_ or (not z_.get("ok") and not ALONG_NUDGE):   # tests: ROS nudges too
+                                    if not TRY_CLOSE and ("e" not in z_ or (not z_.get("ok") and not ALONG_NUDGE)):   # tests: ROS nudges too
                                         raise _JobAbort(f"grasp zone: {z_['why']}")
                                 for k_ in range(0 if (ros_round and not ALONG_NUDGE) or LEVEL != "smart" else ZONE_NUDGES + (2 if ALONG_NUDGE else 0)):
                                     if z_["ok"]:
@@ -1463,7 +1528,11 @@ def g1_main():
                                     z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone{k_ + 1}.jpg")
                                     rec["zone"].append(z_)
                                     print(f"  [{a}] grasp zone after nudge: {z_['why']}", flush=True)
-                                if not z_["ok"]:
+                                if ros_round:
+                                    rec["preclose_joints_deg"] = mv.read().tolist()      # after any nudges
+                                if not z_["ok"] and TRY_CLOSE:
+                                    print(f"  [{a}] grasp zone says '{z_['why']}' -> closing anyway (try-close: the force sensor decides)", flush=True)
+                                elif not z_["ok"]:
                                     raise _JobAbort(f"grasp zone: {z_['why']}")
                         if name == "descend" and shape_check("descend", 0.05) is not None:
                             raise _JobAbort("shape corrected before the grasp")
@@ -1600,8 +1669,13 @@ def g1_main():
                         cv2.imwrite(str(evidence_dir / "pre_release_top.jpg"), frame)
                         cv2.imwrite(str(evidence_dir / "pre_release_wrist.jpg"), wrist)
                         bn = perceive.detect_bins(frame).get(dest)
-                        if not bn or np.hypot(bn["u"] - bin_before["u"], bn["v"] - bin_before["v"]) > 6:
-                            raise ros.DeliveryFault("cannot verify the intended stationary bin")
+                        if BIN_FALLBACK and not bn:
+                            bn = bin_before                       # user: not seen -> drop at the expected position
+                            print(f"  [{a}] {dest} bin not seen at release -> dropping at its expected position", flush=True)
+                        elif not bn or np.hypot(bn["u"] - bin_before["u"], bn["v"] - bin_before["v"]) > 6:
+                            if not BIN_FALLBACK:
+                                raise ros.DeliveryFault("cannot verify the intended stationary bin")
+                            print(f"  [{a}] {dest} bin moved/unclear at release -> dropping anyway", flush=True)
                         measured = mv.read()
                         held, pos, load, current = mv.holding()
                         rec["pre_release"] = dict(joints=measured.tolist(), held=bool(held), position=pos, load=load, current=current)
@@ -1609,8 +1683,12 @@ def g1_main():
                                   pos=pos, load=load, current=current)
                         zone_ = grasp_zone(wrist, o["colour"], evidence_dir / "pre_release_zone.jpg")
                         rec["release_wrist"] = zone_
-                        if not held or not np.isfinite([pos, load, current]).all() or current < 0 or not zone_.get("ok") or "e" not in zone_:
+                        if not held or not np.isfinite([pos, load, current]).all() or current < 0:
                             raise ros.DeliveryFault("held object cannot be verified in the release view")
+                        if not zone_.get("ok") or "e" not in zone_:     # force sensor says held; the wrist view is
+                            if not BIN_FALLBACK:                         # only a second opinion
+                                raise ros.DeliveryFault("held object cannot be verified in the release view")
+                            print(f"  [{a}] release view unclear ({zone_.get('why')}) but the gripper holds it -> dropping", flush=True)
                         tool = kin.fk(measured)
                         width = float(rock.get("width_mm") or OBJ_W_MM[o["size"]])
                         jaw = tool[:3, 3] - tool[:3, 0] * width / 2
@@ -1618,8 +1696,12 @@ def g1_main():
                         pixel = grasp_inspect.to_px([jaw[0], jaw[1], rim_z], cal[a])
                         px, py = np.rint(pixel).astype(int)
                         interior = ros.interior_mask(frame, bn)
-                        if tool[2, 3] < rim_z + 15 or not (0 <= px < frame.shape[1] and 0 <= py < frame.shape[0] and interior[py, px]):
-                            raise ros.DeliveryFault("measured release is outside the inset bin area or below clearance")
+                        if tool[2, 3] < rim_z + 15:
+                            raise ros.DeliveryFault("measured release is below the bin-rim clearance")
+                        if not (0 <= px < frame.shape[1] and 0 <= py < frame.shape[0] and interior[py, px]):
+                            if not BIN_FALLBACK:
+                                raise ros.DeliveryFault("measured release is outside the inset bin area or below clearance")
+                            print(f"  [{a}] release point not inside the seen bin area -> dropping anyway (expected bin position)", flush=True)
                         rec["release_pixel"] = pixel.tolist()
 
                     plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
