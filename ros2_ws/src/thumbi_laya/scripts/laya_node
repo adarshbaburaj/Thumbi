@@ -1,0 +1,98 @@
+#!/usr/bin/python3
+"""ROS 2 adapter for the Laya worker (Humble, system Python 3.10). Optional: NOT started by round1.launch.py.
+
+  sub  /thumbi/laya/request   std_msgs/String JSON {"id", "state", "questions"}
+  pub  /thumbi/laya/decision  std_msgs/String JSON reply from the worker
+  pub  /thumbi/laya/status    std_msgs/String JSON {"ready", "model", "device", ...} (latched)
+
+The worker runs in ~/workspaces/laya_env (Python 3.12, reuses the sm_87 torch from lerobot_v061_env)."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import String
+
+
+class LayaNode(Node):
+    def __init__(self):
+        super().__init__("laya")
+        self.declare_parameter("python", "/home/thumbi/workspaces/laya_env/bin/python")
+        self.declare_parameter("model", "convaiinnovations/laya")
+        self.declare_parameter("device", "cpu")    # cpu = leaves the GPU to SAM 3 / Qwen3-VL during rounds
+        self.decision = self.create_publisher(String, "laya/decision", 10)
+        self.status = self.create_publisher(String, "laya/status",
+                                            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.lock = threading.Lock()
+        env = dict(os.environ, LAYA_MODEL=self.get_parameter("model").value,
+                   LAYA_DEVICE=self.get_parameter("device").value, HF_HUB_OFFLINE="1")
+        worker = Path(__file__).with_name("laya_worker")
+        self.proc = subprocess.Popen([self.get_parameter("python").value, str(worker)], env=env, text=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=1)
+        threading.Thread(target=self._read_replies, daemon=True).start()
+        self.create_subscription(String, "laya/request", self._on_request, 10)
+        self.get_logger().info("Laya worker starting (model loads once, ~7 s cached)")
+
+    def _publish(self, publisher, payload):
+        msg = String()
+        msg.data = json.dumps(payload, default=str)
+        publisher.publish(msg)
+
+    def _read_replies(self):
+        for line in self.proc.stdout:
+            try:
+                reply = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "ready" in reply:
+                self.get_logger().info(f"Laya ready: {reply}")
+                self._publish(self.status, reply)
+            else:
+                self._publish(self.decision, reply)
+        self._publish(self.status, {"ready": False, "error": f"worker exited ({self.proc.poll()})"})
+        self.get_logger().error("Laya worker exited")
+
+    def _on_request(self, msg):
+        try:
+            req = json.loads(msg.data)
+            if not isinstance(req.get("state"), dict) or not isinstance(req.get("questions"), dict):
+                raise ValueError("need JSON object fields 'state' and 'questions'")
+        except Exception as exc:
+            self._publish(self.decision, {"id": None, "ok": False, "error": f"bad request: {exc}"})
+            return
+        if self.proc.poll() is not None:
+            self._publish(self.decision, {"id": req.get("id"), "ok": False, "error": "worker not running"})
+            return
+        with self.lock:
+            self.proc.stdin.write(json.dumps(req) + "\n")
+            self.proc.stdin.flush()
+
+    def destroy_node(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        super().destroy_node()
+
+
+def main():
+    rclpy.init()
+    node = LayaNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

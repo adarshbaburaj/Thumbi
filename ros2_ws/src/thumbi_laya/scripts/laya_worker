@@ -1,0 +1,44 @@
+#!/home/thumbi/workspaces/laya_env/bin/python
+"""Laya worker (Python 3.12, ~/workspaces/laya_env). One JSON request per stdin line, one JSON reply per stdout line.
+
+  request: {"id": "...", "state": {...}, "questions": {...}}
+  reply:   {"id": "...", "ok": true, "result": {...}, "ms": 74}  or  {"id": "...", "ok": false, "error": "..."}
+
+The model loads once at start; the first stdout line is {"ready": true, ...}. Logs go to stderr."""
+import json
+import os
+import sys
+import time
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")   # competition rule: no network during runs; weights are cached
+
+
+def main():
+    model = os.environ.get("LAYA_MODEL", "convaiinnovations/laya")
+    device = os.environ.get("LAYA_DEVICE", "cpu")
+    out = sys.stdout
+    sys.stdout = sys.stderr            # anything the library prints must not corrupt the JSON channel
+    import laya
+    t = time.time()
+    agent = laya.load(model, device=device)
+    out.write(json.dumps({"ready": True, "model": model, "device": device, "load_s": round(time.time() - t, 1)}) + "\n")
+    out.flush()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        rid = None
+        try:
+            req = json.loads(line)
+            rid = req.get("id")
+            t = time.time()
+            result = agent.predict(req["state"], req["questions"])
+            reply = {"id": rid, "ok": True, "result": result, "ms": round((time.time() - t) * 1000)}
+        except Exception as exc:       # bad request -> error reply, worker keeps running
+            reply = {"id": rid, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        out.write(json.dumps(reply, default=str) + "\n")
+        out.flush()
+
+
+if __name__ == "__main__":
+    main()

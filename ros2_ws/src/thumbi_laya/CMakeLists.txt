@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(thumbi_laya)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS scripts/laya_node scripts/laya_worker DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
+ament_package()
