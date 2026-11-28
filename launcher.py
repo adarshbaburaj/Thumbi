@@ -75,6 +75,9 @@ def clean_env(base=None):
     return env
 
 
+DECLUSTER = {"value": False}     # GUI checkbox 'break clusters first' (CHAND_DECLUSTER=1), read by g1_env
+
+
 def g1_env(rnd, top_share, profile=True, ros=False, base=None):
     """Environment of a Game 1 run. ros=False: the mission.py worker itself (Python mode, same switches round_server
     gives it). ros=True: the `ros2 launch` process (round_server adds the worker-only switches)."""
@@ -82,6 +85,8 @@ def g1_env(rnd, top_share, profile=True, ros=False, base=None):
     if profile:
         env.update(PROFILE)
     env.update(OFFLINE, CHAND_TOP_SHARE=f"{top_share:.2f}", PYTHONUNBUFFERED="1", CHAND_ROUND=str(rnd))
+    if DECLUSTER["value"]:                           # user 10:25: cluttered table -> break clusters first
+        env.update(CHAND_DECLUSTER="1", CHAND_DECLUSTER_ORDER="first")
     if rnd != 1:
         env["CHAND_ROS_SHAPE_VLM"] = "1"            # shapes from the VLM: mission.py refuses rounds 2/3 without it
     else:
@@ -230,6 +235,9 @@ class App:
         for v, t in (("both", "both"), ("right", "right only"), ("left", "left only")):
             tk.Radiobutton(opt, text=t, variable=self.arms, value=v, font=f).pack(side="left")
         tk.Checkbutton(opt, text="DRY (no motion)", variable=self.dry, font=f).pack(side="left", padx=10)
+        self.declust = tk.BooleanVar(value=False)
+        tk.Checkbutton(opt, text="break clusters first", variable=self.declust, font=f,
+                       command=lambda: DECLUSTER.update(value=bool(self.declust.get()))).pack(side="left", padx=6)
         tk.Checkbutton(opt, text="golden slow speed", variable=self.slow, font=f).pack(side="left")
         tk.Checkbutton(opt, text="COMPETITION freeze (G2/Final; G1 always)", variable=self.comp, font=f).pack(side="left")
         tk.Label(opt, text="top grasps", font=f).pack(side="left")
