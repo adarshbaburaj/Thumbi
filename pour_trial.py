@@ -34,6 +34,8 @@ ap.add_argument("--look", action="store_true", help="LOOK ONLY: pouring arm to t
                 "wrist photos (centre, +-10 mm sideways, 1/3 in), back out, home. Jaws never close.")
 ap.add_argument("--look-tilt", type=float, default=60.0, help="tool tilt for --look (the live plan chose 60)")
 ap.add_argument("--plain-grasp", action="store_true", help="old open-loop Game 1 pick_place instead of the centred grasp")
+ap.add_argument("--right-only", action="store_true", help="29 Nov user: pouring arm ONLY - never move the other arm "
+                "(bowl out of reach = stop and say where to put it)")
 ap.add_argument("--option", type=int, choices=(1, 2), default=1, help="1 = pouring arm alone (other arm only pushes the "
                 "bowl in if it is out of reach); 2 = the other arm GRIPS THE BOWL LIP and holds it through the pour")
 ap.add_argument("--bowl-h", type=float, default=50.0, help="bowl rim height above the table, mm (29 Nov user: 50; rulebook 80)")
@@ -317,7 +319,32 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
 
     best, why_not = None, {}
     zone, need_drag = None, None
-    if LIB_FILE.exists():                                    # 29 Nov: library poses re-checked live (FK only)
+    TP0 = B0 = None
+    if TILT_POUR:                                            # 29 Nov user: try the cup-tilt pour on the bowl AS IT IS first
+        try:
+            plan_t = grasp_for(TILT_GRASP_DEG, cxy, c_, sk, D, TILT_GRIP_H_MM); M_t = cup_model(plan_t, cxy, TZ)
+            def world_t(q, pts=M_t["pts_t"]):
+                T = kin.fk(q); return T[:3, 3] + (T[:3, :3] @ pts.T).T
+            keep_t = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM
+            def bad_t(Pw, allow_table=False):
+                dh = np.linalg.norm(Pw[:, :2] - centre, axis=1); zz = Pw[:, 2] - TZ
+                if ((dh < keep_t) & (zz < A.bowl_h + SWEEP_CLEAR_MM)).any():
+                    return "bowl"
+                if hits_obstacle(Pw):
+                    return "obstacle"
+                return None if allow_table or not (zz < TABLE_CLEAR_MM).any() else "table"
+            t_t = time.time()
+            TP0 = plan_tilt_pour(M_t, centre, rad, TZ, plan_t["q_lift"], lambda P_: bad_t(P_) is not None, world_t)
+            print(f"tilt pour (bowl as it is): {'OK' if TP0 else 'none'} ({time.time() - t_t:.1f} s)", flush=True)
+            if TP0 is not None:
+                B0 = dict(tilt=TILT_GRASP_DEG, plan=plan_t, q_o=TP0["path"][0], world=world_t, bad=bad_t,
+                          tool_axis=lambda xy, t=float(np.degrees(np.arccos(np.clip(-kin.fk(plan_t['q_grasp'])[2, 2], -1, 1)))): tool_axis_t(xy, t), tip_for=None, z_b=TP0["z_b"],
+                          spot=TP0["start"], tip_r=TP0["tip_r"], sgn=1, roll=0.0, d_low=0.0, low=np.r_[centre, TZ],
+                          mouth=TP0["mouth_end"])
+                best = (0.0, B0)
+        except ValueError as e:
+            print(f"tilt pour: no {TILT_GRASP_DEG:.0f} deg grasp ({e})", flush=True)
+    if best is None and LIB_FILE.exists():                   # 29 Nov: library poses re-checked live (FK only)
         t_l = time.time(); models, plans = {}, {}
         for tilt in POUR_TILTS:
             try:
@@ -441,7 +468,9 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
         print(f"STOP: no pour pose beside the bowl (rejections: {why_not})"); return None
     B = best[1]
     TP = None
-    if TILT_POUR:                                            # 29 Nov: cup-tilt pour replaces the roll pour when it plans
+    if TILT_POUR and TP0 is not None:                        # already planned before the zone check
+        TP, B = TP0, B0; grip_h = TILT_GRIP_H_MM
+    elif TILT_POUR:                                          # 29 Nov: cup-tilt pour replaces the roll pour when it plans
         try:
             t_t = time.time()
             plan_t = grasp_for(TILT_GRASP_DEG, cxy, c_, sk, D, TILT_GRIP_H_MM); M_t = cup_model(plan_t, cxy, TZ)
@@ -461,7 +490,7 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
                      f"tip r <= {TP['tip_r']:.0f})" if TP else ") -> roll pour"), flush=True)
             if TP is not None:
                 B = dict(B, tilt=TILT_GRASP_DEG, plan=plan_t, q_o=TP["path"][0], world=world_t, bad=bad_t,
-                         tool_axis=lambda xy, t=TILT_GRASP_DEG: tool_axis_t(xy, t),
+                         tool_axis=lambda xy, t=float(np.degrees(np.arccos(np.clip(-kin.fk(plan_t['q_grasp'])[2, 2], -1, 1)))): tool_axis_t(xy, t),
                          tip_for=None, z_b=TP["z_b"], spot=TP["start"])
                 grip_h = TILT_GRIP_H_MM; sk = sk
         except ValueError as e:
@@ -1005,6 +1034,13 @@ def main():
         return look_mode(cup, cal, tz, skill, cam)
     if cup["pose"] == "upright":
         J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
+        if J is not None and A.right_only:                  # 29 Nov user: right arm only, no left-arm logic
+            if "need_drag" in J:
+                print(f"STOP (right only): bowl out of the pour zone -> move it {np.linalg.norm(np.subtract(J['need_drag'], J['bowl_centre'])):.0f} mm "
+                      f"to {np.round(J['need_drag']).tolist()} ({J['arm']} frame), see logs/pour/pour_plan.jpg (green zone)", flush=True)
+                return
+            OBSTACLES.clear()
+            return run_live(J, cam)
         if J is not None and A.option == 2:                 # option 2: grip the lip, drag if needed, hold, pour
             Jd = J if "need_drag" in J else dict(arm=J["arm"], rad=J["log"]["bowl_radius"], bowl_centre=J["log"]["bowl_centre"],
                                                   need_drag=J["log"]["bowl_centre"])
