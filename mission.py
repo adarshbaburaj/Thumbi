@@ -631,6 +631,7 @@ MID_MARGIN_PX = 100    # jobs within this distance of the midline (or across it)
 BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the side facing the arm
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
+JUST_DROP = __import__("os").environ.get("CHAND_JUST_DROP", "1") != "0"   # 15:25 user: over the bin = drop, no stop
 SKIP_OFF = __import__("os").environ.get("CHAND_SKIP_OFF", "1") != "0"   # 14:50 user: object not under the grasp -> next one
 R3_PAUSE = __import__("os").environ.get("CHAND_R3_PAUSE", "1") != "0"   # 14:05 user: Round 3 pause-look-go before the drop
 R3_STILL_PX, R3_STILL_S, R3_FAR_S, R3_MAX_S = 8, 6.0, 8.0, 25.0   # bin 'stopped' = < 8 px between looks; max waits (s)
@@ -1892,7 +1893,15 @@ def g1_main():
                         if ros_round:
                             ros.event("phase", arm=a, phase=name, object=o["id"], bin=dest, style=rock.get("style"))
                             if name == "drop" and not rock.get("handoff") and not res_flags["returned"]:
-                                verify_release()       # user 09:22: a HANDOVER puts it on the table for the other arm (no bin)
+                                if JUST_DROP:          # 15:25 user: over the bin -> just drop it and go (no photos, no checks
+                                    try:               # that can stop the round); release pixel from FK only, for the
+                                        tool_ = kin.fk(mv.read())    # background 'was it binned' check
+                                        jaw_ = tool_[:3, 3] - tool_[:3, 0] * float(rock.get("width_mm") or OBJ_W_MM[o["size"]]) / 2
+                                        rec["release_pixel"] = grasp_inspect.to_px([jaw_[0], jaw_[1], tz[a] + execute.G1_BIN_RIM_MM], cal[a]).tolist()
+                                    except Exception as e_:
+                                        print(f"  [{a}] release pixel failed ({e_}) -> dropping anyway", flush=True)
+                                else:
+                                    verify_release()   # user 09:22: a HANDOVER puts it on the table for the other arm (no bin)
                             if name == "carry":
                                 hold = mv.holding()
                                 rec["post_lift_hold"] = list(hold)
