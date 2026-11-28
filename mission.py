@@ -498,7 +498,15 @@ FIXED_JAW_STEP_MAX_MM = 12.0     # one slide at most this far (a wrong measureme
 FIXED_JAW_ON_TOP_MM = 8.0        # fixed pad overlaps the object by more than this = the fingertip is ON it -> no close
 FIXED_JAW_DESC_MM = float(__import__("os").environ.get("CHAND_FIXED_JAW_DESC_MM") or 3.0)   # user 08:55: set the fixed pad
 # this close to the object's side ABOVE it (after centring), then descend straight -> the fixed jaw slides DOWN the face
-FIXED_JAW_SLIDE_OVER_MM = 3.0    # at the grasp height only slide when the gap is > target + this (small slides = noise)
+FIXED_JAW_SLIDE_OVER_MM = 3.0
+# user 09:24: "don't aim for the perfect side - come WIDE, then slowly bring the arm in until we touch the item, then grasp".
+# Default now: no shift above the object (centred, jaws opened wider), then at the grasp height a slow TOUCH slide of
+# the fixed jaw toward the object in small steps until the joint load shows contact (or the measured gap is used up).
+FIXED_JAW_PRESHIFT = __import__("os").environ.get("CHAND_FIXED_JAW_PRESHIFT") == "1"   # old 08:55 behaviour (shift above)
+FIXED_JAW_OPEN_PCT = 58.0        # come wide: jaw opening during the descent (golden retry width)
+FIXED_JAW_TOUCH_STEP_MM = 2.5    # touch slide step
+FIXED_JAW_TOUCH_LOAD = 6.0       # contact = a joint's |load| rises this many % over its value before the slide
+FIXED_JAW_TOUCH_ERR_DEG = 1.2    # ... or the base joint stays this far behind its command (the object pushes back)    # at the grasp height only slide when the gap is > target + this (small slides = noise)
 # user 08:55 BIN REACH: the right arm stopped at a far bin's near rim. Aim at the (predicted) bin centre up to
 # execute.BIN_REACH_MAX_MM (kin: 460 mm reachable at drop height, tool tilted out), release deeper, straight up after.
 BIN_REACH = __import__("os").environ.get("CHAND_BIN_REACH") == "1"
@@ -516,6 +524,17 @@ BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # use
 BIN_MEM = {}                                                            # last-seen position, never freeze
 FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first
 ISOLATED_FIRST = __import__("os").environ.get("CHAND_ISOLATED_FIRST") == "1"
+# DECLUSTER (user 28 Nov 09:25): "if a lot of items are scattered together, find a way to break it first, before the
+# items that are alone are dropped to the bins". Opt-in CHAND_DECLUSTER=1: an idle arm first breaks up clusters (outline
+# gaps < perceive.DECLUSTER_GAP_MM) on ITS side with one short, low, slow straight push (execute.push_object), re-looks,
+# then picks as usual. CHAND_DECLUSTER_ORDER=first (default: pushes before picks) | last (only when nothing is pickable).
+DECLUSTER = __import__("os").environ.get("CHAND_DECLUSTER") == "1"
+DECLUSTER_ORDER = __import__("os").environ.get("CHAND_DECLUSTER_ORDER") or "first"
+DECLUSTER_PUSH_MM = min(50.0, max(30.0, float(__import__("os").environ.get("CHAND_DECLUSTER_PUSH_MM") or 40.0)))
+DECLUSTER_MAX = 8            # pushes per round (both arms together)
+DECLUSTER_TRIES = 2          # pushes on the same (unchanged) cluster before giving up on it
+DECLUSTER_MID_KEEP_PX = 10   # every push point stays at least this far on the arm's own side of the midline
+assert DECLUSTER_ORDER in ("first", "last"), f"CHAND_DECLUSTER_ORDER must be first|last, not {DECLUSTER_ORDER!r}"
 PROX_WATCH = __import__("os").environ.get("CHAND_PROX_WATCH") == "1"   # user 07:35: proximity watch instead of the line
 PROX_PX = 110.0                                                         # ~13 cm in the top image
 LINE_TOL_PX = 25.0                                                      # fingertips this far past the line = 'crossed'
@@ -615,6 +634,70 @@ def _bin_point(bin_, base_px, r_mm=None):
         if r_mm(*p) <= G1_DROP_REACH_MM:
             break
     return best
+
+
+def decluster_plans(objs, bins, cal_a, own, seed, push_mm=DECLUSTER_PUSH_MM, has3d=False, skip=(), avoid=(),
+                    obj_top_mm=None, first_only=True, img_wh=(640, 480)):
+    """CHAND_DECLUSTER: feasible pushes for ONE arm (pure: no camera, no motors; runs in a planner process or offline).
+    objs/bins: top-image objects (u, v, box, contour[, tid, size]) and bins; cal_a: that arm's calibration; own(u, v):
+    True on this arm's side of the midline; seed: grasp-like joints for the IK; skip: cluster keys (frozenset of tids)
+    to leave alone; avoid: (u, v, r_px) circles (the other arm's claim) no cluster member / push point may enter.
+    Clusters biggest first; per cluster the perceive.plan_cluster_push candidates are tried in order until one has a
+    straight IK path (execute.plan_push). Returns a list of dicts (one per pushable cluster; only the first if
+    first_only): key, members, cand (px plan), start_mm, end_mm, push (joint paths), push_mm, gap_after_mm."""
+    obj_top_mm = obj_top_mm or {"small": 30.0, "large": 45.0}
+    tz_ = execute.table_z(cal_a)
+    A2 = np.asarray(cal_a["A_px_to_mm"], float)[:, :2]
+    mmpp = float(np.sqrt(abs(np.linalg.det(A2))))
+
+    def to_mm(u, v, z):
+        return np.asarray(perceive.to_mm_z(u, v, tz_ + z, cal_a) if has3d else perceive.to_mm(u, v, cal_a), float)[:2]
+
+    def reach(u, v):
+        return execute.REACH_MM[0] + 10 <= float(np.hypot(*to_mm(u, v, 30.0))) <= execute.REACH_MM[1]   # IK has the last word
+
+    def free(u, v):
+        return all(np.hypot(u - cu, v - cv_) >= r_ for cu, cv_, r_ in avoid)
+    out = []
+    for cl in perceive.find_clusters(objs, perceive.DECLUSTER_GAP_MM / mmpp):
+        key = frozenset(o.get("tid", o.get("id", id(o))) for o in cl)
+        if key in skip or not any(own(o["u"], o["v"]) for o in cl) or not all(free(o["u"], o["v"]) for o in cl):
+            continue
+        rules = {}
+        cands = perceive.plan_cluster_push(cl, objs, bins, mmpp, own=own, reach=reach, push_mm=push_mm, img_wh=img_wh, top=6,
+                                           why=rules)
+        why = ("no legal push: " + ", ".join(f"{k_} {n_}" for k_, n_ in sorted(rules.items(), key=lambda kv: -kv[1]))) if not cands else None
+        for cd in cands:
+            if not (free(*cd["start_px"]) and free(*cd["end_px"]) and free(*cd["obj_end_px"])):
+                why = "next to the other arm's work"; continue
+            z_ = obj_top_mm.get(cd["obj"].get("size"), 30.0)
+            s_mm, e_mm = to_mm(*cd["start_px"], z_), to_mm(*cd["end_px"], z_)
+            try:
+                pp = execute.plan_push(seed, cal_a, s_mm, e_mm)
+            except ValueError as e:
+                why = f"IK: {e}"; continue
+            out.append({"key": key, "members": [o.get("id", o.get("tid")) for o in cl], "cand": cd,
+                        "start_mm": s_mm.round(1).tolist(), "end_mm": e_mm.round(1).tolist(), "push": pp,
+                        "push_mm": round(float(np.linalg.norm(e_mm - s_mm)) - perceive.DECLUSTER_START_GAP_MM, 1),
+                        "gap_after_mm": cd["gap_after_mm"]})
+            why = None
+            break
+        if why is not None:
+            out.append({"key": key, "members": [o.get("id", o.get("tid")) for o in cl], "cand": None, "why": why})
+        elif first_only:
+            break
+    return out
+
+
+def _decluster_worker(args):
+    """Planner PROCESS wrapper for decluster_plans (geometry + IK are pure Python: kept off the motor threads' GIL)."""
+    key, objs, bins, cal_a, mid, nrm, sgn, seed, has3d, skip, avoid = args
+    own = (lambda u, v: True) if mid is None else \
+        (lambda u, v: float(np.dot(np.array([u, v]) - mid, nrm)) * sgn >= DECLUSTER_MID_KEEP_PX)
+    try:
+        return key, decluster_plans(objs, bins, cal_a, own, seed, has3d=has3d, skip=skip, avoid=avoid), None
+    except Exception as e:
+        return key, None, f"{type(e).__name__}: {e}"
 
 
 def g1_main():
@@ -887,6 +970,8 @@ def g1_main():
         #  the top view cannot tell them apart; across the narrow width is right for both, so no special case)
         if ros_round or not rock["grasp"]["round"]:   # round outline (standing cylinder): every angle is equal -> keep the natural
             rock["close_dir_mm"] = (n / np.linalg.norm(n)).tolist()      # wrist angle, no pointless wrist turn
+        if FIXED_JAW and not FIXED_JAW_PRESHIFT:                    # user 09:24: come down WIDE (moving jaw well clear)
+            rock["open_pct"] = FIXED_JAW_OPEN_PCT
         return rock
 
     def drop_target(a, dest, bx, by, rock):
@@ -1647,31 +1732,37 @@ def g1_main():
                                     print(f"  [{a}] grasp zone after nudge: {z_['why']}", flush=True)
                                 if (FIXED_JAW and "f" in z_ and arms[a].get("finger_sign") is not None
                                         and str(rock.get("style", "")).startswith("vertical")):
-                                    # FIXED-JAW GRASP (user 28 Nov 08:40): slide across at the grasp height until the fixed
-                                    # pad is FIXED_JAW_GAP_MM from the object; tool -x = towards the moving finger
-                                    fj, g_prev = None, None
-                                    for k2 in range(FIXED_JAW_STEPS + 1):
-                                        fj = perceive.fixed_jaw_gap(w_img, o.get("colour"), moving_right=arms[a]["finger_sign"] > 0,
-                                                                    obj_w_mm=OBJ_W_MM.get(o["size"], 30.0), save=gdir / f"{tag}_fixed{k2}.jpg")
-                                        rec.setdefault("fixed_jaw", []).append(fj)
-                                        print(f"  [{a}] fixed jaw: {fj['why']}", flush=True)
-                                        g_ = fj.get("gap_mm")
-                                        if g_ is None or g_ < -FIXED_JAW_ON_TOP_MM or g_ <= FIXED_JAW_GAP_MM + FIXED_JAW_SLIDE_OVER_MM or g_ > 30.0:
-                                            break
-                                        if g_prev is not None and g_ > g_prev + 2.0:      # slid the wrong way: stop, don't guess
-                                            print(f"  [{a}] fixed jaw: gap grew {g_prev:+.1f} -> {g_:+.1f} mm -> stop sliding", flush=True)
-                                            break
-                                        if k2 == FIXED_JAW_STEPS:
-                                            break
-                                        s_mm = float(min(g_ - FIXED_JAW_GAP_MM, FIXED_JAW_STEP_MAX_MM))
-                                        Tq = kin.fk(mv.q); xh = Tq[:3, 0].copy(); xh[2] = 0.0; xh /= max(1e-6, np.linalg.norm(xh))
-                                        q_n, e_ik = kin.ik(Tq[:3, 3] - s_mm * xh, mv.q, down=False, axis=Tq[:3, 2])
-                                        if e_ik > 3.0:
-                                            break
-                                        print(f"  [{a}] fixed jaw: slide {s_mm:.1f} mm towards the object", flush=True)
-                                        mv.move(q_n, settle_s=0.3)
-                                        g_prev = g_
-                                        w_img = cam.fresh(f"{a}_wrist", settle_frames=1)
+                                    # FIXED-JAW GRASP (user 08:40 / 09:24): at the grasp height first the 'pad ON the object' check,
+                                    # then the TOUCH slide: the hand moves toward the fixed side (tool -x = toward the moving finger)
+                                    # in small slow steps until a joint load / lag shows contact, at most the measured gap + 4 mm
+                                    fj = perceive.fixed_jaw_gap(w_img, o.get("colour"), moving_right=arms[a]["finger_sign"] > 0,
+                                                                obj_w_mm=OBJ_W_MM.get(o["size"], 30.0), save=gdir / f"{tag}_fixed0.jpg")
+                                    rec.setdefault("fixed_jaw", []).append(fj)
+                                    print(f"  [{a}] fixed jaw: {fj['why']}", flush=True)
+                                    g_on = fj.get("gap_mm")
+                                    if g_on is not None and g_on < -FIXED_JAW_ON_TOP_MM:
+                                        raise _JobAbort(f"fixed jaw ON the object ({g_on:+.1f} mm): no close")
+                                    g_est = rec.get("fj_pre_gap")
+                                    if g_est is None or not 0.0 < g_est <= 30.0:
+                                        g_est = g_on if g_on is not None and 0.0 < g_on <= 30.0 else 10.0
+                                    budget = float(min(30.0, g_est + 4.0))
+                                    if not DRY:
+                                        base_ = np.mean([(mv.read(), np.abs(np.asarray(mv.load, float)).copy())[1] for _ in range(3)], axis=0)
+                                        moved_, why_ = 0.0, "gap used up"
+                                        while moved_ < budget - 0.1:
+                                            s_mm = float(min(FIXED_JAW_TOUCH_STEP_MM, budget - moved_))
+                                            Tq = kin.fk(mv.q); xh = Tq[:3, 0].copy(); xh[2] = 0.0; xh /= max(1e-6, np.linalg.norm(xh))
+                                            q_n, e_ik = kin.ik(Tq[:3, 3] - s_mm * xh, mv.q, down=False, axis=Tq[:3, 2])
+                                            if e_ik > 3.0:
+                                                why_ = "no IK"; break
+                                            mv.move(q_n, settle_s=0.15); moved_ += s_mm
+                                            qm_ = mv.read(); ld_ = np.abs(np.asarray(mv.load, float))
+                                            dl_ = float((ld_ - base_)[[0, 3, 4]].max()); lag_ = abs(float(q_n[0] - qm_[0]))
+                                            if dl_ > FIXED_JAW_TOUCH_LOAD or lag_ > FIXED_JAW_TOUCH_ERR_DEG:
+                                                why_ = f"TOUCH (load +{dl_:.0f} %, base lag {lag_:.1f} deg)"; break
+                                        rec["fixed_jaw_touch"] = {"moved_mm": round(moved_, 1), "budget_mm": round(budget, 1), "why": why_}
+                                        print(f"  [{a}] fixed jaw touch slide: {moved_:.1f} of {budget:.1f} mm -> {why_}", flush=True)
+                                    fj = {"gap_mm": 0.0}           # touched / closed in: across is judged done
                                     g_ = (fj or {}).get("gap_mm")
                                     if g_ is not None and g_ < -FIXED_JAW_ON_TOP_MM:
                                         raise _JobAbort(f"fixed jaw ON the object ({g_:+.1f} mm): no close")
@@ -1753,6 +1844,9 @@ def g1_main():
                                     g_pre = fj_pre.get("gap_mm")
                                     log.append({"it": it, "fixed_jaw_pre": fj_pre})
                                     print(f"  [{a}] fixed jaw above the object: {fj_pre['why']}", flush=True)
+                                    rec["fj_pre_gap"] = g_pre
+                                    if not FIXED_JAW_PRESHIFT:            # 09:24: come down wide, the touch slide does the rest
+                                        break
                                     if g_pre is None or not (FIXED_JAW_DESC_MM + 1.5 < g_pre <= 25.0):
                                         break
                                     d = -(g_pre - FIXED_JAW_DESC_MM) * xh     # tool -x = towards the moving finger
@@ -2082,6 +2176,153 @@ def g1_main():
         arms[a]["at_rest"] = True; arms[a]["status"] = "going to rest"
         t = threading.Thread(target=wrap, daemon=True); arms[a]["job"] = t; t.start()
 
+    # ---------------------------------------------------------------- DECLUSTER (opt-in CHAND_DECLUSTER=1, user 09:25)
+    # Push plans are computed in the planner pool (decluster_plans: clusters on this arm's side -> best legal push ->
+    # straight IK path), at most one request per arm per world look. A plan is used only if every cluster member is
+    # still where it was (< 8 px) and it was seen AFTER the last push on that cluster (one push per cluster per look).
+    dc = {"n": 0, "tries": {}, "pushed_t": {}, "fut": {}, "plan": {}, "said": {}, "after": {}}
+    info["decluster"] = []
+
+    def decluster_request(a, objs, bins):
+        f_ = dc["fut"].get(a)
+        if f_ is not None:
+            if not f_[1].done():
+                return
+            dc["fut"].pop(a)
+            try:
+                _, res_, err_ = f_[1].result()
+            except Exception as e_:
+                res_, err_ = None, f"planner crashed: {e_}"
+            if err_:
+                print(f"  [{a}] DECLUSTER planning failed: {err_}", flush=True)
+            dc["plan"][a] = (f_[0], res_ or [])
+            for r_ in res_ or []:
+                if r_.get("cand") is None and dc["said"].get((a, r_["key"])) != r_["why"]:
+                    dc["said"][(a, r_["key"])] = r_["why"]
+                    print(f"  [{a}] DECLUSTER: cluster ({', '.join(map(str, r_['members']))}) not pushable: {r_['why']}", flush=True)
+        ft = getattr(world, "frame_t", None)
+        if dc["n"] >= DECLUSTER_MAX or ft is None or (a in dc["plan"] and dc["plan"][a][0] >= ft):
+            return
+        now_ = time.time()
+        lite = [{k_: o_.get(k_) for k_ in ("tid", "id", "u", "v", "box", "contour", "size")} for o_ in objs
+                if o_.get("contour") is not None and now_ - o_.get("seen", now_) <= 2.0]
+        skip = {k_ for k_, n_ in dc["tries"].items() if n_ >= DECLUSTER_TRIES} | \
+               {k_ for k_, t_ in dc["pushed_t"].items() if ft <= t_}
+        avoid = []
+        for b_ in names:
+            c_ = arms[b_]["claim"]
+            if b_ != a and c_ is not None:
+                avoid += [(c_["u"], c_["v"], CLAIM_PX), (c_["bu"], c_["bv"], CLAIM_PX)]
+        two = len(names) == 2
+        if BIN_FALLBACK:                                     # remembered bins count too (never push toward a hidden bin)
+            bins = {**BIN_MEM, **bins}
+        args = (ft, lite, {c_: {"contour": b_["contour"]} for c_, b_ in bins.items() if b_.get("contour") is not None},
+                cal[a], mid.copy() if two else None, nrm.copy() if two else None, -1.0 if a == "right" else 1.0,
+                list(skill["grasp"]["q_deg"]), has3d[a], skip, avoid)
+        dc["fut"][a] = (ft, planner.submit(_decluster_worker, args))
+
+    def decluster_next(a, objs):
+        """The arm's newest usable push plan, or None."""
+        if dc["n"] >= DECLUSTER_MAX or a not in dc["plan"]:
+            return None
+        ft_p, res_ = dc["plan"][a]
+        pos = {o_["tid"]: (o_["u"], o_["v"]) for o_ in objs}
+        for r_ in res_:
+            if r_.get("cand") is None or dc["tries"].get(r_["key"], 0) >= DECLUSTER_TRIES or ft_p <= dc["pushed_t"].get(r_["key"], 0):
+                continue
+            if not all(t_ in pos for t_ in r_["key"]):
+                continue                                     # a member was picked / lost since: plan is stale
+            o_ = r_["cand"]["obj"]
+            if np.hypot(pos[o_["tid"]][0] - o_["u"], pos[o_["tid"]][1] - o_["v"]) > 8:
+                continue
+            if any(arms[b_]["claim"] is not None and arms[b_]["claim"]["tid"] in r_["key"] for b_ in names if b_ != a):
+                continue
+            return r_
+        return None
+
+    def push_job(a, r_):
+        mv = arms[a]["mv"]; cd = r_["cand"]; o = cd["obj"]; key = r_["key"]
+        short = lambda t_: f"t{t_}" if isinstance(t_, (int, np.integer)) else str(t_)
+        members = sorted(key, key=str)
+        print(f"  [{a}] DECLUSTER push {short(o['tid'])} {r_['push_mm']:.0f} mm away from cluster ({','.join(short(t_) for t_ in members)})"
+              f" | {cd['turn_deg']} deg off 'outward', gap after ~{cd['gap_after_mm']:.0f} mm | push {dc['n']}/{DECLUSTER_MAX},"
+              f" try {dc['tries'][key]}/{DECLUSTER_TRIES} on this cluster", flush=True)
+        rec = {"arm": a, "tid": o["tid"], "obj": o.get("id"), "cluster": [str(t_) for t_ in members], "push_mm": r_["push_mm"],
+               "start_px": [round(v_) for v_ in cd["start_px"]], "end_px": [round(v_) for v_ in cd["end_px"]],
+               "obj_end_px": [round(v_) for v_ in cd["obj_end_px"]], "start_mm": r_["start_mm"], "end_mm": r_["end_mm"],
+               "gap_after_mm": cd["gap_after_mm"], "turn_deg": cd["turn_deg"], "n": dc["n"], "try": dc["tries"][key],
+               "t_start": round(time.time() - info["t0"], 1), "dry": DRY}
+        if check_events:
+            ros.event("decluster", **rec)
+        arms[a]["status"] = f"DECLUSTER push {o.get('id')}"
+        zone = needs_zone(a, [cd["start_px"], cd["end_px"], cd["obj_end_px"]])
+        blocked = False
+        try:
+            if DRY:
+                time.sleep(2.0)
+            else:
+                if zone:
+                    arms[a]["status"] = "DECLUSTER: waiting for the shared middle area"
+                    while not ZONE.acquire(timeout=0.2):
+                        if st["quit"]: raise KeyboardInterrupt
+                try:
+                    execute.push_object(mv, cal[a], r_["push"], step=lambda n_: arms[a].update(status=f"DECLUSTER {o.get('id')}: {n_}"))
+                finally:
+                    if zone:
+                        try: ZONE.release()
+                        except RuntimeError: pass
+            rec["result"] = "pushed"
+        except execute.Contact as e:                  # guard: blocked -> back out the way it came, like a pick
+            rec["result"] = f"contact stop: {e}"
+            try:
+                mv.back_off()
+            except execute.Contact as e2:
+                blocked = True
+                rec["result"] += f"; blocked again backing off: {e2}"
+                if ros_round:
+                    st.update(quit=True, preserve_pose=True)
+                else:
+                    st["pause"] = True
+                arms[a]["status"] = f"PAUSED: {a} arm blocked twice during a push ({e2.joint}). Free it, then SPACE"
+        if not DRY and not blocked and not st["quit"]:
+            arms[a]["status"] = "DECLUSTER done -> clearing the view, re-looking"
+            try:
+                home(a); arms[a]["at_rest"] = True
+            except execute.Contact:
+                pass
+        t_clear = time.time()
+        dc["pushed_t"][key] = dc["after"][a] = t_clear + 1.0   # frame_t = end of a ~0.5 s SAM look: only looks started after the push count
+        while not DRY and time.time() - t_clear < 3.0 and getattr(world, "frame_t", 0) < t_clear + 0.2:
+            time.sleep(0.1)                           # a fresh SAM look with the arm out of the view
+        rec["t_job"] = round(time.time() - info["t0"] - rec["t_start"], 1)
+        info["decluster"].append(rec)
+        print(f"  [{a}] DECLUSTER {short(o['tid'])}: {rec['result']} ({rec['t_job']} s)", flush=True)
+
+    def run_push(a, r_):
+        def wrap():
+            try:
+                push_job(a, r_)
+            except KeyboardInterrupt:
+                pass
+            except Exception as e:
+                if ros_round:
+                    st.update(quit=True, preserve_pose=True)
+                    ros.event("fault", detail=f"decluster: {e}")
+                import traceback; traceback.print_exc(); print(f"  [{a}] decluster job error: {e}", flush=True)
+            finally:
+                arms[a]["claim"] = None; arms[a]["job"] = None
+                arms[a]["status"] = "idle (rest)" if arms[a]["at_rest"] else "idle"
+        cd = r_["cand"]
+        dc["n"] += 1; dc["tries"][r_["key"]] = dc["tries"].get(r_["key"], 0) + 1     # counted here (dispatcher thread)
+        arms[a]["claim"] = {"tid": cd["obj"]["tid"], "u": cd["obj"]["u"], "v": cd["obj"]["v"], "bu": cd["obj_end_px"][0], "bv": cd["obj_end_px"][1]}
+        arms[a]["at_rest"] = False
+        t = threading.Thread(target=wrap, daemon=True); arms[a]["job"] = t; t.start()
+
+    if DECLUSTER:
+        print(f"DECLUSTER ON (user 09:25): order {DECLUSTER_ORDER}, gap < {perceive.DECLUSTER_GAP_MM:.0f} mm = cluster, push "
+              f"{DECLUSTER_PUSH_MM:.0f} mm at {execute.PUSH_LOW_MM:.0f} mm over the table, <= {execute.PUSH_DEG_S:.0f} deg/s, "
+              f"max {DECLUSTER_MAX} pushes, {DECLUSTER_TRIES} per cluster", flush=True)
+
     # ---------------------------------------------------------------- dispatcher
     world.start(min_period=1.0)
 
@@ -2164,11 +2405,31 @@ def g1_main():
                         go_rest(a)                     # the other arm is (about to be) across the border: wait at home
                     arms[a]["status"] = "home: waiting while the other arm hands over"
                     continue
+                if DECLUSTER and DECLUSTER_ORDER == "first" and dc["n"] < DECLUSTER_MAX:
+                    # user 09:25: break clusters on this arm's side BEFORE picking; at the round start and after each
+                    # push the arm waits (max 8 s) for a push plan made from a fresh look
+                    decluster_request(a, objs, bins)
+                    r_ = decluster_next(a, objs)
+                    if r_ is not None:
+                        run_push(a, r_); idle_since = None
+                        continue
+                    w_ = dc["after"].get(a)
+                    if (a not in dc["plan"] or (w_ is not None and dc["plan"][a][0] < w_)) and time.time() - (w_ or info["t0"]) < 8.0:
+                        arms[a]["status"] = "DECLUSTER: looking for clusters"
+                        continue
                 c = choose(a, objs, bins)
                 if c is None and arms[a]["status"].startswith("home: waiting"):
                     arms[a]["status"] = "idle (rest)" if arms[a]["at_rest"] else "idle"
                 if c is not None:
                     run(a, c[1], c[2], c[3]); idle_since = None
+                elif (DECLUSTER and DECLUSTER_ORDER == "last" and dc["n"] < DECLUSTER_MAX
+                      and not any(k_[0] == a for k_ in plan_futs)):
+                    decluster_request(a, objs, bins)  # nothing pickable for this arm now: break a cluster instead
+                    r_ = decluster_next(a, objs)
+                    if r_ is not None:
+                        run_push(a, r_); idle_since = None
+                    elif not arms[a]["at_rest"]:
+                        go_rest(a)
                 elif not arms[a]["at_rest"]:
                     # nothing for this arm right now: leave the view (the other arm / camera may need it)
                     go_rest(a)
@@ -2214,7 +2475,7 @@ def g1_main():
                     print(f"  autocal {a_} failed: {e_}", flush=True)
         out = HERE / "logs" / time.strftime(f"g1_round{rnd}_%Y%m%d_%H%M%S{'_dry' if DRY else ''}.json")
         json.dump({"round": rnd, "arms": names, "dry": DRY, "elapsed_s": round(el, 1), "done_t": info["done_t"],
-                   "binned": info["binned"], "points_if_correct": info["points"], "jobs": info["log"],
+                   "binned": info["binned"], "points_if_correct": info["points"], "jobs": info["log"], "decluster": info.get("decluster", []),
                    "world_stats": world.stats, "plans": {"ok": sum(v[0] is not None for v in plans.values()),
                    "failed": sum(v[0] is None for v in plans.values())}}, open(out, "w"), indent=1, default=str)
         try:

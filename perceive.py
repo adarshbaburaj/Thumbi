@@ -1161,3 +1161,173 @@ def fixed_jaw_gap(img, colour, moving_right=True, obj_w_mm=30.0, save=None):
             cv2.line(vis, tuple(int(v) for v in p0 - 120 * nrm), tuple(int(v) for v in p0 + 120 * nrm), col, 2)
         cv2.putText(vis, r["why"], (10, 30), 0, 0.7, (255, 0, 255), 2); cv2.imwrite(str(save), vis)
     return r
+
+
+# ---------------------------------------------------------------- DECLUSTER (user 28 Nov 09:25, opt-in CHAND_DECLUSTER=1)
+# "if a lot of items are scattered together (touching / clustered), break it first, before the items that are alone go
+# to the bins". Pure geometry on the top image (no camera, no arm): mission.py turns the chosen push into arm mm + IK.
+# GAP: a vertical grasp puts each fingertip in a ~22 mm wide box right beside the object (mission.footprint_mm: half
+# length 11 mm along the closing direction) and the clearance test grows neighbours by 3 px -> an outline gap below
+# ~20 mm cannot take a fingertip = those two objects are 'clustered'.
+DECLUSTER_GAP_MM = 20.0
+DECLUSTER_PAD_R_MM = 12.0         # closed fingertips seen from above: ~24 mm across -> 12 mm radius
+DECLUSTER_LAND_CLEAR_MM = 4.0     # pad edge at least this far from every other object where it comes down
+DECLUSTER_START_GAP_MM = 10.0     # pad edge this far behind the object's back face when it comes down (start ~22 mm behind)
+DECLUSTER_BIN_KEEP_MM = 60.0      # the pushed object (whole outline) ends at least this far from every bin outline
+DECLUSTER_BIN_NEAR_MM = 120.0     # a bin closer than this to the object: the push must not bring the object nearer to it
+DECLUSTER_DIRS = 24               # push directions tried (every 15 deg)
+
+
+def _pts(c):
+    return np.asarray(c, np.float32).reshape(-1, 2)
+
+
+def poly_gap(c1, c2):
+    """Shortest distance (px) between two outlines; 0 if they overlap. Exact for polygons: the closest pair always
+    involves a vertex of one of them (pointPolygonTest gives the distance to the other's edges)."""
+    a, b = _pts(c1), _pts(c2)
+    ca, cb = a.reshape(-1, 1, 2), b.reshape(-1, 1, 2)
+    da = [cv2.pointPolygonTest(cb, (float(p[0]), float(p[1])), True) for p in a]
+    db = [cv2.pointPolygonTest(ca, (float(p[0]), float(p[1])), True) for p in b]
+    m = max(max(da), max(db))            # > 0 = a vertex inside the other polygon
+    return 0.0 if m >= 0 else float(-m)
+
+
+def find_clusters(objs, gap_px):
+    """Groups (lists of objects, >= 2 each) whose outlines are chained together by gaps < gap_px (connected components).
+    Objects without a contour are ignored. Sorted biggest group first."""
+    ob = [o for o in objs if o.get("contour") is not None and len(_pts(o["contour"])) >= 3]
+    n = len(ob); par = list(range(n))
+
+    def root(i):
+        while par[i] != i:
+            par[i] = par[par[i]]; i = par[i]
+        return i
+    for i in range(n):
+        bi = ob[i]["box"] if ob[i].get("box") is not None else None
+        for j in range(i + 1, n):
+            bj = ob[j]["box"] if ob[j].get("box") is not None else None
+            if bi is not None and bj is not None and (bi[0] - bj[2] > gap_px or bj[0] - bi[2] > gap_px
+                                                      or bi[1] - bj[3] > gap_px or bj[1] - bi[3] > gap_px):
+                continue                     # boxes already further apart than the gap
+            if poly_gap(ob[i]["contour"], ob[j]["contour"]) < gap_px:
+                par[root(i)] = root(j)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(root(i), []).append(ob[i])
+    return sorted([g for g in groups.values() if len(g) >= 2], key=lambda g: -len(g))
+
+
+def plan_cluster_push(cluster, objs, bins, mm_per_px, own=lambda u, v: True, reach=lambda u, v: True, push_mm=40.0,
+                      gap_mm=DECLUSTER_GAP_MM, img_wh=(640, 480), v_min=None, top=5, why=None):
+    """Push candidates (best first, at most `top`) that break `cluster` apart, in top-image px.
+    For every member and DECLUSTER_DIRS directions d: the closed fingertips (pad, radius DECLUSTER_PAD_R_MM) come down
+    behind the object (start = back face + pad + DECLUSTER_START_GAP_MM along -d), push straight along d until the
+    object has moved push_mm, then lift. Rules (user motion rules): the pad lands on free table (no object under it),
+    the pad's path touches no other object, the object never moves INTO another object, never toward a near bin and
+    ends >= DECLUSTER_BIN_KEEP_MM from every bin outline, everything stays inside the image/table area, on this arm's
+    side (own(u, v)) and within reach (reach(u, v)). Score: gap to the nearest other object after the push (capped at
+    2 x gap_mm, +50 when it is >= gap_mm = separated) + 15 x alignment with 'from the cluster centroid through the
+    object' (outward first; rotated only when the rules need it). Interior objects have no free landing spot -> only
+    edge objects are pushed. Returns list of dicts: obj, dir_px, start_px, end_px (pad end), obj_end_px, push_mm,
+    gap_after_mm, turn_deg, score, members (tids/ids). why: optional dict, counts the rejected (object, direction)
+    pairs per rule (for the 'not pushable' log line). A push must also widen the object's smallest gap by >= 8 mm
+    (or reach gap_mm), else it is not worth a move."""
+    W, H = img_wh
+    why = {} if why is None else why
+
+    def no(rule):
+        why[rule] = why.get(rule, 0) + 1
+    v_min = (G1_ARM_ZONE_V + 30) if v_min is None else v_min
+    k = 1.0 / float(mm_per_px)                                   # px per mm
+    pad, gap_px, push_px = DECLUSTER_PAD_R_MM * k, gap_mm * k, float(push_mm) * k
+    keep_px, near_px = DECLUSTER_BIN_KEEP_MM * k, DECLUSTER_BIN_NEAR_MM * k
+    cen = np.mean([[o["u"], o["v"]] for o in cluster], axis=0)
+    others_all = [o for o in objs if o.get("contour") is not None]
+    bin_c = [_pts(b["contour"]).reshape(-1, 1, 2) for b in bins.values() if b.get("contour") is not None]
+    members = [o.get("tid", o.get("id")) for o in cluster]
+
+    def bin_dist(pts):                                          # min distance of points to any bin outline (<0 inside)
+        if not bin_c:
+            return 1e9
+        return min(min(-cv2.pointPolygonTest(bc, (float(p[0]), float(p[1])), True) for p in pts) for bc in bin_c)
+
+    out = []
+    for o in cluster:
+        c0 = np.array([o["u"], o["v"]], float); P = _pts(o["contour"]).astype(float)
+        near_ = 150.0 * k                                    # only objects this close can meet the pad / the push
+        rest = [o2 for o2 in others_all if o2 is not o and o2.get("tid", id(o2)) != o.get("tid", id(o))
+                and np.hypot(o2["u"] - c0[0], o2["v"] - c0[1]) < near_]
+        rest_c = [_pts(o2["contour"]) for o2 in rest]
+        gap0 = [poly_gap(P, rc) for rc in rest_c]
+        outsider = [not any(o2 is m for m in cluster) for o2 in rest]
+        out_dir = c0 - cen; out_dir = out_dir / np.linalg.norm(out_dir) if np.linalg.norm(out_dir) > 1 else None
+        bd0 = [(-cv2.pointPolygonTest(bc, (float(c0[0]), float(c0[1])), True)) for bc in bin_c]
+        lengths = [push_px] + ([30.0 * k] if push_mm > 30.0 else [])   # user's 30-50 mm: shorter push if the long one breaks a rule
+        done_th = set()
+        for th, L_px in [(th_, L_) for th_ in np.arange(DECLUSTER_DIRS) * (2 * np.pi / DECLUSTER_DIRS) for L_ in lengths]:
+            if th in done_th:
+                continue
+            d = np.array([np.cos(th), np.sin(th)])
+            proj = (P - c0) @ d
+            back, front = float(-proj.min()), float(proj.max())
+            s = c0 - (back + pad + DECLUSTER_START_GAP_MM * k) * d          # pad centre when it lands
+            e = c0 - (back + pad) * d + L_px * d                          # pad centre at the end (object moved L_px)
+            c1 = c0 + L_px * d; P1 = P + L_px * d
+            # area / side / reach: pad start + end, the moved object's whole outline
+            chk = [s, e, c1] + list(P1)
+            if any(not (15 <= p[0] <= W - 15 and v_min <= p[1] <= H - 15) for p in chk):
+                no("table area"); continue
+            if not all(own(float(p[0]), float(p[1])) for p in [s, e, c1]) or not all(own(float(p[0]), float(p[1])) for p in P1[::3]):
+                no("other arm's side"); continue
+            if not (reach(float(s[0]), float(s[1])) and reach(float(e[0]), float(e[1])) and reach(float(c1[0]), float(c1[1]))):
+                no("reach"); continue
+            # pad lands on free table and its path touches no other object
+            if any(-cv2.pointPolygonTest(rc.reshape(-1, 1, 2), (float(s[0]), float(s[1])), True) < pad + DECLUSTER_LAND_CLEAR_MM * k for rc in rest_c):
+                no("no free landing spot"); continue
+            line_ = [s + (e - s) * t for t in np.linspace(0, 1, max(2, int(np.linalg.norm(e - s) / 2) + 1))]
+            if any(-cv2.pointPolygonTest(rc.reshape(-1, 1, 2), (float(q[0]), float(q[1])), True) < pad + 2 * k
+                   for rc in rest_c for q in line_):
+                no("pad path hits an object"); continue
+            # bins: pad start clear, object ends far from every bin and never comes nearer to a near bin
+            if bin_dist([s, e]) < pad + 15 * k or bin_dist(P1) < min(keep_px, bin_dist(P)):   # already nearer: never nearer
+                no("too near a bin"); continue
+            bd1 = [(-cv2.pointPolygonTest(bc, (float(c1[0]), float(c1[1])), True)) for bc in bin_c]
+            if any(b0 < near_px and b1 < b0 for b0, b1 in zip(bd0, bd1)):
+                no("toward a bin"); continue
+            # never shove the object INTO another one (it would push a second object: unpredictable)
+            bad, joins, g_new = False, False, 1e9
+            for g0, rc, out_ in zip(gap0, rest_c, outsider):
+                for t in (0.25, 0.5, 0.75, 1.0):
+                    g_t = poly_gap(P + t * L_px * d, rc)
+                    if g_t < 1.0 and g_t < g0 - 0.5:
+                        bad = True; break
+                if bad:
+                    break
+                g1_ = poly_gap(P1, rc)
+                g_new = min(g_new, g1_)
+                joins = joins or (out_ and g1_ < gap_px and g1_ < g0)
+            if bad:
+                no("pushes into another object"); continue
+            if joins:
+                no("would join another group"); continue      # breaking one cluster must not build the next one
+            g_mm = (g_new if g_new < 1e8 else 2 * gap_px) / k
+            if g_mm < min(gap_mm, min(gap0, default=1e9) / k + 8.0):
+                no("gap would not grow enough"); continue
+            align = float(np.dot(d, out_dir)) if out_dir is not None else 0.0
+            score = min(g_mm, 2 * gap_mm) + (50.0 if g_mm >= gap_mm else 0.0) + 15.0 * align
+            turn = float(np.degrees(np.arccos(np.clip(align, -1, 1)))) if out_dir is not None else None
+            out.append({"obj": o, "dir_px": d.tolist(), "start_px": s.tolist(), "end_px": e.tolist(), "obj_end_px": c1.tolist(),
+                        "push_mm": round(L_px / k, 1), "gap_after_mm": round(g_mm, 1), "turn_deg": None if turn is None else round(turn),
+                        "score": round(score, 1), "members": members, "back_px": back, "front_px": front})
+            done_th.add(th)
+    out.sort(key=lambda r: -r["score"])
+    best = []
+    for r in out:                         # diversity: at most 2 directions per object in the returned list
+        key = r["obj"].get("tid", id(r["obj"]))
+        if sum(1 for b in best if b["obj"].get("tid", id(b["obj"])) == key) >= 2:
+            continue
+        best.append(r)
+        if len(best) >= top:
+            break
+    return best

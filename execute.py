@@ -881,19 +881,24 @@ def straight_path(q, p1, step_mm=10.0, max_dev_mm=4.0):
 
 
 def retreat_from_bin(mv, calib, back_mm=150.0, step=lambda n: None):
-    """User 09:12 (right arm dragged the green bin AFTER the drop: the next job's fast joint move started from the
-    fully stretched pose and sagged over the bin): after the rise, pull the hand STRAIGHT back toward the base at the
-    same height (slow). If no straight retreat exists: shoulder up first (lifts the tip), never a sideways sweep."""
-    T = kin.fk(mv.q); p = T[:3, 3]; r = float(np.hypot(*p[:2]))
-    tgt = np.r_[p[:2] * max(REACH_MM[0] + 60.0, r - back_mm) / max(r, 1.0), p[2]]
-    path, frac = straight_path(mv.q, tgt)
-    if path:
-        step("straight back from the bin (high)"); mv.follow(np.array(path), peak_deg_s=25)
-    if frac < 0.5:
-        q_ = mv.q.copy(); q_[1] = max(q_[1] - 20.0, np.rad2deg(kin.LIMITS["shoulder_lift"][0]) + 2)
-        step("shoulder up (no straight retreat)"); mv.move(q_, settle_s=0.2)
-    print(f"  retreat from the bin: {frac * 100:.0f} % of {back_mm:.0f} mm straight back, tip now "
-          f"{np.hypot(*kin.fk_xyz(mv.q)[:2]):.0f} mm out, {kin.fk_xyz(mv.q)[2] - table_z(calib):.0f} mm high", flush=True)
+    """User 09:12/09:24 (right arm dragged the green bin after the drop, twice): the straight retreat at full reach let
+    the IK turn the gripper ~110 deg (tool tilted out -> pointing down) and the open jaws hooked the rim. Now: SHOULDER UP
+    only (the whole arm swings up and back in an arc, wrist and gripper keep their pose), slowly, and only if the tip
+    goes up along the whole move; then the normal path home / to the next object starts from high and close in."""
+    lim = np.rad2deg(kin.LIMITS["shoulder_lift"][0]) + 2
+    z0 = kin.fk_xyz(mv.q)[2]
+    for d in (30.0, 20.0, 12.0):
+        q_ = mv.q.copy(); q_[1] = max(q_[1] - d, lim)
+        zs = [kin.fk_xyz(mv.q + (q_ - mv.q) * t)[2] for t in np.linspace(0, 1, 11)]
+        if min(zs) >= z0 - 1.0:
+            cap_ = getattr(mv, "cap", None); mv.cap = 30.0
+            try:
+                step("shoulder up out of the bin area"); mv.move(q_, settle_s=0.2)
+            finally:
+                mv.cap = cap_
+            break
+    p = kin.fk_xyz(mv.q)
+    print(f"  retreat from the bin: shoulder up -> tip {np.hypot(*p[:2]):.0f} mm out, {p[2] - table_z(calib):.0f} mm high", flush=True)
 
 
 def rise_vertical(mv, calib, z_above_table, step_mm=10.0, step=lambda n: None):
@@ -907,7 +912,7 @@ def rise_vertical(mv, calib, z_above_table, step_mm=10.0, step=lambda n: None):
     q, path = mv.q.copy(), []
     for z in np.arange(p0[2] + step_mm, z_top + 0.1, step_mm):
         best = None
-        for blend in (0.0, 0.3, 0.6, 1.0):
+        for blend in (0.0,):                    # 09:24: never turn the gripper on the way up (jaws swung into the rim)
             ax = (1 - blend) * ax0 + blend * np.array([0, 0, -1.0]); ax /= np.linalg.norm(ax)
             q_n, e = kin.ik(np.r_[p0[:2], z], q, down=False, axis=ax)
             if e <= 4.0 and np.abs(q_n - q).max() < 15.0:
@@ -1181,6 +1186,71 @@ def nudge_object(mv, calib, obj_xy, to_xy, push_mm=40.0, step=lambda n: None):
     step("nudge: lift");  mv.follow(p3[1:], grip=GRIP_CLOSED + 2, peak_deg_s=20)
 
 
+# DECLUSTER PUSH (user 28 Nov 09:25, opt-in CHAND_DECLUSTER=1 in mission.py): a short, low, slow straight push with the
+# closed jaws to break a cluster apart. Tool vertical; comes STRAIGHT DOWN behind the object, pushes along one straight
+# line with the fingertips PUSH_LOW_MM over the table (never pressing on it), then goes STRAIGHT UP.
+PUSH_LOW_MM = 12.0          # fingertips above the table while pushing (user: 10-15 mm, not pressing)
+PUSH_HOVER_MM = 100.0       # tip height above the start point before the straight descent (objects are <= ~80 mm)
+PUSH_DEG_S = 15.0           # hard cap (fastest joint) on the descent / push lines, whatever the tune / env speeds say
+PUSH_LIFT_DEG_S = 25.0
+
+
+def plan_push(seed, calib, start_xy, end_xy, low_mm=PUSH_LOW_MM, hover_mm=PUSH_HOVER_MM):
+    """Joint paths for one push (pure: no motors). seed: joints to start the IK from (a grasp-like posture).
+    The wrist turns so the jaws close ACROSS the push (both closed fingers side by side = widest pusher face).
+    Returns dict(q_hi, down, push, lift, err_mm, start=[x,y,z], end=[x,y,z]); raises ValueError if a straight line
+    cannot be followed within 6 mm (same limit as nudge_object) or a point is outside REACH_MM."""
+    s, e = np.asarray(start_xy, float)[:2], np.asarray(end_xy, float)[:2]
+    for p_ in (s, e):
+        if not REACH_MM[0] <= np.hypot(*p_) <= REACH_MM[1]:
+            raise ValueError(f"push point at {np.hypot(*p_):.0f} mm, outside reach {REACH_MM}")
+    d = e - s; n = np.linalg.norm(d)
+    if n < 5:
+        raise ValueError("push too short")
+    d /= n
+    tz_s, tz_e = table_z(calib, s), table_z(calib, e)
+    down = np.array([0, 0, -1.0])
+    q0 = np.asarray(seed, float).copy()
+    q0[0] = -np.degrees(np.arctan2(s[1], s[0])) + (q0[0] + np.degrees(np.arctan2(*kin.fk_xyz(q0)[1::-1])))   # pan toward s
+    q0[4] = roll_for_close(q0, [-d[1], d[0]])
+    p_hi = np.r_[s, tz_s + hover_mm]; p_lo = np.r_[s, tz_s + low_mm]; p_end = np.r_[e, tz_e + low_mm]
+    q_hi, e0 = kin.ik(p_hi, q0, down=False, axis=down)
+    if e0 > 5:
+        raise ValueError(f"push start unreachable ({e0:.0f} mm)")
+    p1, e1 = line(p_hi, p_lo, q_hi, down, step_mm=6)
+    p2, e2 = line(p_lo, p_end, p1[-1], down, step_mm=4)
+    p3, e3 = line(p_end, np.r_[e, tz_e + hover_mm], p2[-1], down, step_mm=8)
+    err = max(e0, e1, e2, e3)
+    if max(e1, e2, e3) > 6:
+        raise ValueError(f"no straight push path (err {err:.0f} mm)")
+    zs = [kin.fk_xyz(q)[2] - table_z(calib, kin.fk_xyz(q)[:2]) for q in p2]
+    if min(zs) < low_mm - 4:
+        raise ValueError(f"push line dips to {min(zs):.0f} mm over the table")
+    return dict(q_hi=q_hi, down=p1, push=p2, lift=p3, err_mm=round(float(err), 1),
+                start=p_lo.round(1).tolist(), end=p_end.round(1).tolist())
+
+
+def push_object(mv, calib, plan, step=lambda n: None):
+    """Execute a plan_push() plan: high over the start (out of a bin area first if needed, transit_waypoint), straight
+    down, straight push, straight up. Lines are capped at PUSH_DEG_S; near-table sag bias limited like a grasp. The
+    guard (execute.Contact) stays active the whole time; the caller backs off on a Contact."""
+    g = GRIP_CLOSED + 2
+    q_tr = transit_waypoint(mv.q, {"calib": calib, "q_pre": plan["q_hi"]})
+    if q_tr is not None:
+        step("push: out of the bin area (high)"); mv.move(q_tr, grip=g)
+    step("push: above the start"); mv.move(plan["q_hi"], grip=g)
+    old_cap, old_lim = getattr(mv, "cap", None), getattr(mv, "bias_limit", MAX_BIAS)
+    try:
+        mv.bias_limit = MAX_BIAS_NEAR_TABLE
+        mv.cap = min(old_cap or 1e9, PUSH_DEG_S)
+        step("push: straight down"); mv.follow(plan["down"][1:], grip=g, peak_deg_s=12)
+        step("push: straight push"); mv.follow(plan["push"][1:], grip=g, peak_deg_s=10)
+        mv.cap = min(old_cap or 1e9, PUSH_LIFT_DEG_S)
+        step("push: straight up");   mv.follow(plan["lift"][1:], grip=g, peak_deg_s=20)
+    finally:
+        mv.cap, mv.bias_limit = old_cap, old_lim
+
+
 MAX_GRASPS = 4
 
 
@@ -1207,6 +1277,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     rk = plan.get("rock") or {}
     if rk.get("size") == "large":   # large objects touch at 23-30 % jaw: 31 % left ~2 mm slack -> a fingertip landed
         g_open = max(g_open, G1_OPEN_LARGE)   # ON the cube top and the close slid over it (24 Nov photos)
+    if rk.get("open_pct"):          # fixed-jaw grasp (user 09:24): come down wide
+        g_open = max(g_open, float(rk["open_pct"]))
     home = mv.q.copy() if end_pose is None or isinstance(end_pose, str) else np.asarray(end_pose, float)   # rest or scan pose
     out = {"aim": []}
     step("approach")
@@ -1336,6 +1408,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         still, pos, load, cur = mv.holding()             # still pushing back over the bin = it really got there
         out["at_drop"] = {"pos": round(pos, 1), "load": load, "cur": cur, "held": bool(still)}
         step("drop");   mv.gripper(g_open, wait=0.5)
+        if BIN_REACH:                                    # user 09:24: the OPEN jaws hooked the green bin's rim on the way
+            mv.gripper(g["close_cmd"] + 6, wait=0.4)     # out -> jaws closed again before any motion
         if "above_bin" in plan:
             if BIN_REACH:                                # user 08:55: after the drop STRAIGHT UP along z, nothing sideways
                 z0_ = kin.fk_xyz(mv.q)[2]
@@ -1574,3 +1648,30 @@ class Vision:
             h = {"held": grip_says_held, "p": -1, "src": f"servo only ({e})"}
         self.on_look({"held": h})
         return h
+
+
+# ---------------------------------------------------------------- HOME both arms (launcher.py STOP / HOME ARMS)
+def home_both(arms=("left", "right")):
+    """28 Nov: a cancelled ROS round left both arms mid-air with torque on. Same routine that brought them home that
+    day: connect each selected follower, smooth servos, lift-first safe fold to the rest pose, disconnect.
+    Run with CHAND_HOME_LIFT_FIRST=1 CHAND_GUARD=on and NO other process on the arm ports (launcher.py checks).
+    On an error the arm is NOT disconnected (disconnect drops torque -> a mid-air arm would fall): it holds its pose."""
+    import two_arm                       # two_arm imports execute: keep this import lazy
+    if not HOME_LIFT_FIRST:
+        print("home: CHAND_HOME_LIFT_FIRST is not 1 -> no straight-up first (launcher sets it)", flush=True)
+    rest = np.array(_json.loads(_Path(__file__).with_name("skill.json").read_text())["rest_q_deg"], float)
+    for arm in arms:
+        port = two_arm.PORTS[arm][0]
+        if not _Path(port).exists():
+            print(f"home: {arm} arm skipped ({port} missing)", flush=True)
+            continue
+        print(f"home: {arm} arm ...", flush=True)
+        f = two_arm.connect(arm)
+        smooth_servos(f)
+        mv = Mover(f, None, name=arm)
+        target = rest.copy()
+        if arm == "left":
+            target[0], target[4] = -21.2, -85.7
+        go_home_safe(mv, target, two_arm.calib(arm), step=lambda n: print(f"  {arm}: {n}", flush=True))
+        f.disconnect()
+        print(f"home: {arm} arm at rest", flush=True)

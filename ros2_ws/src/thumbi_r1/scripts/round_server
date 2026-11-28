@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """ROS action adapter for the separate Python 3.12 robot worker (it owns cameras, CUDA models and the arm bus).
 
-  action  /thumbi/run_round            RunRound (one goal at a time)
+  action  /thumbi/run_round            RunRound (one goal at a time; Game 1 round = env CHAND_ROUND 1|2|3, default 1)
   service /thumbi/start                std_srvs/Trigger: GO after a wait_for_start warm-up (round clock starts)
   service /thumbi/pause                std_srvs/SetBool: true = hold motion, false = resume
   topic   /thumbi/scene                std_msgs/String JSON (sensor-data QoS)
@@ -122,7 +122,14 @@ class RoundServer(Node):
             env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", CHAND_ROS_R1="1",
                        CHAND_NEAR_DROP=env.get("CHAND_NEAR_DROP", "0") if env.get("CHAND_BIN_FALLBACK") == "1" else "0",   # tests
                        CHAND_COMPETITION="1", CHAND_GUARD="on", CHAND_ROS_STDIN="1")
-            args = [str(python), "-B", "-u", "mission.py", "--g1", "--round", "1",
+            # launcher.py 28 Nov: the round comes from the launch environment (CHAND_ROUND, default 1). Rounds 2/3
+            # (shape -> bin, 3 = moving bins) need the VLM shapes, which mission.py only allows with CHAND_ROS_SHAPE_VLM=1.
+            rnd = (env.get("CHAND_ROUND") or "1").strip()
+            if rnd not in ("1", "2", "3"):
+                raise ValueError(f"CHAND_ROUND must be 1, 2 or 3 (got {rnd!r})")
+            if rnd != "1":
+                env["CHAND_ROS_SHAPE_VLM"] = "1"
+            args = [str(python), "-B", "-u", "mission.py", "--g1", "--round", rnd,
                     "--no-viz", "--offline", "--max-s", str(req.timeout_seconds)]
             if self.get_parameter("arms").value != "both":       # test matrix 28 Nov: arms:=both drives both followers
                 args.append("--one-arm")
@@ -152,7 +159,7 @@ class RoundServer(Node):
                 reader.start()
                 stopping = False
                 ready_t = None
-                goal.publish_feedback(RunRound.Feedback(phase="warming", detail="loading models, cameras, arm"))
+                goal.publish_feedback(RunRound.Feedback(phase="warming", detail=f"round {rnd}: loading models, cameras, arm"))
                 while True:
                     timed_out = (ready_t is not None and not self.started and req.wait_for_start
                                  and time.time() - ready_t > self.get_parameter("ready_timeout_s").value)
