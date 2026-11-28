@@ -1689,6 +1689,12 @@ def g1_main():
                                   pos=pos, load=load, current=current)
                         zone_ = grasp_zone(wrist, o["colour"], evidence_dir / "pre_release_zone.jpg")
                         rec["release_wrist"] = zone_
+                        if not held and (TRY_CLOSE or BIN_FALLBACK) and np.isfinite([pos, load, current]).all():
+                            # 6C 07:13: the force sensor says EMPTY over the bin = nothing to drop -> an ordinary miss
+                            # (the round goes on); a faulty reading still stops for the operator below
+                            print(f"  [{a}] force sensor: gripper EMPTY at the bin -> normal drop motion, counted as a miss", flush=True)
+                            rec["empty_at_bin"] = True
+                            return                            # no release-pixel -> no delivery verification -> not ok
                         if not held or not np.isfinite([pos, load, current]).all() or current < 0:
                             raise ros.DeliveryFault("held object cannot be verified in the release view")
                         if not zone_.get("ok") or "e" not in zone_:     # force sensor says held; the wrist view is
