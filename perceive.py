@@ -1126,6 +1126,41 @@ def grasp_zone(img, colour, save=None):
     return r
 
 
+def held_colour(img, chroma_min=22.0):
+    """User 28 Nov 11:40 (red dropped in the blue bin: the jaws had grabbed a red NEIGHBOUR): colour of what sits
+    BETWEEN the grips, per-pixel LAB hue vote over colourful pixels, grips cut out. Checked on today's 12 pre-release
+    wrist photos: both wrong-object cases read red, correct grasps read their colour; dim/unclear -> colour None.
+    Returns {colour|None, share, counts}."""
+    fing, pm = wrist_fingers(img)
+    if fing is None:
+        return {"colour": None, "why": "grips not visible"}
+    a, b = np.asarray(fing[0], float), np.asarray(fing[1], float); gap = float(np.linalg.norm(b - a))
+    lat = (b - a) / gap; fwd = np.array([-lat[1], lat[0]])
+    if fwd[1] > 0:
+        fwd = -fwd                                      # towards the fingertips (up in the wrist image)
+    a2, b2 = a + lat * 0.12 * gap, b - lat * 0.12 * gap
+    poly = np.array([a2 - fwd * 0.25 * gap, b2 - fwd * 0.25 * gap, b2 + fwd * 0.45 * gap, a2 + fwd * 0.45 * gap], np.int32)
+    roi = np.zeros(img.shape[:2], np.uint8); cv2.fillPoly(roi, [poly], 1)
+    roi = (roi > 0) & ~(cv2.dilate((pm > 0).astype(np.uint8), np.ones((21, 21), np.uint8)) > 0)
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    A, B = lab[..., 1] - 128, lab[..., 2] - 128
+    sel = roi & (np.hypot(A, B) > chroma_min) & (lab[..., 0] > 15)
+    ang = np.degrees(np.arctan2(B[sel], A[sel])) % 360
+    cnt = {}
+    for c, h in G1_BIN_HUE_DEG.items():
+        d = np.minimum(np.abs(ang - h), 360 - np.abs(ang - h)); cnt[c] = int((d < 35).sum())
+    n = int(roi.sum()); c = max(cnt, key=cnt.get); share = cnt[c] / max(1, n)
+    return {"colour": c if share >= 0.12 else None, "share": round(share, 2), "counts": cnt}
+
+
+def held_colour_wrong(hc, expected):
+    """A CLEAR mismatch only: another colour fills >= 25 % of the jaw area and the expected colour is < 1/4 of it."""
+    c = hc.get("colour")
+    if c is None or c == expected or not hc.get("counts"):
+        return None
+    return c if hc["share"] >= 0.25 and hc["counts"].get(expected, 0) < 0.25 * hc["counts"][c] else None
+
+
 def fixed_jaw_gap(img, colour, moving_right=True, obj_w_mm=30.0, save=None):
     """FIXED-JAW GRASP (user 28 Nov 08:40): the fixed finger goes right next to the object's body and the moving finger
     closes it against the fixed one. At the grasp height (tips beside the object) measure, across the jaws, the gap

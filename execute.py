@@ -894,7 +894,7 @@ CARRY_DEG_S_SLOW = 15.0
 TRAVEL_CLIP_DEG = SPEED_LEVELS[SPEED_LEVEL][3]
 CARRY_CLIP_DEG = min(TRAVEL_CLIP_DEG, 10.0)    # holding an object: never more than 10 deg/tick
 BASE_CLIP_DEG = 5.0                            # two_arm.MAX_REL: grasp, drop, near-table, nudge/push, everything else
-ARRIVE_TOL_DEG, ARRIVE_MAX_S = 3.0, 3.0
+ARRIVE_TOL_DEG, ARRIVE_MAX_S = 3.0, 1.0      # 11:09: 3 s waits often ended 10 deg off anyway (sag) -> 1 s
 CARRY_DEG_S = SPEED_LEVELS[SPEED_LEVEL][2]         # carry speed with an object (~60 % of the 25 deg/s line speed; was the 40 deg/s big-move speed)
 LARGE_CLEAR_MM = 30.0      # extra carry height for large objects (a 45 mm cube hangs ~40 mm below the tip)
 
@@ -1062,6 +1062,41 @@ def transit_waypoint(q_now, plan):
     p = kin.fk_xyz(q_pre).copy(); p[2] = max(tz + G1_TRANSIT_MM, p[2])
     q, e = _ik_any(p, q_pre, [kin.fk(q_pre)[:3, 2], np.array([0, 0, -1.0])])
     return None if e > 8 else q
+
+
+APPROACH_HIGH = os.environ.get("CHAND_APPROACH_HIGH") == "1"
+
+
+def approach_high(q_now, plan):
+    """User 28 Nov 11:40 (a direct joint move from rest to the pre-grasp pose swept low and dragged a red neighbour into
+    the jaws -> red in the blue bin): straight UP to transit height if low, across HIGH to above the pre-grasp pose,
+    then STRAIGHT DOWN (same tool axis) to it. None = cannot plan it -> the old approach."""
+    try:
+        tz = table_z(plan["calib"])
+    except Exception:
+        return None
+    q_pre = np.asarray(plan["q_pre"], float); T_pre = kin.fk(q_pre); p_pre = T_pre[:3, 3]
+    down = None
+    for h_ in (G1_TRANSIT_MM, 140.0, 120.0):           # tallest object 80 mm: >= 120 clears every neighbour
+        H = tz + h_
+        if p_pre[2] >= H - 10:
+            return None                               # the pre-grasp pose is already high
+        d_, e_d = line(np.r_[p_pre[:2], H], p_pre, q_pre, T_pre[:3, 2], step_mm=10, backwards=True)
+        if e_d <= 6 and len(d_) >= 2:
+            down = d_; break
+    if down is None:
+        return None
+    q_hi = np.asarray(down[0], float)
+    lift, q_from = None, np.asarray(q_now, float)
+    T_now = kin.fk(q_from); p_now = T_now[:3, 3]
+    if p_now[2] < H - 20:
+        lift_, e_l = line(p_now, np.r_[p_now[:2], H], q_from, T_now[:3, 2], step_mm=10)
+        if e_l <= 6 and len(lift_) > 1:
+            lift, q_from = lift_, np.asarray(lift_[-1], float)
+    zs = [kin.fk_xyz(q_from + (q_hi - q_from) * t)[2] for t in np.linspace(0, 1, 15)]
+    if min(zs) < tz + 90:                              # the high joint move itself would dip toward the objects
+        return None
+    return {"lift": lift, "q_hi": q_hi, "down": down}
 
 
 HOME_CLEAR_MM = 160.0     # tip height above the table before folding home (tallest object 80 mm, bin rims 100 mm)
@@ -1353,10 +1388,20 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     home = mv.q.copy() if end_pose is None or isinstance(end_pose, str) else np.asarray(end_pose, float)   # rest or scan pose
     out = {"aim": []}
     step("approach")
-    q_tr = transit_waypoint(mv.q, plan)
-    if q_tr is not None:
-        mv.move(q_tr, grip=g_open)                   # leave the bin area high first (see transit_waypoint)
-    mv.move(plan["q_pre"], grip=g_open)
+    hp_ = approach_high(mv.q, plan) if APPROACH_HIGH else None
+    if hp_ is not None:                              # up, across high, straight down (no low sweep through objects)
+        if hp_["lift"] is not None:
+            mv.follow(hp_["lift"][1:], grip=g_open, peak_deg_s=25)
+        mv.move(hp_["q_hi"], grip=g_open)
+        step("approach: straight down"); mv.follow(hp_["down"][1:], grip=g_open, peak_deg_s=30)
+        mv.move(plan["q_pre"], grip=g_open, settle_s=0.4)
+    else:
+        if APPROACH_HIGH:
+            print("  approach: no high up-across-down path -> direct move", flush=True)
+        q_tr = transit_waypoint(mv.q, plan)
+        if q_tr is not None:
+            mv.move(q_tr, grip=g_open)                   # leave the bin area high first (see transit_waypoint)
+        mv.move(plan["q_pre"], grip=g_open)
     # (the wrist-camera jacobian self-calibration is no longer needed: depth/side come from Jev's 'where' choice)
     mv.bias_limit = MAX_BIAS_NEAR_TABLE              # near the table: never wind up into it
     step("descend");  mv.follow(plan["descend"][1:], grip=g_open, peak_deg_s=25); mv.move(plan["q_grasp"], grip=g_open, settle_s=1.2)

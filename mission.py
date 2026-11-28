@@ -524,6 +524,14 @@ SPEED_RAMP = __import__("os").environ.get("CHAND_SPEED_RAMP") == "1"      # user
 SPEED_START, SPEED_STEP_UP, SPEED_STEP_DOWN, SPEED_MAX = 60.0, 20.0, 30.0, 150.0   # carried delivery, -30 on a carry loss
 if execute.FAST_TRAVEL:                                                 # user 28 Nov: launcher speed level (execute.SPEED_LEVELS)
     SPEED_START, SPEED_MAX = execute.SPEED_LEVELS[execute.SPEED_LEVEL][:2]   # ramp floor = start, +20 per delivery
+# 28 Nov 11:40 cleanup (4 audits of the 10:35-11:09 runs; user chose: golden grasp + fixes, keep the 10:55 depth).
+_E = __import__("os").environ.get
+NO_MEMORY_SHIFT = _E("CHAND_NO_MEMORY_SHIFT") == "1"   # learned grasp shifts (12-24 mm, old camera/arm) -> 0
+SAFE_CENTRE = _E("CHAND_SAFE_CENTRE") == "1"           # wrist photo only once the arm stopped; <= 12 mm; must converge
+ROS_LADDER = _E("CHAND_ROS_LADDER") == "1"             # golden in-place retry (58 %) also in ROS mode
+HELD_COLOUR = _E("CHAND_HELD_COLOUR") == "1"           # after the lift: colour between the jaws must match
+NO_BLIND_DROP = _E("CHAND_NO_BLIND_DROP") == "1"       # a bin not seen at the job start = no job (no last-seen position)
+INDEPENDENT = _E("CHAND_INDEPENDENT") == "1"           # arms never wait for each other; handovers = normal jobs
 BIN_FALLBACK = __import__("os").environ.get("CHAND_BIN_FALLBACK") == "1"   # user 06:50: bin not seen -> drop at its
 BIN_MEM = {}                                                            # last-seen position, never freeze
 FRONT_FIRST = __import__("os").environ.get("CHAND_FRONT_FIRST") == "1"   # user 06:45: nearest-to-the-arm objects first
@@ -1078,6 +1086,8 @@ def g1_main():
         offset across the jaws for the n-th retry on this object (a missed side grasp = the object sat under one finger:
         try 12 mm to one side, then the other, then 24). A binned grasp stores its shift -> later grasps start there."""
         rt, _ = execute.memory_get(o.get("shape") or "_other", arm=a)
+        if NO_MEMORY_SHIFT:
+            rt = (0.0, 0.0)
         n = info["failed"].get(o["tid"], 0)
         return (float(rt[0]), float(rt[1]) + SEARCH_TANG_MM[min(n, len(SEARCH_TANG_MM) - 1)])
 
@@ -1486,8 +1496,9 @@ def g1_main():
             if any(k[0] == a and k[1] == o["tid"] and v[0] is None for k, v in plans.items() if
                    k[2:4] == (round(o["u"] / 4), round(o["v"] / 4))):
                 continue                                 # this arm can't do it from here (planner said so)
-            if ros_round and time.time() - o.get("seen", 0) > 1.5:
-                continue
+            if ros_round and (time.time() - o.get("seen", 0) > 1.5 if not INDEPENDENT else
+                              o.get("seen", 0) < getattr(world, "frame_t", 0) - 0.1 or time.time() - getattr(world, "frame_t", 0) > 5.0):
+                continue                                 # INDEPENDENT: 'not in the LATEST look' (a look takes ~2.6 s)
             if _dest(o, rnd) in arms[a]["bad_bins"]:
                 continue                                 # this arm found that bin out of its reach this round
             b = bins.get(_dest(o, rnd))
@@ -1519,7 +1530,9 @@ def g1_main():
                     if hp is None:
                         continue                               # no free spot: the other arm reaches over for it
                     bp, handoff = hp, True
-                if (handoff or cross) and not (arms[b_arm]["job"] is None and arms[b_arm]["at_rest"]):
+                if INDEPENDENT and cross:
+                    continue                                   # never reach across: the band / handover rules cover it
+                if not INDEPENDENT and (handoff or cross) and not (arms[b_arm]["job"] is None and arms[b_arm]["at_rest"]):
                     # live 14 (user): both arms must work in parallel -> a handover is only asked for once this arm
                     # has nothing on its own side left (decided after the loop)
                     t_req = info["assist_since"].setdefault(o["tid"], time.time())
@@ -1570,7 +1583,7 @@ def g1_main():
                 info["idle_tally_t"][a] = time.time()
                 own_ = [o_ for o_ in objs if side(a, o_["u"], o_["v"]) >= 0]
                 why_ = {"own side": len(own_), "not eligible (tries/no bin)": sum(not eligible(o_, allow_hard) for o_ in own_),
-                        "stale view >1.5 s": sum(ros_round and time.time() - o_.get("seen", 0) > 1.5 for o_ in own_),
+                        "stale view": sum(ros_round and (time.time() - o_.get("seen", 0) > 1.5 if not INDEPENDENT else o_.get("seen", 0) < getattr(world, "frame_t", 0) - 0.1) for o_ in own_),
                         "bad bins": sorted(arms[a]["bad_bins"]), "plans pending": sum(1 for k_ in plan_futs if k_[0] == a),
                         "planned ok": sum(1 for k_, v_ in plans.items() if k_[0] == a and v_[0] is not None),
                         "claimed by other": len(other)}
@@ -1610,7 +1623,7 @@ def g1_main():
         mv = arms[a]["mv"]
         dest = _dest(o, rnd)
         giving = info["handoff"].get((a, o["tid"])) is not None or info["cross"].get((a, o["tid"]), False)
-        if giving:
+        if giving and not INDEPENDENT:
             info["assist"] = a; info["assist_req"] = None
         zone_pts = [(o["u"], o["v"]), bp]
         zone = needs_zone(a, zone_pts)
@@ -1695,6 +1708,8 @@ def g1_main():
                     initial_bin_frame = cam.fresh("top", settle_frames=0)
                     cv2.imwrite(str(evidence_dir / "before.jpg"), initial_bin_frame)
                     bin_before = perceive.detect_bins(initial_bin_frame).get(dest)
+                    if bin_before is None and NO_BLIND_DROP:
+                        raise ValueError("destination bin not seen at the job start (no blind drops)")
                     if bin_before is None and BIN_FALLBACK and dest in BIN_MEM:
                         bin_before = BIN_MEM[dest]
                         print(f"  [{a}] {dest} bin not seen now -> using its last-seen position", flush=True)
@@ -1893,6 +1908,18 @@ def g1_main():
                                     tool_z = kin.fk(plan["q_grasp"])[:3, 2]
                                     if tool_z[2] > -np.cos(np.radians(TOP_TILT_DEG)):
                                         raise _JobAbort(f"grasp zone: top approach tilt exceeds {TOP_TILT_DEG:.0f} degrees")
+                        if name == "carry" and HELD_COLOUR and not DRY:
+                            try:
+                                img_h = cam.fresh(f"{a}_wrist", settle_frames=1)
+                                hc_ = perceive.held_colour(img_h); rec["held_colour"] = hc_
+                                wrong_ = perceive.held_colour_wrong(hc_, o["colour"])
+                                cv2.imwrite(str(HERE / "logs" / "grasp_frames" / f"{time.strftime('%H%M%S')}_{a}_{o['id']}_held.jpg"), img_h)
+                                print(f"  [{a}] held colour: {hc_.get('colour')} (share {hc_.get('share')}, want {o['colour']})"
+                                      + (f" -> WRONG OBJECT ({wrong_})" if wrong_ else ""), flush=True)
+                                if wrong_:
+                                    reroute_colour(wrong_)
+                            except Exception as e_:
+                                print(f"  [{a}] held-colour check failed: {e_}", flush=True)
                         if name == "carry":
                             new = shape_check("carry", 2.0)
                             if new is not None:
@@ -1921,7 +1948,10 @@ def g1_main():
                                     print(f"  [{a}] wrist: moving grip = {'right' if dmv[1] >= dmv[0] else 'left'} in the image ({np.round(dmv, 1).tolist()} px)", flush=True)
                             sgn = arms[a].get("finger_sign") or 1.0
                             fj_pre = None
+                            plan_c0, prev_e = dict(plan), None       # SAFE_CENTRE: undo a correction that did not help
                             for it in range(4 if FIXED_JAW else 3):
+                                if SAFE_CENTRE:
+                                    mv.wait_arrival(tol=1.5, max_s=2.0)   # 11:09: photos were taken 5-74 deg mid-move
                                 img_w = cam.fresh(f"{a}_wrist", settle_frames=2)
                                 fg, pm = perceive.wrist_fingers(img_w)
                                 if fg is None:
@@ -1933,6 +1963,15 @@ def g1_main():
                                 e_mm = ob["e_px"] * mmpp
                                 log.append({"it": it, "e_px": round(ob["e_px"]), "e_mm": round(e_mm, 1), "mm_per_px": round(mmpp, 3)})
                                 print(f"  [{a}] wrist centring {it}: object {e_mm:+.1f} mm across the jaws", flush=True)
+                                if SAFE_CENTRE and prev_e is not None and abs(e_mm) >= 4.0 and abs(e_mm) > 0.5 * abs(prev_e):
+                                    # the reading did not halve after moving by it = it measures something else (a
+                                    # neighbour, a grip shadow): go back to the uncorrected top-camera aim
+                                    log.append({"it": it, "note": "not converging -> back to the top-camera aim"})
+                                    print(f"  [{a}] wrist centring not converging ({prev_e:+.1f} -> {e_mm:+.1f} mm) -> back to the top-camera aim", flush=True)
+                                    plan.clear(); plan.update(plan_c0); total = np.zeros(2)
+                                    mv.move(plan["q_pre"], grip=g_o, settle_s=0.4)
+                                    break
+                                prev_e = e_mm
                                 xh = kin.fk(mv.q)[:3, 0][:2]; xh = xh / max(1e-6, np.linalg.norm(xh))
                                 if abs(e_mm) < 4.0 or it == 3:
                                     # user 08:55 FIXED JAW: centred -> one shift so the FIXED pad sits FIXED_JAW_DESC_MM from
@@ -1956,8 +1995,8 @@ def g1_main():
                                     print(f"  [{a}] fixed jaw: shift {g_pre - FIXED_JAW_DESC_MM:.1f} mm before the descent", flush=True)
                                 else:
                                     d = -sgn * e_mm * xh               # image-right grip = moving finger = tool -x
-                                if np.linalg.norm(total + d) > 40.0:
-                                    log.append({"it": it, "note": "correction > 40 mm, stop"}); break
+                                if np.linalg.norm(total + d) > (12.0 if SAFE_CENTRE else 40.0):
+                                    log.append({"it": it, "note": "correction too large, stop"}); break
                                 sh = np.asarray(plan.get("shift") or (0.0, 0.0), float) + d
                                 # re-plan the SAME grasp the hand is lined up for (plan['rock']): the job's fresh look can
                                 # carry another predicted angle -> a 22-95 deg wrist spin at the object (24 Nov)
@@ -2025,6 +2064,25 @@ def g1_main():
                         plan.update(execute.plan_bin_carry(cal[a], (x, y), q_now, drop_h=PLACE_H_MM.get(o["size"], 30.0), extra_clear=ex_))
                         rec.update(returned=new); res_flags["returned"] = True
                         print(f"  [{a}] {o['id']} is a {new}: its bin is not on this side -> putting it back down", flush=True)
+                    def reroute_colour(c):
+                        """Holding a WRONG-COLOUR object (a neighbour got into the jaws): its own bin if that bin is on
+                        this arm's side and was seen, else put it back down where it was grasped."""
+                        b = world.snapshot()[1].get(c)
+                        q_now = mv.q.copy(); ex_ = execute.LARGE_CLEAR_MM if o["size"] == "large" else 0.0
+                        if rnd == 1 and b is not None and side(a, b["u"], b["v"]) >= 0 and c not in arms[a]["bad_bins"]:
+                            bp2 = _bin_point(b, base_px[a], lambda u, v: np.hypot(*to_mm(a, u, v, BIN_PX_Z_MM)))
+                            bx2, by2 = drop_target(a, c, *to_mm(a, *bp2, BIN_PX_Z_MM), rock)
+                            try:
+                                plan.update(execute.plan_near_drop(cal[a], (bx2, by2), q_now, drop_h=rock.get("drop_h_mm"), extra_clear=ex_),
+                                            bin_xy=[bx2, by2])
+                                rec.update(bin=c, rerouted_colour=c)
+                                print(f"  [{a}] WRONG OBJECT is {c} -> its own {c} bin (this side)", flush=True)
+                                return
+                            except ValueError as e_:
+                                print(f"  [{a}] {c} bin not reachable ({e_}) -> putting it back", flush=True)
+                        plan.update(execute.plan_bin_carry(cal[a], (x, y), q_now, drop_h=PLACE_H_MM.get(o["size"], 30.0), extra_clear=ex_))
+                        rec.update(returned=f"wrong colour {c}"); res_flags["returned"] = True
+                        print(f"  [{a}] WRONG OBJECT ({c}): putting it back down", flush=True)
                     def rebin(p):
                         if rnd != 3: return None                 # bins only move in Round 3
                         _, bins = world.snapshot(); b = bins.get(dest)
@@ -2085,7 +2143,7 @@ def g1_main():
 
                     plan = dict(plan)                     # reroute() edits the carry in place: never touch the cached plan
                     res = execute.pick_place(mv, plan, sk, step, vis=None, end_pose="stay",
-                                             rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round else "g1")
+                                             rebin=None if rock.get("handoff") else rebin, ladder=False if ros_round and not ROS_LADDER else "g1")
                     if BIN_FALLBACK and res.get("held"):        # user 07:15: did it REALLY leave the jaws? (wrist camera)
                         try:
                             zw_ = grasp_zone(cam.fresh(f"{a}_wrist", settle_frames=1), o.get("colour"),
@@ -2105,6 +2163,11 @@ def g1_main():
                             after_objects = ros.bin_objects(frame, ros.interior_mask(frame, after), o["colour"])   # R2/3: object colour != bin
                             rec["delivery_verified"] = ros.new_bin_object(before_objects, after_objects, rec["release_pixel"],
                                                                           window=70 if BIN_FALLBACK else 36)   # 6C: cube slid ~70 px in the bin
+                if INDEPENDENT and zone and not DRY and needs_zone(a, [tuple(tip_px(a))]):
+                    # the other arm may enter the middle band as soon as ZONE is free -> leave it first
+                    arms[a]["status"] = "leaving the shared middle area"; mv.cap = None
+                    execute.go_home_safe(mv, arms[a]["rest"], cal[a], step=lambda n: arms[a].update(status=n), park=True)
+                    arms[a]["at_rest"] = True
             finally:
                 if zone: ZONE.release()
             ok = bool(res.get("held")) and (res.get("at_drop") or {}).get("held", False)
