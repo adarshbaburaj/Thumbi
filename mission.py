@@ -2007,6 +2007,8 @@ def g1_main():
                                     log.append({"it": it, "note": "object not seen"}); break
                                 mmpp = float(np.clip(OBJ_W_MM.get(o["size"], 30.0) / max(ob["w_px"], 1.0), 0.05, 0.6))
                                 e_mm = ob["e_px"] * mmpp
+                                # 12:55: target = object FIXED_SHIFT_MM toward the moving grip (fixed finger that much out)
+                                e_mm -= sgn * execute.FIXED_SHIFT_MM
                                 log.append({"it": it, "e_px": round(ob["e_px"]), "e_mm": round(e_mm, 1), "mm_per_px": round(mmpp, 3)})
                                 print(f"  [{a}] wrist centring {it}: object {e_mm:+.1f} mm across the jaws", flush=True)
                                 if SAFE_CENTRE and prev_e is not None and abs(e_mm) >= 4.0 and abs(e_mm) > 0.5 * abs(prev_e):

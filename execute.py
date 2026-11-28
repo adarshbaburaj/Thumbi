@@ -726,6 +726,11 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         # when the wrist turns, shift the tip so the object stays centred between the jaws.
         h = float(rock.get("width_mm", 30.0)) / 2
         off = off + h * (kin.fk(seed)[:3, 0] - kin.fk(q_demo)[:3, 0])
+        if FIXED_SHIFT_MM:                             # user 12:55: the fixed finger landed on the object -> move it out
+            xh_ = kin.fk(seed)[:3, 0].copy(); xh_[2] = 0.0; xh_ /= max(1e-6, np.linalg.norm(xh_))
+            d0_ = float(off[:2] @ xh_[:2])            # fixed finger's distance from the object centre now (12-23 mm seen)
+            sh_ = min(25.0, max(FIXED_SHIFT_MM, h + FIXED_SHIFT_MM - d0_))   # >= 5 mm out AND >= 5 mm past the edge
+            off = off + sh_ * xh_                      # tool +x = the fixed finger's side (away from the object centre)
         tip = np.array([x, y, rock_top_z(calib, (x, y))]) + off + [0, 0, dz]
     if rock.get("approach_tilt_deg") is not None:
         # LOW SIDE GRASP (user 2026-11-22: "from down, like a parallel gripper"): tool almost flat, coming outward from
@@ -755,6 +760,15 @@ def plan_pick(rock, skill, calib, shift=(0.0, 0.0), tilt_min=0.0, dz=0.0, bin_xy
         if rock.get("close_dir_mm") is not None:            # re-pick the roll for THIS tool axis, then re-solve
             seed2 = q_grasp.copy(); seed2[4] = roll_for_close(q_grasp, rock["close_dir_mm"], rock.get("fixed_toward_mm"))
             q_grasp, e1 = kin.ik(tip, seed2, down=False, axis=axis)
+            if FIXED_SHIFT_MM:                          # 12:55: fixed finger >= FIXED_SHIFT_MM past the object's edge,
+                for _ in range(3):                      # measured with the FINAL wrist roll / tool axis
+                    T_ = kin.fk(q_grasp); xh_ = T_[:3, 0].copy(); xh_[2] = 0.0; xh_ /= max(1e-6, np.linalg.norm(xh_))
+                    d_ = float((T_[:2, 3] - np.array([x, y])) @ xh_[:2])
+                    need_ = float(rock.get("width_mm", 30.0)) / 2 + FIXED_SHIFT_MM - d_
+                    if need_ <= 0.5 or need_ > 25.0:
+                        break
+                    tip = tip + need_ * xh_
+                    q_grasp, e1 = kin.ik(tip, q_grasp, down=False, axis=axis)
         # straight lines in space (joint interpolation near the base swings the tip in an arc):
         # IK every ~8 mm, each seeded from the previous point, refused if the posture jumps
         descend, e2 = line(tip - APPROACH_MM * axis, tip, q_grasp, axis, backwards=True)
@@ -802,6 +816,7 @@ G1_DROP_INTO_MM = 65.0     # release tip height above the table, INSIDE the bin 
 G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
 LOW_GRASP_H_MM = {"small": 4.0, "large": 11.0}   # user 11:50: 3.5 mm deeper again (10:55: 7.5 / 14.5, before 11 / 18)   # low side grasp: fingertip height = about the object's middle
 LOW_DEEP_MM = 6.0                                  # fingertips this far past the object centre (object deep in the jaws)
+FIXED_SHIFT_MM = float(os.environ.get("CHAND_FIXED_SHIFT_MM") or 0.0)   # user 12:55: fixed finger 4-5 mm further to the side
 G1_OPEN_LARGE = float(os.environ.get("CHAND_OPEN_LARGE") or 45.0)   # 12:45: a finger sat ON a large dodecahedron's edge at 45 -> profile 55
                          # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
 G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
