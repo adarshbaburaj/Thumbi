@@ -1848,6 +1848,15 @@ def g1_main():
                                 print("  grasp photo failed:", e_, flush=True)
                             if ros_round and w_img is None:
                                 raise _JobAbort("grasp zone: wrist frame unavailable")
+                        if name == "lift" and execute.CONTACT_LOG and not DRY:   # 13:15 user: the moment of CONTACT (jaws closed,
+                            try:                                                    # still at grasp height, before the lift)
+                                gdir = HERE / "logs" / "grasp_frames"; gdir.mkdir(parents=True, exist_ok=True)
+                                tag = f"{time.strftime('%H%M%S')}_{a}_{o['id']}_try{info['failed'].get(o['tid'], 0) + 1}"
+                                cv2.imwrite(str(gdir / f"{tag}_closed_wrist.jpg"), cam.fresh(f"{a}_wrist", settle_frames=1))
+                                cv2.imwrite(str(gdir / f"{tag}_closed_top.jpg"), cam.fresh("top", settle_frames=0))
+                                rec["contact_frame"] = tag; rec["contact_joints_deg"] = mv.read().tolist()
+                            except Exception as e_:
+                                print("  contact photo failed:", e_, flush=True)
                             if GRASP_ZONE and w_img is not None:
                                 z_ = grasp_zone(w_img, o.get("colour"), gdir / f"{tag}_zone.jpg")
                                 rec.setdefault("zone", []).append(z_)

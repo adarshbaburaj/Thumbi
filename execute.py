@@ -1383,6 +1383,7 @@ def push_object(mv, calib, plan, step=lambda n: None):
 
 
 MAX_GRASPS = 4
+CONTACT_LOG = __import__("os").environ.get("CHAND_CONTACT_LOG", "1") != "0"   # 13:15 user: see what happens AT contact (grip trace per close)
 
 
 def _add_shift(plan, dp):
@@ -1442,7 +1443,8 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
     def close(label):
         step(f"close: {label}")
         ff = mv.grasp_ff(GRIP_CLOSED)
-        out["grasps"].append({kk: ff[kk] for kk in ("contact", "held", "pos", "load")} | {"how": label, "shift": plan.get("shift")})
+        out["grasps"].append({kk: ff[kk] for kk in ("contact", "held", "pos", "load")} | {"how": label, "shift": plan.get("shift")}
+                             | ({"cur": ff.get("cur"), "force": ff.get("force"), "trace": ff.get("trace", [])[::2]} if CONTACT_LOG else {}))
         viz.text(f"grasp '{label}': contact {ff['contact']} -> {'FEELS OBJECT' if ff['held'] else 'closed on air'}", "INFO" if ff["held"] else "WARN")
         print(f"  grasp '{label}': contact {ff['contact']} pos {ff['pos']} load {ff['load']} -> {'FEELS OBJECT' if ff['held'] else 'closed on air'}", flush=True)
         return ff
