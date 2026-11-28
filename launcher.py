@@ -50,7 +50,9 @@ PROFILE = dict(
     CHAND_NO_BLIND_DROP="1", CHAND_INDEPENDENT="1", CHAND_APPROACH_HIGH="1",
     CHAND_BIN_LOCK="1",
     # 12:00 user 'too slow' + left arm misses: background checks, along nudge back ON with the corrected sign (-1)
-    CHAND_FAST_CHECKS="1", CHAND_ALONG_NUDGE="1", CHAND_ALONG_SIGN="-1")   # 11:52: Rounds 1+2 bins fixed -> locked + fast carry
+    CHAND_FAST_CHECKS="1", CHAND_ALONG_NUDGE="1", CHAND_ALONG_SIGN="-1",
+    # 12:45 user: grip stronger, trap the object between BOTH jaws (no fixed-jaw): force 28 %, large objects open 55 %
+    CHAND_GRIP_FORCE="28", CHAND_OPEN_LARGE="55")   # 11:52: Rounds 1+2 bins fixed -> locked + fast carry
 OFFLINE = dict(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", ROS_LOCALHOST_ONLY="1")
 ROS_SOURCE = f"source /opt/ros/humble/setup.bash && source {shlex.quote(str(HERE / 'ros2_ws/install/ament/setup.bash'))}"
 ROS_ACTION = "/thumbi/run_round"

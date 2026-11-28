@@ -39,7 +39,9 @@ HOLD_CUR = 6               # probe 01:50: holding a 30 mm cube -> current 11; em
 
 
 def grip_force_pct():
-    return tune.get("grip_force_pct")
+    # user 12:45 'not grasping strong': CHAND_GRIP_FORCE overrides the tune (launcher profile 28), never above 30 %
+    env_ = os.environ.get("CHAND_GRIP_FORCE")
+    return min(30.0, max(10.0, float(env_))) if env_ else tune.get("grip_force_pct")
 
 
 def hold_load_pct():
@@ -800,7 +802,8 @@ G1_DROP_INTO_MM = 65.0     # release tip height above the table, INSIDE the bin 
 G1_TRANSIT_MM = 160.0      # carry height (tip) above the table: object bottom ~45 mm over the rims
 LOW_GRASP_H_MM = {"small": 4.0, "large": 11.0}   # user 11:50: 3.5 mm deeper again (10:55: 7.5 / 14.5, before 11 / 18)   # low side grasp: fingertip height = about the object's middle
 LOW_DEEP_MM = 6.0                                  # fingertips this far past the object centre (object deep in the jaws)
-G1_OPEN_LARGE = 45.0     # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
+G1_OPEN_LARGE = float(os.environ.get("CHAND_OPEN_LARGE") or 45.0)   # 12:45: a finger sat ON a large dodecahedron's edge at 45 -> profile 55
+                         # % jaw opening for large objects (contact at 23-30 %; small objects contact ~17 % vs 31 % open)
 G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladder step 3 width)
 TRAVEL_DEG_S = float(os.environ.get("CHAND_TRAVEL_DEG_S") or 0)   # review #6: fast travel only when asked (0 = tune.json)
 HOME_LIFT_FIRST = os.environ.get("CHAND_HOME_LIFT_FIRST") == "1"
