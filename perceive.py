@@ -186,6 +186,7 @@ VLM_URL = os.environ.get("CHAND_VLM_URL", "http://127.0.0.1:8090")
 # FAST CHECKER (user 2026-11-22): a second, smaller VLM (Qwen3-VL-4B, ~0.25 s/crop) that runs all the time as an
 # independent vote next to the 8B: a shape is only trusted when both agree; a disagreement = pause + re-ask both.
 FAST_URL = os.environ.get("CHAND_VLM_FAST_URL", "http://127.0.0.1:8091")
+SHAPE_MAX_ASKS = int(os.environ.get("CHAND_SHAPE_MAX_ASKS") or 6)   # 13:45 user: more effort before 'other' (was 3)
 SHAPES = ("cube", "cylinder", "dodecahedron", "pentagonal prism")   # rulebook "hexagonal prism" = our pentagonal prism
 POINTS = {("pentagonal prism", "small"): 5, ("pentagonal prism", "large"): 5, ("dodecahedron", "small"): 3,
           ("dodecahedron", "large"): 4, ("cylinder", "small"): 2, ("cylinder", "large"): 3,
@@ -214,7 +215,16 @@ def detect_bins(img):
     for c, m in _hue_masks(hsv, s_min=60, v_min=15).items():
         m = cv2.morphologyEx(cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
         cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cs = [x for x in cs if cv2.contourArea(x) >= G1_BIN_MIN_AREA]
+        if BIN_INSIDE_LINE:                               # 13:45 user: the 4 bins are ALWAYS inside the black line
+            def _in(x_):                                  # (13:40 frame: green 'bin' = cable strip at the top; real red
+                bx, by, bw, bh = cv2.boundingRect(x_); mo_ = cv2.moments(x_)   # bin 4284 px, cut by the image bottom)
+                if mo_["m00"] <= 0 or cv2.pointPolygonTest(BLACK_LINE_POLY, (mo_["m10"] / mo_["m00"], mo_["m01"] / mo_["m00"]), False) < 0:
+                    return False
+                edge = by + bh >= img.shape[0] - 2 or bx <= 1 or bx + bw >= img.shape[1] - 2
+                return cv2.contourArea(x_) >= (BIN_MIN_EDGE if edge else BIN_MIN_IN)
+            cs = [x for x in cs if _in(x)]
+        else:
+            cs = [x for x in cs if cv2.contourArea(x) >= G1_BIN_MIN_AREA]
         if BIN_COMPLETE:                                  # 07:50: the dark cable strip above the table read as 'green bin'
             cs = [x for x in cs if cv2.boundingRect(x)[1] + cv2.boundingRect(x)[3] / 2 > BIN_MIN_V]
         if not cs:
@@ -683,12 +693,20 @@ class G1World:
                     f2 = _ask_shape(crop, "json", FAST_URL)
                     if f2 == fs:
                         t["shape"] = fs; t["shape_src"] = "fast x2 over 8B"; two_one = True
+                votes_ = t.setdefault("votes", []); votes_ += [v_ for v_ in (first, sh, fs) if v_ not in (None, "other")]
+                if not (agree or (two_one and t["shape"] not in (None, "other"))) and t["asks"] >= 3 and votes_:
+                    # 13:45 user: try harder to see it - after 3 rounds take the MAJORITY of every real-shape answer
+                    # (8B + 4B, both wordings) if >= 3 votes and >= 60 %; else keep asking up to SHAPE_MAX_ASKS rounds
+                    from collections import Counter as _C
+                    top_, n_ = _C(votes_).most_common(1)[0]
+                    if n_ >= 3 and n_ >= 0.6 * len(votes_):
+                        t.update(shape=top_, shape_src=f"majority {n_}/{len(votes_)}"); agree = True
                 if agree or (two_one and t["shape"] not in (None, "other")):
                     t["verified"] = True
-                elif t["asks"] < 3:
+                elif t["asks"] < SHAPE_MAX_ASKS:
                     t.update(shape=None, shape_src="disagree", verified=False)   # re-asked on the next look
                 else:
-                    t.update(shape="other", shape_src="unsure x3", verified=False)
+                    t.update(shape="other", shape_src="unsure x3", verified=False)   # (after SHAPE_MAX_ASKS rounds)
                 t["pending"] = False
 
     # ---------------------------------------------------------------- one look
@@ -965,6 +983,10 @@ def scene(img, calib):
 # images: 2026-11-22 test), its colour must match the target's, the pink grips give the closing axis.
 PINK_HSV = ((158, 110, 120), (179, 255, 255))
 BIN_COMPLETE = os.environ.get("CHAND_BIN_COMPLETE") == "1"
+BIN_INSIDE_LINE = os.environ.get("CHAND_BIN_INSIDE_LINE", "1") != "0"
+# inner edge of the black tape, measured on the live top frame 28 Nov 13:40 (640x480; the bottom tape is below the image)
+BLACK_LINE_POLY = np.array([[38, 168], [591, 168], [628, 480], [1, 480]], np.float32)
+BIN_MIN_IN, BIN_MIN_EDGE = 3500, 2500   # px: bins 4300-14400 (red cut by the image edge 4284); objects <= ~3100
 BIN_MIN_V = 130                     # bins are ON the table: box centre below this image row (the tape top is ~150)
 BIN_FULL_PX = (150.0, 115.0)        # fallback full-bin rectangle (long, short) in top px when no bin is fully in view
 

@@ -591,6 +591,24 @@ def _lying(o):
 
 LYING_LOW = __import__("os").environ.get("CHAND_LYING_LOW") == "1"     # 13:10 user: a LYING cylinder low from the side first
 CENTRE_FIRST = __import__("os").environ.get("CHAND_CENTRE_FIRST") == "1"
+ONION = __import__("os").environ.get("CHAND_ONION", "1") != "0"      # 13:35 user: peel the pile from the OUTSIDE in
+CENTRE_PX = float(__import__("os").environ.get("CHAND_CENTRE_PX") or 80)   # 13:35 user: objects this close to the centre
+                                                                        # line LAST, one arm at a time (centre token)
+
+
+def onion_layers(pts):
+    """Onion peeling: layer 0 = objects on the convex hull of all object centres (outer ring), remove, repeat.
+    pts {tid: (u, v)} -> {tid: layer}. Points within 4 px of a hull edge count as on the hull."""
+    import cv2 as _cv2
+    left, out, k = dict(pts), {}, 0
+    while left:
+        ids = list(left); P = np.array([left[i] for i in ids], np.float32)
+        if len(ids) < 4:
+            out.update({i: k for i in ids}); break
+        hull = _cv2.convexHull(P)
+        ring = [i for i, p_ in zip(ids, P) if _cv2.pointPolygonTest(hull, (float(p_[0]), float(p_[1])), True) <= 4.0]
+        out.update({i: k for i in ring}); [left.pop(i) for i in ring]; k += 1
+    return out
 EASY_FIRST = __import__("os").environ.get("CHAND_EASY_FIRST", "1") != "0"   # 13:20 user: easiest object first (prisms 8-14 % today)   # 13:10 user: centre objects were left untried
 
 
@@ -1414,14 +1432,15 @@ def g1_main():
         perp =np.array([-nrm[1], nrm[0]]); perp = perp if perp[1] > 0 else -perp     # along the midline, away from the bases
         into = nrm if b_arm == "left" else -nrm                                       # nrm points right -> left base
         best = None
-        for t, d_in in [(t, d) for d in (HANDOFF_IN_PX, 70, 95) for t in range(40, 420, 15)]:
+        r_max_ = min(execute.REACH_MM[1] - 15, 360)      # 13:55: a crowded R2 table had NO spot (right arm idle with 12 objects)
+        for t, d_in in [(t, d) for d in (HANDOFF_IN_PX, 70, 95, 125, 160) for t in range(40, 420, 15)]:
             p = mid + perp * t + into * d_in
             if not (20 <= p[0] <= 620 and perceive.G1_ARM_ZONE_V + 20 <= p[1] <= 460):
                 continue
             ra = np.hypot(*to_mm(a, *p, 30.0)); rb = np.hypot(*to_mm(b_arm, *p, 30.0))
-            if not (execute.REACH_MM[0] + 10 <= ra <= 350 and execute.REACH_MM[0] + 10 <= rb <= 350):
+            if not (execute.REACH_MM[0] + 10 <= ra <= r_max_ and execute.REACH_MM[0] + 10 <= rb <= r_max_):
                 continue
-            if any(np.hypot(o_["u"] - p[0], o_["v"] - p[1]) < 48 for o_ in objs):
+            if any(np.hypot(o_["u"] - p[0], o_["v"] - p[1]) < 42 for o_ in objs):
                 continue                                                                # keep clear of other objects
             if any(cv2.pointPolygonTest(bn["contour"].astype(np.float32), (float(p[0]), float(p[1])), True) > -40 for bn in bins.values()):
                 continue                                                                # not in / next to a bin
@@ -1524,7 +1543,7 @@ def g1_main():
         other = [arms[b]["claim"] for b in names if b != a and arms[b]["claim"] is not None]
         for k_ in [k_ for k_, t_ in crowded_t.items() if time.time() - t_ > 3.0]:   # 'crowded' expires: re-check it
             plans.pop(k_, None); crowded_t.pop(k_, None)   # (live 24 Nov: green L stayed skipped after its neighbour was binned)
-        cands = []; want_assist = []
+        cands = []; want_assist = []; skip_ = {}
         allow_hard = not any(eligible(o) for o in objs)     # hard objects only once nothing else is left
         for o in objs:
             if not eligible(o, allow_hard) or any(o["tid"] == c["tid"] for c in other):
@@ -1569,6 +1588,7 @@ def g1_main():
                         continue                               # in the shaded band: the other arm picks it directly
                     hp = handoff_spot(a, b_arm, objs, bins)
                     if hp is None:
+                        skip_["no handover spot"] = skip_.get("no handover spot", 0) + 1
                         continue                               # no free spot: the other arm reaches over for it
                     bp, handoff = hp, True
                 if INDEPENDENT and cross:
@@ -1594,6 +1614,7 @@ def g1_main():
                 theirs = [tuple(tip_px(b_))] if not arms[b_]["at_rest"] else []
                 theirs += [(c["u"], c["v"]) for c in other]            # bins sit on each arm's own side: not compared
                 if any(np.hypot(o["u"] - q_[0], o["v"] - q_[1]) < NEAR_PX for q_ in theirs):
+                    skip_["near the other arm"] = skip_.get("near the other arm", 0) + 1
                     continue
             x, y = to_mm(a, o["u"], o["v"], OBJ_TOP_MM.get(o["size"], 30.0)); bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
             r = np.hypot(x, y)
@@ -1635,8 +1656,19 @@ def g1_main():
                         "stale view": sum(ros_round and (time.time() - o_.get("seen", 0) > 1.5 if not INDEPENDENT else o_.get("seen", 0) < getattr(world, "frame_t", 0) - 0.1) for o_ in own_),
                         "bad bins": sorted(arms[a]["bad_bins"]), "plans pending": sum(1 for k_ in plan_futs if k_[0] == a),
                         "planned ok": sum(1 for k_, v_ in plans.items() if k_[0] == a and v_[0] is not None),
-                        "claimed by other": len(other)}
+                        "claimed by other": len(other), "skipped": dict(skip_)}
                 print(f"  [{a}] IDLE (no candidate): {why_}", flush=True)
+        if ONION and len(names) == 2 and cands:
+            # 13:35 user: centre-line objects only when this arm has nothing else; never while the other arm holds the
+            # centre token (it does its own other work meanwhile instead of waiting)
+            owner_ = info.get("centre_owner")
+            near_c = lambda o_: abs(side(a, o_["u"], o_["v"])) < CENTRE_PX
+            if owner_ not in (None, a):
+                skip_["centre token held by the other arm"] = sum(near_c(c_[1]) for c_ in cands)
+                cands = [c_ for c_ in cands if not near_c(c_[1])]
+            elif any(not near_c(c_[1]) for c_ in cands):
+                cands = [c_ for c_ in cands if not near_c(c_[1])]
+            layers_ = onion_layers({o_["tid"]: (o_["u"], o_["v"]) for o_ in objs})
         if ISOLATED_FIRST:
             # Prefer fewer nearby objects; retain the existing score as the tiebreaker.
             def candidate_order(candidate):
@@ -1645,6 +1677,10 @@ def g1_main():
                                  and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 80)
                 if DECLUSTER_ORDER == "staged":          # user 10:45: objects next to a bin LAST
                     return near_bin_px(obj, bins), neighbours, -score
+                if ONION and len(names) == 2:            # 13:35 user: outer ring first, then the next ring (easy rules inside)
+                    twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")
+                                and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 130 for other_obj in objs)
+                    return layers_.get(obj["tid"], 99), neighbours > 0, twin_, obj.get("shape") == PRISM, -score
                 if EASY_FIRST:                           # 13:20 user: the EASIER one first = alone, no same-colour object
                     centre_ = abs(side(a, obj["u"], obj["v"])) < MID_MARGIN_PX   # near (13:17 the wrist centring locked
                     twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")   # onto a
@@ -2427,6 +2463,11 @@ def g1_main():
 
     def run(a, o, bp, plan=None):
         from_rest = arms[a]["at_rest"]
+        centre_job = ONION and len(names) == 2 and abs(side(a, o["u"], o["v"])) < CENTRE_PX
+        if centre_job:                                  # 13:35 user: first arm to ask gets the centre; told to the other
+            info["centre_owner"] = a                    # (single dispatcher thread: no race); ROS event for the log/feedback
+            print(f"  [{a}] CENTRE TOKEN claimed for {o['id']} (other arm keeps away from the centre line)", flush=True)
+            if check_events: ros.event("centre", arm=a, state="claimed", object=o["id"])
 
         def wrap():
             try:
@@ -2441,6 +2482,10 @@ def g1_main():
                     ros.event("fault", detail=str(e))
                 import traceback; traceback.print_exc(); print(f"  [{a}] job error: {e}", flush=True)
             finally:
+                if centre_job and info.get("centre_owner") == a:
+                    info["centre_owner"] = None
+                    print(f"  [{a}] CENTRE TOKEN released", flush=True)
+                    if check_events: ros.event("centre", arm=a, state="released", object=o["id"])
                 arms[a]["claim"] = None; arms[a]["job"] = None
                 arms[a]["status"] = "idle (above the last bin)" if not arms[a]["at_rest"] else "idle (rest)"
         arms[a]["claim"] = {"tid": o["tid"], "u": o["u"], "v": o["v"], "bu": bp[0], "bv": bp[1]}
