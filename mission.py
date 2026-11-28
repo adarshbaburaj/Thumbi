@@ -632,6 +632,7 @@ BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the 
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
 ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 2)   # 15:30 user: handovers only after N own binned (0 = off)
+FINE_CENTRE = __import__("os").environ.get("CHAND_FINE_CENTRE", "1") != "0"   # 15:45 user: slow, minute wrist adjustments
 JUST_DROP = __import__("os").environ.get("CHAND_JUST_DROP", "1") != "0"   # 15:25 user: over the bin = drop, no stop
 SKIP_OFF = __import__("os").environ.get("CHAND_SKIP_OFF", "1") != "0"   # 14:50 user: object not under the grasp -> next one
 R3_PAUSE = __import__("os").environ.get("CHAND_R3_PAUSE", "1") != "0"   # 14:05 user: Round 3 pause-look-go before the drop
@@ -1943,9 +1944,9 @@ def g1_main():
                                 if "not judged" in z_.get("why", "") and execute.CENTRE_OPEN > 0:
                                     z_ = dict(z_, ok=False)          # 14:25 user: blind is NOT ok (18 % vs 58 % when judged)
                                 rec.setdefault("zone", []).append(z_)
-                                if SKIP_OFF and not z_["ok"]:        # 14:50 user: not under the grasp -> NEXT object now
-                                    print(f"  [{a}] grasp zone: {z_['why']} -> skip, next object", flush=True)   # (14:41: ON
-                                    raise _JobAbort(f"grasp zone: {z_['why']} (skip)")   # 2/2 binned, off 0/4, 27-39 s each)
+                                if SKIP_OFF and not z_["ok"] and not (FINE_CENTRE and "e" in z_):   # 14:50 user: not under the
+                                    print(f"  [{a}] grasp zone: {z_['why']} -> skip, next object", flush=True)   # grasp -> NEXT
+                                    raise _JobAbort(f"grasp zone: {z_['why']} (skip)")   # (15:45: measurable offsets get nudges first)
                                 print(f"  [{a}] grasp zone: {z_['why']}", flush=True)
                                 if ros_round:
                                     rec["preclose_joints_deg"] = mv.read().tolist()
@@ -2042,6 +2043,9 @@ def g1_main():
                                         print(f"  [{a}] grasp zone (fixed jaw): {'OK' if z_['ok'] else z_['why']}", flush=True)
                                 if ros_round:
                                     rec["preclose_joints_deg"] = mv.read().tolist()      # after any nudges
+                                if not z_["ok"] and SKIP_OFF:        # 15:45: nudged and still off -> next object (no blind close)
+                                    print(f"  [{a}] grasp zone after nudges: {z_['why']} -> skip, next object", flush=True)
+                                    raise _JobAbort(f"grasp zone: {z_['why']} (skip)")
                                 if not z_["ok"] and TRY_CLOSE:
                                     print(f"  [{a}] grasp zone says '{z_['why']}' -> closing anyway (try-close: the force sensor decides)", flush=True)
                                 elif not z_["ok"]:
@@ -2050,6 +2054,9 @@ def g1_main():
                             raise _JobAbort("shape corrected before the grasp")
                         if name == "descend" and LEVEL != "dumb":
                             wrist_centre()
+                            if rec.get("centre_skip"):          # 15:45 user: decide ABOVE the object, not after the descent
+                                print(f"  [{a}] {rec['centre_skip']} -> skip before descending, next object", flush=True)
+                                raise _JobAbort(f"grasp zone: {rec['centre_skip']} (skip)")
                             if ros_round:
                                 checks, _ = grasp_inspect.plan_checks(plan, deliver=True, max_orientation_error_deg=ORIENT_TOL_DEG)
                                 if not all(checks.values()):
@@ -2099,7 +2106,8 @@ def g1_main():
                             sgn = arms[a].get("finger_sign") or 1.0
                             fj_pre = None
                             plan_c0, prev_e = dict(plan), None       # SAFE_CENTRE: undo a correction that did not help
-                            for it in range(4 if FIXED_JAW else 2 if FAST_CHECKS else 3):
+                            n_it_ = 4 if (FIXED_JAW or FINE_CENTRE) else 2 if FAST_CHECKS else 3   # 15:45 user: minute adjustments
+                            for it in range(n_it_):
                                 if SAFE_CENTRE:
                                     mv.wait_arrival(tol=1.5, max_s=2.0)   # 11:09: photos were taken 5-74 deg mid-move
                                 img_w = cam.fresh(f"{a}_wrist", settle_frames=2)
@@ -2108,7 +2116,10 @@ def g1_main():
                                     log.append({"it": it, "note": "grips not seen"}); break
                                 ob = perceive.wrist_object(img_w, o["colour"], fg, pm)
                                 if ob is None:
-                                    log.append({"it": it, "note": "object not seen"}); break
+                                    log.append({"it": it, "note": "object not seen"})
+                                    if FINE_CENTRE and SKIP_OFF and it == 0:
+                                        rec["centre_skip"] = "object not seen by the wrist camera from above"
+                                    break
                                 mmpp = float(np.clip(OBJ_W_MM.get(o["size"], 30.0) / max(ob["w_px"], 1.0), 0.05, 0.6))
                                 e_mm = ob["e_px"] * mmpp
                                 # 12:55: target = object FIXED_SHIFT_MM toward the moving grip (fixed finger that much out)
@@ -2125,7 +2136,7 @@ def g1_main():
                                     break
                                 prev_e = e_mm
                                 xh = kin.fk(mv.q)[:3, 0][:2]; xh = xh / max(1e-6, np.linalg.norm(xh))
-                                if abs(e_mm) < 4.0 or it == 3:
+                                if abs(e_mm) < (3.0 if FINE_CENTRE else 4.0) or it == n_it_ - 1:
                                     # user 08:55 FIXED JAW: centred -> one shift so the FIXED pad sits FIXED_JAW_DESC_MM from
                                     # the object's side; the straight descent then slides it down the face
                                     if not (FIXED_JAW and fj_pre is None and arms[a].get("finger_sign") is not None
@@ -2172,6 +2183,9 @@ def g1_main():
                                 mv.move(plan["q_pre"], grip=g_o, settle_s=0.4)
                                 if fj_pre is not None:          # fixed-jaw shift done: do NOT re-centre afterwards
                                     break
+                            if FINE_CENTRE and SKIP_OFF and log and "e_mm" in log[-1] and abs(log[-1]["e_mm"]) > 10.0 \
+                                    and not any("not converging" in str(l_.get("note", "")) for l_ in log):
+                                rec["centre_skip"] = f"still {log[-1]['e_mm']:+.0f} mm off after {len(log)} wrist looks"
                             if ros_round:
                                 rec["servo_total_mm"] = np.round(total, 1).tolist()
                                 return

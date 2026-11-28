@@ -1399,8 +1399,8 @@ def push_object(mv, calib, plan, step=lambda n: None):
 
 MAX_GRASPS = 4
 # 15:30 user 'faster grasp + home' (live 14:41/15:25: descend 9-10 s, close 6-11 s per job). 0 / empty env = old values.
-GRASP_SETTLE_S = float(os.environ.get("CHAND_GRASP_SETTLE_S") or 0.5)          # was 1.2 s at grasp height
-DESCEND_LINE_DEG_S = float(os.environ.get("CHAND_DESCEND_LINE_DEG_S") or 35.0)  # was 25 (final straight line down)
+GRASP_SETTLE_S = float(os.environ.get("CHAND_GRASP_SETTLE_S") or 1.2)          # 15:45: 0.5 -> 4/5 'ON the dot' closed on air -> back to 1.2
+DESCEND_LINE_DEG_S = float(os.environ.get("CHAND_DESCEND_LINE_DEG_S") or 25.0)  # 15:45: 35 reverted (fingertips not down yet)
 STAND_DEG_S = float(os.environ.get("CHAND_STAND_DEG_S") or 60.0)                # stand up / high path, was 30
 # jaw % where today's objects touched: large 23-29, small 17-19 -> fast (60 deg/s) down to a few % above, then 20 deg/s
 CLOSE_FAST_TO = {} if os.environ.get("CHAND_CLOSE_FAST") == "0" else {"large": 35.0, "small": 26.0}
