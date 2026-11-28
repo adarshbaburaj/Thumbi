@@ -363,7 +363,7 @@ class Mover:
         eased in/out over the whole length, same integral sag bias as move()."""
         grip = self.grip if grip is None else grip
         # explicit slow speeds (approach/lift lines, 12-25 deg/s) scale with the live 'descend_deg_s' (default 25)
-        peak_deg_s = (TRAVEL_DEG_S or tune.get("peak_deg_s")) if peak_deg_s is None else peak_deg_s * tune.get("descend_deg_s") / 25.0
+        peak_deg_s = (TRAVEL_DEG_S or tune.get("peak_deg_s")) if peak_deg_s is None else peak_deg_s * (DESCEND_DEG_S or tune.get("descend_deg_s")) / 25.0
         if getattr(self, "cap", None):
             peak_deg_s = min(peak_deg_s, self.cap)
         KI = tune.get("sag_ki")
@@ -757,7 +757,9 @@ TRAVEL_DEG_S = float(os.environ.get("CHAND_TRAVEL_DEG_S") or 0)   # review #6: f
 HOME_LIFT_FIRST = os.environ.get("CHAND_HOME_LIFT_FIRST") == "1"
 DROP_UP_OUT = os.environ.get("CHAND_DROP_UP_OUT") == "1"   # tests 28 Nov: after a drop, straight up then away, high
 DROP_EXIT_MM = 200.0                                     # tip above the table when leaving a bin (rims are 100 mm)   # tests 28 Nov: straight up before any homing move
-SLOW_CAP_DEG_S = 60.0     # tests 28 Nov: grasp (descend/close/lift) and drop phases never faster than this
+SLOW_CAP_DEG_S = float(os.environ.get("CHAND_SLOW_CAP_DEG_S") or 60.0)   # user 07:38: +30 -> 90 for the speed test
+SLOW_CAP_DEG_S_DEFAULT = 60.0
+DESCEND_DEG_S = float(os.environ.get("CHAND_DESCEND_DEG_S") or 0)   # user 07:38: faster grasp/drop lines (0 = tune.json)    # tests 28 Nov: grasp (descend/close/lift) and drop phases never faster than this
 CARRY_CAP_DEG_S = 100.0   # holding an object: fast, but not full travel speed (the object must stay in the jaws)
 G1_DZ = {"small": 5.0, "large": 8.0}    # 2026-11-22: vertical grasps had the fingertips ~4 mm over the table -> scraping
                                         # on a miss; +5 / +8 mm (objects are >= 20 mm tall)
