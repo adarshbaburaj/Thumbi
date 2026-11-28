@@ -1687,7 +1687,9 @@ def g1_main():
                     tries_ = info["failed"].get(obj["tid"], 0) if SKIP_OFF else 0   # 14:50: skipped objects to the back
                     twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")
                                 and np.hypot(other_obj["u"] - obj["u"], other_obj["v"] - obj["v"]) < 130 for other_obj in objs)
-                    return tries_, layers_.get(obj["tid"], 99), neighbours > 0, twin_, obj.get("shape") == PRISM, -score
+                    # 15:00 user: PRISMS first (5 points) within each ring, then the rest by points; easy rules after
+                    pts_ = 5 if obj.get("shape") == PRISM else perceive.POINTS.get((obj.get("shape"), obj.get("size")), 0)
+                    return tries_, layers_.get(obj["tid"], 99), -pts_, neighbours > 0, twin_, -score
                 if EASY_FIRST:                           # 13:20 user: the EASIER one first = alone, no same-colour object
                     centre_ = abs(side(a, obj["u"], obj["v"])) < MID_MARGIN_PX   # near (13:17 the wrist centring locked
                     twin_ = any(other_obj["tid"] != obj["tid"] and other_obj.get("colour") == obj.get("colour")   # onto a
