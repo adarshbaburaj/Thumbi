@@ -677,7 +677,11 @@ SHAPE_WAIT_S = float(__import__("os").environ.get("CHAND_SHAPE_WAIT_S") or 15.0)
 CENTRE_NEAR_OWNER_PX = 150.0    # 20:30 (R2 20:12: right idle 83 s, its handovers near the centre line blocked while the left held the
                                 # centre token for one 78 s job): the token only blocks candidates near the OWNER's object / drop spot
 R3_PAUSE = __import__("os").environ.get("CHAND_R3_PAUSE", "1") != "0"   # 14:05 user: Round 3 pause-look-go before the drop
-R3_STILL_PX, R3_STILL_S, R3_FAR_S, R3_MAX_S = 8, 6.0, 8.0, 25.0   # bin 'stopped' = < 8 px between looks; max waits (s)
+R3_STILL_PX = 8                 # bin 'stopped' = < 8 px between looks
+# 20:40 user (R3: be ready for moving bins, but FAST): moving-bin wait 6 -> 4 s, out of reach -> handover after 8 -> 5 s, cap 25 -> 18 s
+R3_STILL_S = float(__import__("os").environ.get("CHAND_R3_STILL_S") or 4.0)
+R3_FAR_S = float(__import__("os").environ.get("CHAND_R3_FAR_S") or 5.0)
+R3_MAX_S = float(__import__("os").environ.get("CHAND_R3_MAX_S") or 18.0)
 OBJ_MOVED_PX = 12      # Round 3: object moved more than this before the descent -> abort and re-plan
 SIM_PICK_S = 6.0
 
@@ -2503,7 +2507,10 @@ def g1_main():
                                         step("R3: pull back to see the bin"); mv_.follow(P_, peak_deg_s=30); mv_.move(qs_, settle_s=0.2)
                                 time.sleep(0.2); continue
                             moved_ = last is not None and np.hypot(b_["u"] - last["u"], b_["v"] - last["v"]) >= R3_STILL_PX
-                            if last is None or moved_:
+                            mem_ = BIN_MEM.get(dest)                 # 20:40: first look = where it was last seen -> still, go now
+                            if last is None and mem_ is not None and np.hypot(b_["u"] - mem_["u"], b_["v"] - mem_["v"]) < R3_STILL_PX:
+                                last = b_
+                            elif last is None or moved_:
                                 last = b_; stable_t = time.time(); time.sleep(0.5)
                                 if time.time() - t0 < R3_STILL_S:
                                     continue                     # still moving (or first look): look again
