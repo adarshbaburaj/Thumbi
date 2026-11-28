@@ -495,6 +495,12 @@ FIXED_JAW_GAP_MM = float(__import__("os").environ.get("CHAND_FIXED_JAW_GAP_MM") 
 FIXED_JAW_STEPS = 2              # slides at the grasp height (each re-measured with the wrist camera)
 FIXED_JAW_STEP_MAX_MM = 12.0     # one slide at most this far (a wrong measurement only pushes the object a little)
 FIXED_JAW_ON_TOP_MM = 8.0        # fixed pad overlaps the object by more than this = the fingertip is ON it -> no close
+FIXED_JAW_DESC_MM = float(__import__("os").environ.get("CHAND_FIXED_JAW_DESC_MM") or 3.0)   # user 08:55: set the fixed pad
+# this close to the object's side ABOVE it (after centring), then descend straight -> the fixed jaw slides DOWN the face
+FIXED_JAW_SLIDE_OVER_MM = 3.0    # at the grasp height only slide when the gap is > target + this (small slides = noise)
+# user 08:55 BIN REACH: the right arm stopped at a far bin's near rim. Aim at the (predicted) bin centre up to
+# execute.BIN_REACH_MAX_MM (kin: 460 mm reachable at drop height, tool tilted out), release deeper, straight up after.
+BIN_REACH = __import__("os").environ.get("CHAND_BIN_REACH") == "1"
 BIN_LINE = __import__("os").environ.get("CHAND_BIN_LINE") == "1"      # user 06:30: split line between the 4 bins (2 + 2); no
                                                                         # shared-zone waiting unless a job CROSSES the line
 PICK_RULES = __import__("os").environ.get("CHAND_PICK_RULES") == "1"   # user 07:25: 4 colours only, nearest first,
@@ -583,6 +589,8 @@ def _dest(o, rnd):
 
 
 G1_DROP_REACH_MM = 360.0   # the release pose (tip ~135 mm over the table) reaches this far reliably
+if BIN_REACH:
+    G1_DROP_REACH_MM = execute.BIN_REACH_MAX_MM - 10.0   # user 08:55: extend fully toward the bin centre
 
 
 def _bin_point(bin_, base_px, r_mm=None):
@@ -881,7 +889,7 @@ def g1_main():
         """User's drop style for this bin colour (demo median): tip height + offset from the bin centre (radial =
         away from this arm's base)."""
         if ros_round:
-            rock["drop_h_mm"] = execute.G1_BIN_RIM_MM + execute.G1_DROP_CLEAR_MM
+            rock["drop_h_mm"] = execute.G1_BIN_RIM_MM + (execute.BIN_REACH_CLEAR_MM if BIN_REACH else execute.G1_DROP_CLEAR_MM)
             return bx, by
         st_ = (DEMOS.get(a) or {}).get("drop_style", {}).get(dest)
         if not st_:
@@ -1642,7 +1650,7 @@ def g1_main():
                                         rec.setdefault("fixed_jaw", []).append(fj)
                                         print(f"  [{a}] fixed jaw: {fj['why']}", flush=True)
                                         g_ = fj.get("gap_mm")
-                                        if g_ is None or g_ < -FIXED_JAW_ON_TOP_MM or g_ <= FIXED_JAW_GAP_MM + 1.5 or g_ > 30.0:
+                                        if g_ is None or g_ < -FIXED_JAW_ON_TOP_MM or g_ <= FIXED_JAW_GAP_MM + FIXED_JAW_SLIDE_OVER_MM or g_ > 30.0:
                                             break
                                         if g_prev is not None and g_ > g_prev + 2.0:      # slid the wrong way: stop, don't guess
                                             print(f"  [{a}] fixed jaw: gap grew {g_prev:+.1f} -> {g_:+.1f} mm -> stop sliding", flush=True)
@@ -1712,7 +1720,8 @@ def g1_main():
                                     arms[a]["finger_sign"] = 1.0 if dmv[1] >= dmv[0] else -1.0    # +1: right grip moves
                                     print(f"  [{a}] wrist: moving grip = {'right' if dmv[1] >= dmv[0] else 'left'} in the image ({np.round(dmv, 1).tolist()} px)", flush=True)
                             sgn = arms[a].get("finger_sign") or 1.0
-                            for it in range(3):
+                            fj_pre = None
+                            for it in range(4 if FIXED_JAW else 3):
                                 img_w = cam.fresh(f"{a}_wrist", settle_frames=2)
                                 fg, pm = perceive.wrist_fingers(img_w)
                                 if fg is None:
@@ -1724,10 +1733,26 @@ def g1_main():
                                 e_mm = ob["e_px"] * mmpp
                                 log.append({"it": it, "e_px": round(ob["e_px"]), "e_mm": round(e_mm, 1), "mm_per_px": round(mmpp, 3)})
                                 print(f"  [{a}] wrist centring {it}: object {e_mm:+.1f} mm across the jaws", flush=True)
-                                if abs(e_mm) < 4.0:
-                                    break
                                 xh = kin.fk(mv.q)[:3, 0][:2]; xh = xh / max(1e-6, np.linalg.norm(xh))
-                                d = -sgn * e_mm * xh               # image-right grip = moving finger = tool -x
+                                if abs(e_mm) < 4.0 or it == 3:
+                                    # user 08:55 FIXED JAW: centred -> one shift so the FIXED pad sits FIXED_JAW_DESC_MM from
+                                    # the object's side; the straight descent then slides it down the face
+                                    if not (FIXED_JAW and fj_pre is None and arms[a].get("finger_sign") is not None
+                                            and str(rock.get("style", "")).startswith("vertical")):
+                                        break
+                                    fdir_ = HERE / "logs" / "grasp_frames"; fdir_.mkdir(parents=True, exist_ok=True)
+                                    fj_pre = perceive.fixed_jaw_gap(img_w, o["colour"], moving_right=sgn > 0,
+                                                                    obj_w_mm=OBJ_W_MM.get(o["size"], 30.0),
+                                                                    save=fdir_ / f"{time.strftime('%H%M%S')}_{a}_{o['id']}_fixedpre.jpg")
+                                    g_pre = fj_pre.get("gap_mm")
+                                    log.append({"it": it, "fixed_jaw_pre": fj_pre})
+                                    print(f"  [{a}] fixed jaw above the object: {fj_pre['why']}", flush=True)
+                                    if g_pre is None or not (FIXED_JAW_DESC_MM + 1.5 < g_pre <= 25.0):
+                                        break
+                                    d = -(g_pre - FIXED_JAW_DESC_MM) * xh     # tool -x = towards the moving finger
+                                    print(f"  [{a}] fixed jaw: shift {g_pre - FIXED_JAW_DESC_MM:.1f} mm before the descent", flush=True)
+                                else:
+                                    d = -sgn * e_mm * xh               # image-right grip = moving finger = tool -x
                                 if np.linalg.norm(total + d) > 40.0:
                                     log.append({"it": it, "note": "correction > 40 mm, stop"}); break
                                 sh = np.asarray(plan.get("shift") or (0.0, 0.0), float) + d
@@ -1751,6 +1776,8 @@ def g1_main():
                                         break
                                 plan.update(new); total += d
                                 mv.move(plan["q_pre"], grip=g_o, settle_s=0.4)
+                                if fj_pre is not None:          # fixed-jaw shift done: do NOT re-centre afterwards
+                                    break
                             if ros_round:
                                 rec["servo_total_mm"] = np.round(total, 1).tolist()
                                 return
@@ -1842,7 +1869,11 @@ def g1_main():
                         px, py = np.rint(pixel).astype(int)
                         interior = ros.interior_mask(frame, bn)
                         if tool[2, 3] < rim_z + 15:
-                            raise ros.DeliveryFault("measured release is below the bin-rim clearance")
+                            inside_ = (0 <= px < frame.shape[1] and 0 <= py < frame.shape[0] and interior[py, px])
+                            if not BIN_REACH or (not inside_ and tool[2, 3] < rim_z):
+                                raise ros.DeliveryFault("measured release is below the bin-rim clearance")
+                            print(f"  [{a}] release {tool[2, 3] - tz[a]:.0f} mm over the table (rim {execute.G1_BIN_RIM_MM:.0f}): "
+                                  f"{'inside the bin' if inside_ else 'over the rim line'} -> dropping (bin reach)", flush=True)
                         if not (0 <= px < frame.shape[1] and 0 <= py < frame.shape[0] and interior[py, px]):
                             if not BIN_FALLBACK:
                                 raise ros.DeliveryFault("measured release is outside the inset bin area or below clearance")

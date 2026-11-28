@@ -756,6 +756,10 @@ G1_RETRY_OPEN = 58.0     # % jaw opening for the one in-place retry (Chand ladde
 TRAVEL_DEG_S = float(os.environ.get("CHAND_TRAVEL_DEG_S") or 0)   # review #6: fast travel only when asked (0 = tune.json)
 HOME_LIFT_FIRST = os.environ.get("CHAND_HOME_LIFT_FIRST") == "1"
 DROP_UP_OUT = os.environ.get("CHAND_DROP_UP_OUT") == "1"   # tests 28 Nov: after a drop, straight up then away, high
+BIN_REACH = os.environ.get("CHAND_BIN_REACH") == "1"     # user 08:55: extend fully to far bins, release deeper, exit straight up
+BIN_REACH_MAX_MM = 470.0 if BIN_REACH else REACH_MM[1] + 60   # kin (right arm, tool tilted out): 460 mm reachable at drop height
+BIN_REACH_CLEAR_MM = 20.0                                  # release tip over the rim with BIN_REACH (was 35: drop a little deeper)
+BIN_REACH_DEEP_SHORT_MM = 20.0                             # a far bin reached within this of its centre still gets the deep release
 DROP_EXIT_MM = 200.0                                     # tip above the table when leaving a bin (rims are 100 mm)   # tests 28 Nov: straight up before any homing move
 SLOW_CAP_DEG_S = float(os.environ.get("CHAND_SLOW_CAP_DEG_S") or 60.0)   # user 07:38: +30 -> 90 for the speed test
 SLOW_CAP_DEG_S_DEFAULT = 60.0
@@ -845,14 +849,42 @@ def plan_near_drop(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
         if r - back < REACH_MM[0] + 40:
             break
         p = (r - back) * u
+        deep_ = BIN_REACH and back <= BIN_REACH_DEEP_SHORT_MM      # nearly at the centre: same deep release as a normal drop
         try:
-            g1 = plan_bin_carry(calib, p, q_lift, drop_h=G1_TRANSIT_MM + float(extra_clear), extra_clear=extra_clear)
+            g1 = plan_bin_carry(calib, p, q_lift, drop_h=drop_h if deep_ else G1_TRANSIT_MM + float(extra_clear), extra_clear=extra_clear)
         except ValueError:
             continue
         g1["near_drop"] = dict(bin_xy=[round(float(v), 1) for v in b], drop_xy=[round(float(v), 1) for v in p],
                                short_mm=round(float(back), 1), why=str(first)[:80])
         return g1
     raise first
+
+
+def rise_vertical(mv, calib, z_above_table, step_mm=10.0, step=lambda n: None):
+    """User 08:55: after a drop the tip goes STRAIGHT UP (same x, y) to z_above_table, so no arm drags a bin. Each 10 mm
+    point is solved from the previous joints, keeping the tool axis (or easing it toward vertical if that fails); a
+    point that cannot be solved within 4 mm of the vertical line ends the rise there (no sideways joint move)."""
+    T0 = kin.fk(mv.q); p0 = T0[:3, 3].copy(); ax0 = T0[:3, 2].copy()
+    z_top = table_z(calib) + float(z_above_table)
+    if p0[2] >= z_top - 1.0:
+        return True
+    q, path = mv.q.copy(), []
+    for z in np.arange(p0[2] + step_mm, z_top + 0.1, step_mm):
+        best = None
+        for blend in (0.0, 0.3, 0.6, 1.0):
+            ax = (1 - blend) * ax0 + blend * np.array([0, 0, -1.0]); ax /= np.linalg.norm(ax)
+            q_n, e = kin.ik(np.r_[p0[:2], z], q, down=False, axis=ax)
+            if e <= 4.0 and np.abs(q_n - q).max() < 15.0:
+                best = q_n; break
+        if best is None:
+            break
+        path.append(best); q = best
+    if path:
+        step("straight up out of the bin"); mv.follow(np.array(path), peak_deg_s=25)
+    z_end = kin.fk_xyz(q)[2] - table_z(calib)
+    if z_end < float(z_above_table) - step_mm:      # full reach: the IK limit is often ~170-190 mm (rims are 100)
+        print(f"  straight-up rise stopped at {z_end:.0f} mm over the table (IK limit)", flush=True)
+    return bool(path) and z_end >= G1_BIN_RIM_MM + 50.0     # clear of every rim
 
 
 def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
@@ -862,10 +894,11 @@ def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
     tz = table_z(calib)
     bx, by = float(bin_xy[0]), float(bin_xy[1])
     r = np.hypot(bx, by)
-    if r > REACH_MM[1] + 60:
+    if r > BIN_REACH_MAX_MM:
         raise ValueError(f"bin at {r:.0f} mm, out of reach")
     out_dir = np.array([bx / r, by / r, 0.0])
-    axes = [np.array([0, 0, -1.0])] + [(np.array([0, 0, -1.0]) * np.cos(a) + out_dir * np.sin(a)) for a in np.deg2rad((25, 45, 60))]
+    axes = [np.array([0, 0, -1.0])] + [(np.array([0, 0, -1.0]) * np.cos(a) + out_dir * np.sin(a))
+                                       for a in np.deg2rad((25, 45, 60, 75) if BIN_REACH else (25, 45, 60))]
     p_lift = kin.fk_xyz(q_lift)
     zt = tz + G1_TRANSIT_MM + float(extra_clear)      # large objects hang lower below the fingertips
     zd = tz + G1_DROP_INTO_MM               # 2026-11-22: every bin: go DEEP into the bin, then release (was rim + 35)
@@ -1268,9 +1301,15 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
         out["at_drop"] = {"pos": round(pos, 1), "load": load, "cur": cur, "held": bool(still)}
         step("drop");   mv.gripper(g_open, wait=0.5)
         if "above_bin" in plan:
-            if "drop_line" in plan and len(plan["drop_line"]) > 1:
+            if BIN_REACH:                                # user 08:55: after the drop STRAIGHT UP along z, nothing sideways
+                z0_ = kin.fk_xyz(mv.q)[2]
+                if (not rise_vertical(mv, plan["calib"], DROP_EXIT_MM, step=step) and abs(kin.fk_xyz(mv.q)[2] - z0_) < 1.0
+                        and "drop_line" in plan and len(plan["drop_line"]) > 1):
+                    mv.follow(plan["drop_line"][::-1][1:], peak_deg_s=25)   # could not rise at all: the line it came down
+            elif "drop_line" in plan and len(plan["drop_line"]) > 1:
                 mv.follow(plan["drop_line"][::-1][1:], peak_deg_s=25)     # straight back up out of the bin
-            mv.move(plan["above_bin"], settle_s=0.2)     # fingers out of the bin before anything else
+            if not BIN_REACH:
+                mv.move(plan["above_bin"], settle_s=0.2)     # fingers out of the bin before anything else
             if DROP_UP_OUT:                              # user 07:35: green + yellow bins were dragged -> straight UP high,
                 tz_ = table_z(plan["calib"]); T_ = kin.fk(mv.q); tip_ = T_[:3, 3]   # then AWAY from the bin at that height
                 up_ = np.r_[tip_[:2], max(tip_[2], tz_ + DROP_EXIT_MM)]
@@ -1279,9 +1318,16 @@ def pick_place(mv, plan, skill, step=lambda name: None, vis=None, assist=None, p
                     step("up out of the bin"); mv.follow(p_[1:], peak_deg_s=25)
                 r_ = float(np.hypot(*up_[:2]))
                 back_ = np.r_[up_[:2] * max(REACH_MM[0] + 40.0, r_ - 120.0) / max(r_, 1.0), up_[2]]
-                q_b, e_b = _ik_any(back_, mv.q, [np.array([0, 0, -1.0]), kin.fk(mv.q)[:3, 2]])
-                if e_b < 10:
-                    step("away from the bin (high)"); mv.move(q_b, settle_s=0.1)
+                if BIN_REACH:                            # straight horizontal line at the exit height (no joint-space dip)
+                    T_ = kin.fk(mv.q); tip_ = T_[:3, 3]
+                    back_[2] = max(back_[2], tip_[2])
+                    p_b, e_lb = line(tip_, back_, mv.q, T_[:3, 2], step_mm=10)
+                    if tip_[2] >= tz_ + G1_BIN_RIM_MM + 60 and e_lb <= 6 and len(p_b) > 1:
+                        step("away from the bin (high)"); mv.follow(p_b[1:], peak_deg_s=40)
+                else:
+                    q_b, e_b = _ik_any(back_, mv.q, [np.array([0, 0, -1.0]), kin.fk(mv.q)[:3, 2]])
+                    if e_b < 10:
+                        step("away from the bin (high)"); mv.move(q_b, settle_s=0.1)
     else:
         mv.gripper(g_open, wait=0.3)
     if isinstance(end_pose, str) and end_pose == "stay":
