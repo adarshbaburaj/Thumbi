@@ -439,7 +439,34 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     if best is None:
         cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
         print(f"STOP: no pour pose beside the bowl (rejections: {why_not})"); return None
-    B = best[1]; plan, world, tip_for, tool_axis = B["plan"], B["world"], B["tip_for"], B["tool_axis"]
+    B = best[1]
+    TP = None
+    if TILT_POUR:                                            # 29 Nov: cup-tilt pour replaces the roll pour when it plans
+        try:
+            t_t = time.time()
+            plan_t = grasp_for(TILT_GRASP_DEG, cxy, c_, sk, D, TILT_GRIP_H_MM); M_t = cup_model(plan_t, cxy, TZ)
+            def world_t(q, pts=M_t["pts_t"]):
+                T = kin.fk(q); return T[:3, 3] + (T[:3, :3] @ pts.T).T
+            keep_t = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM
+            def bad_t(Pw, allow_table=False):
+                dh = np.linalg.norm(Pw[:, :2] - centre, axis=1); zz = Pw[:, 2] - TZ
+                if ((dh < keep_t) & (zz < A.bowl_h + SWEEP_CLEAR_MM)).any():
+                    return "bowl"
+                if hits_obstacle(Pw):
+                    return "obstacle"
+                return None if allow_table or not (zz < TABLE_CLEAR_MM).any() else "table"
+            TP = plan_tilt_pour(M_t, centre, rad, TZ, plan_t["q_lift"], lambda P_: bad_t(P_) is not None, world_t)
+            print(f"tilt pour: {'OK' if TP else 'none'} ({time.time() - t_t:.1f} s"
+                  + (f", start {np.round(TP['start']).tolist()} side {TP['dphi']:+d} deg, cup bottom {TP['z_b']:.0f} mm, "
+                     f"tip r <= {TP['tip_r']:.0f})" if TP else ") -> roll pour"), flush=True)
+            if TP is not None:
+                B = dict(B, tilt=TILT_GRASP_DEG, plan=plan_t, q_o=TP["path"][0], world=world_t, bad=bad_t,
+                         tool_axis=lambda xy, t=TILT_GRASP_DEG: tool_axis_t(xy, t),
+                         tip_for=None, z_b=TP["z_b"], spot=TP["start"])
+                grip_h = TILT_GRIP_H_MM; sk = sk
+        except ValueError as e:
+            print(f"tilt pour: no {TILT_GRASP_DEG:.0f} deg grasp ({e}) -> roll pour", flush=True)
+    plan, world, tip_for, tool_axis = B["plan"], B["world"], B["tip_for"], B["tool_axis"]
 
     def ik_line(p0, p1, seed, n):                                # straight line, tool tilt kept, whole cup checked
         out, q_ = [], np.array(seed, float)
@@ -453,7 +480,10 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     p_lift = kin.fk_xyz(plan["q_lift"]); p_spot = kin.fk_xyz(B["q_o"])
     z_carry = max(p_lift[2], p_spot[2], TZ + A.bowl_h + SWEEP_CLEAR_MM + 25 + (p_lift[2] - (TZ + 0)) * 0)
     # carry height: the cup bottom clears the rim when crossing; then straight down beside the bowl
-    z_carry = max(z_carry, tip_for(B["spot"], A.bowl_h + SWEEP_CLEAR_MM + 15)[2])
+    if tip_for is not None:
+        z_carry = max(z_carry, tip_for(B["spot"], A.bowl_h + SWEEP_CLEAR_MM + 15)[2])
+    else:                                                    # tilt pour: cup bottom clears the rim while crossing
+        z_carry = max(z_carry, p_spot[2] + max(0.0, A.bowl_h + SWEEP_CLEAR_MM + 15 - B["z_b"]))
     top = np.array([p_lift[0], p_lift[1], z_carry]); over = np.array([p_spot[0], p_spot[1], z_carry])
     rise = ik_line(p_lift, top, plan["q_lift"], 8)
     across = ik_line(top, over, rise[-1], 14) if rise is not None else None
@@ -461,13 +491,19 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     if rise is None or across is None or down is None:
         cv2.imwrite(str(OUT / "pour_plan.jpg"), vis); print("STOP: no clear upright carry (rise / across / down) to the pour spot"); return None
     across = np.vstack([across, down])
-    q_over = across[-1].copy()
-    q_p = q_over.copy(); q_p[4] += B["sgn"] * B["roll"]
-    path = np.array([q_over + (q_p - q_over) * f_ for f_ in np.linspace(0, 1, 16)])
-    dump_path = None
-    if B.get("dump"):
-        q_d = q_over.copy(); q_d[4] += B["sgn"] * B["dump"]
-        dump_path = np.array([q_p + (q_d - q_p) * f_ for f_ in np.linspace(0, 1, 10)])
+    if TP is not None:                                       # tilt pour: fast to the entry tilt, then slowly to 180
+        across = np.vstack([across, TP["path"][0]])
+        q_over = TP["path"][0].copy()
+        i_e = int(np.searchsorted(TP["thetas"], TILT_ENTRY_DEG))
+        path = TP["path"][: i_e + 1]; dump_path = TP["path"][i_e:]
+    else:
+        q_over = across[-1].copy()
+        q_p = q_over.copy(); q_p[4] += B["sgn"] * B["roll"]
+        path = np.array([q_over + (q_p - q_over) * f_ for f_ in np.linspace(0, 1, 16)])
+        dump_path = None
+        if B.get("dump"):
+            q_d = q_over.copy(); q_d[4] += B["sgn"] * B["dump"]
+            dump_path = np.array([q_p + (q_d - q_p) * f_ for f_ in np.linspace(0, 1, 10)])
     sp, dc = B["spot"], B["d_low"]
     cv2.circle(vis, px_of(sp, A.bowl_h, c_, TZ), 8, (0, 165, 255), -1)
     cv2.circle(vis, px_of(B["low"][:2], A.bowl_h, c_, TZ), 6, (255, 0, 255), -1)
@@ -475,7 +511,13 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     cv2.putText(vis, f"{arm}: tilt {B['tilt']:.0f}, cup bottom {B['z_b']:.0f} mm beside bowl, roll {B['sgn'] * B['roll']:+.0f}",
                 (10, 470), 0, 0.5, (0, 0, 0), 2)
     cv2.imwrite(str(OUT / "pour_plan.jpg"), vis)
-    print(f"POUR PLAN (upright, beside the bowl): {arm} arm side-grasps at {grip_h:.0f} mm, tool tilt {B['tilt']:.0f}; carries "
+    if TP is not None:
+        print(f"POUR PLAN (cup tilt): {arm} arm side-grasps at {grip_h:.0f} mm, tool tilt {B['tilt']:.0f}; carries upright at "
+              f"{z_carry - TZ:.0f} mm to the start beside the bowl {np.round(TP['start']).tolist()} (cup bottom {TP['z_b']:.0f} mm); "
+              f"tilts to {TILT_ENTRY_DEG:.0f} deg (mouth {TILT_ENTRY_IN_MM:.0f} mm inside the rim), then slowly to 180 deg "
+              f"(mouth {TILT_END_Z_MM:.0f} mm over the rim, on the bowl centre)", flush=True)
+    else:
+      print(f"POUR PLAN (upright, beside the bowl): {arm} arm side-grasps at {grip_h:.0f} mm, tool tilt {B['tilt']:.0f}; carries "
           f"upright over at {z_carry - TZ:.0f} mm, down beside the bowl to cup bottom {B['z_b']:.0f} mm at "
           f"{np.round(sp).tolist()} (tip r {B['tip_r']:.0f}); rolls {B['sgn'] * B['roll']:+.0f} deg (then slowly to {(B['sgn'] * B['dump']) if B.get('dump') else 0:+.0f}) -> lowest lip point "
           f"{dc:.0f} mm from the bowl centre (radius {rad:.0f}), {B['low'][2] - TZ:.0f} mm high", flush=True)
@@ -486,7 +528,9 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
                      "mouth_at_pour": B["mouth"].tolist(), "lip_low_at_pour": B["low"].tolist(), "mouth_to_bowl_centre_mm": dc,
                      "bowl_centre": centre.tolist(), "bowl_radius": rad, "carry_z": float(z_carry - TZ),
                      "dump": (B["sgn"] * B["dump"]) if B.get("dump") else None},
-                what=f"wrist roll {B['sgn'] * B['roll']:+.0f} deg" + (f", then slowly to {B['sgn'] * B['dump']:+.0f}" if B.get("dump") else ""))
+                what=(f"cup tilt to {TILT_ENTRY_DEG:.0f} deg, then slowly to 180 (inverted over the bowl centre)" if TP is not None else
+                      f"wrist roll {B['sgn'] * B['roll']:+.0f} deg" + (f", then slowly to {B['sgn'] * B['dump']:+.0f}" if B.get("dump") else "")),
+                tilt_pour=TP is not None)
 
 # ------------------------------------------------------------------------------------------------ 29 Nov pour library
 # IK is ~48 ms per pose on the Orin, so searching pour poses live takes minutes. The pouring arm's "cup upright,
@@ -659,6 +703,100 @@ def draw_zones(vis, zone, cal, arm, TZ, step=10.0, cup_zone=True):
                     if 0 <= u < vis.shape[1] and 160 <= v < vis.shape[0]:
                         cv2.circle(over, (int(u), int(v)), 2, (255, 120, 0), -1)
     cv2.addWeighted(over, 0.35, vis, 0.65, 0, vis)
+
+
+# ------------------------------------------------------------------------------------------------ 29 Nov cup-tilt pour
+# User 29 Nov: "at ~100 deg it should be pouring into the bowl; fully upside down it should hang perfectly over the
+# CENTRE of the bowl". A wrist ROLL about the 60-70 deg tilted tool axis can never turn the cup upside down (max tilt
+# = 2 x the angle between cup and roll axis, ~120-140 deg). So the pour is planned on the CUP itself: for each tilt
+# theta (cup axis = cos(theta) z + sin(theta) d, d = towards the bowl centre) all 5 joints are solved (numeric DLS on
+# FK) so the MOUTH CENTRE follows: upright start beside the bowl -> just inside the rim at TILT_ENTRY_DEG -> over the
+# bowl centre, TILT_END_Z_MM above the rim, at 180 deg. Whole cylinder checked against bowl / table / holding gripper.
+TILT_POUR = True                # 29 Nov user: cup tilt pour (100 deg into the bowl, 180 deg inverted over the centre)
+TILT_GRASP_DEG = 80.0           # needs a near-horizontal side grasp ...
+TILT_GRIP_H_MM = 75.0           # ... higher on the cup (offline IK: only this reaches 180 deg; 60-70 deg grasps stop at 66-90)
+TILT_ENTRY_DEG = 100.0
+TILT_END_DEG = 180.0
+TILT_STEP_DEG = 6.0
+TILT_ENTRY_IN_MM = 18.0         # mouth centre this far inside the rim at the entry tilt
+TILT_ENTRY_Z_MM = 40.0          # ... and this far above the rim
+TILT_END_Z_MM = 30.0            # inverted: cup mouth this far above the bowl rim, centred on the bowl
+TILT_SLOW_DEG_S = 10.0          # entry -> 180: slow
+TILT_FAST_DEG_S = 25.0
+
+
+def ik_cup(M, mouth, axis, seed, iters=60):
+    """Joints putting the cup MOUTH centre at `mouth` (mm) with the cup axis (bottom -> mouth) along `axis`."""
+    lo = np.rad2deg([kin.LIMITS[j][0] for j in kin.JOINTS]); hi = np.rad2deg([kin.LIMITS[j][1] for j in kin.JOINTS])
+    mt = M["bottom_t"] + A.cup_h * M["axis_t"]
+
+    def res(q):
+        T = kin.fk(q); m = T[:3, 3] + T[:3, :3] @ mt; a = T[:3, :3] @ M["axis_t"]
+        return np.r_[m - mouth, 120.0 * (a - axis)]
+    q = np.clip(np.asarray(seed, float), lo + 1, hi - 1); r = res(q)
+    for _ in range(iters):
+        if np.linalg.norm(r[:3]) < 1.0 and np.linalg.norm(r[3:]) < 2.0:
+            break
+        Jm = np.zeros((6, 5))
+        for k in range(5):
+            dq = np.zeros(5); dq[k] = 0.3
+            Jm[:, k] = (res(q + dq) - r) / 0.3
+        step = np.linalg.solve(Jm.T @ Jm + 0.5 * np.eye(5), -Jm.T @ r)
+        step = np.clip(step, -8, 8)
+        q = np.clip(q + step, lo + 1, hi - 1); r = res(q)
+    ang = float(np.degrees(np.arcsin(min(1.0, np.linalg.norm(r[3:]) / 120.0))))
+    return q, float(np.linalg.norm(r[:3])), ang
+
+
+def smooth01(t):
+    t = float(np.clip(t, 0, 1)); return t * t * (3 - 2 * t)
+
+
+def plan_tilt_pour(M, centre, rad, TZ, seed, bad, world, arm_r_max=POUR_SPOT_MAX_R + 30):
+    """Search the upright start beside the bowl (direction around the bowl x distance x cup height) for which the
+    whole 0 -> 180 deg cup tilt is solvable and clear. Returns dict(path, thetas, start, d, ...) or None."""
+    H = A.cup_h; z_up = np.array([0, 0, 1.0])
+    c = np.asarray(centre, float)
+    E_h = TZ + A.bowl_h + TILT_ENTRY_Z_MM; C3 = np.r_[c, TZ + A.bowl_h + TILT_END_Z_MM]
+    best = None; tried = 0
+    base_dir = -c / np.linalg.norm(c)                                  # bowl -> pouring arm base
+    for dphi in (90, -90, 75, -75, 105, -105, 60, -60, 0):
+        a_ = np.radians(dphi)
+        u = np.array([np.cos(a_) * base_dir[0] - np.sin(a_) * base_dir[1], np.sin(a_) * base_dir[0] + np.cos(a_) * base_dir[1]])
+        d = -u                                                         # start S = c + u*Ds; tipping direction d -> centre
+        for Ds in (rad + BOWL_WALL_MM + SWEEP_CLEAR_MM + A.cup_d / 2 + 4, rad + 55):
+            S = c + u * Ds
+            if np.hypot(*S) > arm_r_max:
+                continue
+            for z_b in (25.0, 45.0, 65.0):
+                tried += 1
+                m0 = np.r_[S, TZ + z_b + H]
+                q, e, ea = ik_cup(M, m0, z_up, seed)
+                if e > 4 or ea > 4 or bad(world(q)):
+                    continue
+                E3 = np.r_[c - d * (rad - TILT_ENTRY_IN_MM), E_h]
+                path, th = [q], [0.0]; ok = True
+                for t in np.arange(TILT_STEP_DEG, TILT_END_DEG + 0.1, TILT_STEP_DEG):
+                    m = m0 + (E3 - m0) * smooth01(t / TILT_ENTRY_DEG) if t <= TILT_ENTRY_DEG else \
+                        E3 + (C3 - E3) * smooth01((t - TILT_ENTRY_DEG) / (TILT_END_DEG - TILT_ENTRY_DEG))
+                    ax = np.cos(np.radians(t)) * z_up + np.sin(np.radians(t)) * np.r_[d, 0]
+                    q, e, ea = ik_cup(M, m, ax, path[-1])
+                    if e > 4 or ea > 4 or np.abs(q - path[-1]).max() > 20 or bad(world(q)):
+                        ok = False; break
+                    path.append(q); th.append(float(t))
+                if not ok:
+                    continue
+                P = np.array(path); tip_r = max(float(np.hypot(*kin.fk(q_)[:2, 3])) for q_ in P)
+                travel = float(np.abs(np.diff(P, axis=0)).sum())
+                score = tip_r + 0.1 * travel
+                if best is None or score < best["score"]:
+                    best = dict(path=P, thetas=np.array(th), start=S, d=d, z_b=z_b, dphi=dphi, Ds=Ds, score=score,
+                                tip_r=tip_r, travel=travel, mouth_end=C3, entry=E3)
+        if best is not None:
+            break                                                      # first working direction is enough
+    if best is not None:
+        best["tried"] = tried
+    return best
 
 
 # ------------------------------------------------------------------------------------------------ 29 Nov --inspect
@@ -1049,6 +1187,7 @@ LIP_GRIP_DEPTH_MM = 20.0        # fingertips this far below the rim top
 LIP_OUT_MM = 8.0
 LIP_OPEN_PCT = 50.0
 LIP_HOVER_MM = 30.0             # hover this far above the rim before the straight descent
+LIP_LEAN_DEG = 20.0             # 29 Nov user: the holding arm keeps OUT of the pour: gripper leans back (wrist outside the bowl)
 
 
 def lip_poses(b_xy, rad, TZ, seed, v=None):
@@ -1059,7 +1198,9 @@ def lip_poses(b_xy, rad, TZ, seed, v=None):
     v = np.asarray(v, float) / np.linalg.norm(v)
     face = np.asarray(b_xy, float) + v * (rad + BOWL_WALL_MM + LIP_OUT_MM)
     z_g = TZ + A.bowl_h - LIP_GRIP_DEPTH_MM; z_h = TZ + A.bowl_h + LIP_HOVER_MM
-    q0, e0 = kin.ik(np.r_[face, z_h], seed, down=True)
+    tl = np.radians(LIP_LEAN_DEG)
+    axz = np.r_[-v * np.sin(tl), -np.cos(tl)]                         # wrist -> fingertips: down and slightly inward
+    q0, e0 = kin.ik(np.r_[face, z_h], seed, down=False, axis=axz)
     if e0 > 4:
         return None
     lo_r, hi_r = np.rad2deg(kin.LIMITS["wrist_roll"]); best = None
@@ -1069,16 +1210,16 @@ def lip_poses(b_xy, rad, TZ, seed, v=None):
             x = kin.fk(q1)[:3, 0][:2]; x = x / max(1e-6, np.linalg.norm(x))
             ang = np.degrees(np.arctan2(x[0] * v[1] - x[1] * v[0], x @ v))
             q1[4] += sgn * ang
-            q1, _ = kin.ik(np.r_[face, z_h], q1, down=True)           # roll held, position re-solved
+            q1, _ = kin.ik(np.r_[face, z_h], q1, down=False, axis=axz)   # roll held, position re-solved
         x = kin.fk(q1)[:3, 0][:2]; x = x / max(1e-6, np.linalg.norm(x))
         if x @ v > 0.97 and lo_r + 3 <= q1[4] <= hi_r - 3 and np.linalg.norm(kin.fk_xyz(q1) - np.r_[face, z_h]) < 4:
             best = q1; break
     if best is None:
         return None
-    q_g, e = kin.ik(np.r_[face, z_g], best, down=True)
+    q_g, e = kin.ik(np.r_[face, z_g], best, down=False, axis=axz)
     if e > 4:
         return None
-    return dict(q_hover=best, q_grip=q_g, face=face, v=v, z_g=z_g, z_h=z_h)
+    return dict(q_hover=best, q_grip=q_g, face=face, v=v, z_g=z_g, z_h=z_h, axis=axz)
 
 
 def lip_grip(mo, b_xy, rad, TZ, cam, arm, v, say, gdir):
@@ -1097,7 +1238,8 @@ def lip_grip(mo, b_xy, rad, TZ, cam, arm, v, say, gdir):
         cv2.imwrite(str(gdir / "lip_hover_wrist.jpg"), cam.fresh(f"{arm}_wrist", settle_frames=2))
     except Exception:
         pass
-    path, err = down_line(np.r_[P["face"], P["z_h"]], np.r_[P["face"], P["z_g"]], P["q_hover"], step_mm=3)
+    path, err = execute.line(np.r_[P["face"], P["z_h"]], np.r_[P["face"], P["z_g"]], P["q_hover"], P["axis"], step_mm=3)
+    path = path if err <= 4 else None
     if path is None:
         return dict(ok=False, why=f"no straight descent beside the wall ({err:.0f} mm)")
     say("lip grip: straight down beside the wall")
@@ -1122,8 +1264,9 @@ def lip_grip(mo, b_xy, rad, TZ, cam, arm, v, say, gdir):
 def lip_release(mo, TZ):
     """Open, then STRAIGHT UP (fingers are inside the bowl: never sideways first)."""
     mo.gripper(LIP_OPEN_PCT, wait=0.5)
-    tip = kin.fk_xyz(mo.q)
-    up, _ = down_line(tip, np.r_[tip[:2], TZ + A.bowl_h + LIP_HOVER_MM + 20], mo.q)
+    T_ = kin.fk(mo.q); tip = T_[:3, 3]                                # straight up, keeping the lean
+    up, e_ = execute.line(tip, np.r_[tip[:2], TZ + A.bowl_h + LIP_HOVER_MM + 20], mo.q, T_[:3, 2], step_mm=4)
+    up = up if e_ <= 4 else None
     if up is not None:
         mo.follow(np.vstack([mo.q, up]), peak_deg_s=15)
 
@@ -1613,10 +1756,11 @@ def run_live(J, cam, ui=None):
         mv_.follow(np.vstack([q_l, rise]), peak_deg_s=20)            # straight up above the pick spot
         mv_.follow(np.vstack([rise[-1], across]), peak_deg_s=20)     # level line at pour height over the rim
         mv_.move(q_over, settle_s=0.3)
-        print(f"  POUR: {J['what']}", flush=True); mv_.follow(path, peak_deg_s=POUR_ROLL_DEG_S)
+        tp_ = J.get("tilt_pour")
+        print(f"  POUR: {J['what']}", flush=True); mv_.follow(path, peak_deg_s=TILT_FAST_DEG_S if tp_ else POUR_ROLL_DEG_S)
         dp_ = J.get("dump_path")
-        if dp_ is not None:                                   # 29 Nov user: slowly on to 130-140 deg = empty it
-            print("  dump: slow roll", flush=True); mv_.follow(dp_, peak_deg_s=POUR_DUMP_DEG_S)
+        if dp_ is not None:                                   # 29 Nov user: slowly on = empty it
+            print("  dump: slow", flush=True); mv_.follow(dp_, peak_deg_s=TILT_SLOW_DEG_S if tp_ else POUR_DUMP_DEG_S)
         time.sleep(A.hold_s)
         print("  level again", flush=True)
         if dp_ is not None:
