@@ -101,7 +101,7 @@ def dark_objects(img, min_px=1200, max_px=60000):
             continue
         if x <= 1 or y <= 1 or x + w >= W - 1 or y + h >= H - 1:      # cut by the frame edge (arms, cables, tape)
             continue
-        if cen[i][1] <= top_line + 5:                                # centre above / on the top tape = arms, cables
+        if cen[i][1] < top_line - 8:                                 # centre clearly above the top tape = arms, cables
             continue                                                 # (29 Nov: a bowl TOUCHING the tape is kept)
         cs, _ = cv2.findContours((lab == i).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         c = max(cs, key=cv2.contourArea)
@@ -543,8 +543,9 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     if TP is not None:
         print(f"POUR PLAN (cup tilt): {arm} arm side-grasps at {grip_h:.0f} mm, tool tilt {B['tilt']:.0f}; carries upright at "
               f"{z_carry - TZ:.0f} mm to the start beside the bowl {np.round(TP['start']).tolist()} (cup bottom {TP['z_b']:.0f} mm); "
-              f"tilts to {TILT_ENTRY_DEG:.0f} deg (mouth {TILT_ENTRY_IN_MM:.0f} mm inside the rim), then slowly to 180 deg "
-              f"(mouth {TILT_END_Z_MM:.0f} mm over the rim, on the bowl centre)", flush=True)
+              f"turns about a fixed pivot {np.round(TP['pivot'] - np.r_[0, 0, TZ]).tolist()} (arc aimed so 180 deg would be centred "
+              f"on the bowl): fast to {TILT_ENTRY_DEG:.0f} deg, slowly to {TILT_END_DEG:.0f} deg; lip at the end "
+              f"{np.linalg.norm(TP['lip_end'][:2] - centre):.0f} mm from the bowl centre, {TP['lip_end'][2] - TZ:.0f} mm high", flush=True)
     else:
       print(f"POUR PLAN (upright, beside the bowl): {arm} arm side-grasps at {grip_h:.0f} mm, tool tilt {B['tilt']:.0f}; carries "
           f"upright over at {z_carry - TZ:.0f} mm, down beside the bowl to cup bottom {B['z_b']:.0f} mm at "
@@ -557,7 +558,7 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
                      "mouth_at_pour": B["mouth"].tolist(), "lip_low_at_pour": B["low"].tolist(), "mouth_to_bowl_centre_mm": dc,
                      "bowl_centre": centre.tolist(), "bowl_radius": rad, "carry_z": float(z_carry - TZ),
                      "dump": (B["sgn"] * B["dump"]) if B.get("dump") else None},
-                what=(f"cup tilt to {TILT_ENTRY_DEG:.0f} deg, then slowly to 180 (inverted over the bowl centre)" if TP is not None else
+                what=(f"cup arc to {TILT_ENTRY_DEG:.0f} deg, then slowly to {TILT_END_DEG:.0f} deg" if TP is not None else
                       f"wrist roll {B['sgn'] * B['roll']:+.0f} deg" + (f", then slowly to {B['sgn'] * B['dump']:+.0f}" if B.get("dump") else "")),
                 tilt_pour=TP is not None)
 
@@ -744,8 +745,12 @@ def draw_zones(vis, zone, cal, arm, TZ, step=10.0, cup_zone=True):
 TILT_POUR = True                # 29 Nov user: cup tilt pour (100 deg into the bowl, 180 deg inverted over the centre)
 TILT_GRASP_DEG = 80.0           # needs a near-horizontal side grasp ...
 TILT_GRIP_H_MM = 75.0           # ... higher on the cup (offline IK: only this reaches 180 deg; 60-70 deg grasps stop at 66-90)
-TILT_ENTRY_DEG = 100.0
-TILT_END_DEG = 180.0
+TILT_ENTRY_DEG = 70.0           # 29 Nov user: fast to here (rice starts to flow ~65-70 deg with the cup 1/3 full) ...
+TILT_END_DEG = 125.0            # ... then slowly to 120-130 deg (user: NOT 180; 180 only defines the arc, see below)
+TILT_ARC_TO_DEG = 180.0         # the arc is a rotation about a fixed pivot chosen so that AT 180 the inverted cylinder
+                                # would hang centred over the bowl (user: "if it did 180 it would be perfect centre")
+TILT_LIP_FROM_DEG = 65.0        # from this tilt on, the lowest lip point must be inside the rim (rice flowing)
+TILT_LIP_IN_MM = 8.0
 TILT_STEP_DEG = 6.0
 TILT_ENTRY_IN_MM = 18.0         # mouth centre this far inside the rim at the entry tilt
 TILT_ENTRY_Z_MM = 40.0          # ... and this far above the rim
@@ -782,45 +787,59 @@ def smooth01(t):
 
 
 def plan_tilt_pour(M, centre, rad, TZ, seed, bad, world, arm_r_max=POUR_SPOT_MAX_R + 30):
-    """Search the upright start beside the bowl (direction around the bowl x distance x cup height) for which the
-    whole 0 -> 180 deg cup tilt is solvable and clear. Returns dict(path, thetas, start, d, ...) or None."""
+    """29 Nov user: the cup turns about ONE fixed horizontal pivot, placed halfway between the upright cup centre at the
+    start and the centre the inverted cup would have over the bowl (mouth TILT_END_Z_MM over the rim, axis through the
+    bowl centre) -> continuing the arc to 180 deg would hang it centred over the bowl. The pour stops at TILT_END_DEG.
+    Search: start direction around the bowl x distance x cup height; every 6 deg all 5 joints solved for the cup
+    centre + axis; whole cylinder clear; from TILT_LIP_FROM_DEG the lowest lip point inside the rim."""
     H = A.cup_h; z_up = np.array([0, 0, 1.0])
     c = np.asarray(centre, float)
-    E_h = TZ + A.bowl_h + TILT_ENTRY_Z_MM; C3 = np.r_[c, TZ + A.bowl_h + TILT_END_Z_MM]
     best = None; tried = 0
     base_dir = -c / np.linalg.norm(c)                                  # bowl -> pouring arm base
-    for dphi in (90, -90, 75, -75, 105, -105, 60, -60, 0):
+    mid_t = M["bottom_t"] + 0.5 * H * M["axis_t"]
+    lo = np.rad2deg([kin.LIMITS[j][0] for j in kin.JOINTS]); hi = np.rad2deg([kin.LIMITS[j][1] for j in kin.JOINTS])
+
+    def ik_mid(cen, axis, seed_):                                     # cup MIDDLE + axis (ik_cup solves the mouth)
+        return ik_cup(M, cen + 0.5 * H * axis, axis, seed_)
+    for dphi in (90, -90, 75, -75, 105, -105, 60, -60, 120, -120, 0):
         a_ = np.radians(dphi)
         u = np.array([np.cos(a_) * base_dir[0] - np.sin(a_) * base_dir[1], np.sin(a_) * base_dir[0] + np.cos(a_) * base_dir[1]])
-        d = -u                                                         # start S = c + u*Ds; tipping direction d -> centre
-        for Ds in (rad + BOWL_WALL_MM + SWEEP_CLEAR_MM + A.cup_d / 2 + 4, rad + 55):
+        d = -u; d3 = np.r_[d, 0.0]; n = np.cross(z_up, d3)               # tip towards d: rotation axis n = z x d
+        for Ds in (rad + BOWL_WALL_MM + SWEEP_CLEAR_MM + A.cup_d / 2 + 4, rad + 55, rad + 70):
             S = c + u * Ds
             if np.hypot(*S) > arm_r_max:
                 continue
             for z_b in (25.0, 45.0, 65.0):
                 tried += 1
-                m0 = np.r_[S, TZ + z_b + H]
-                q, e, ea = ik_cup(M, m0, z_up, seed)
+                S3 = np.r_[S, TZ + z_b + H / 2]
+                C3 = np.r_[c, TZ + A.bowl_h + TILT_END_Z_MM + H / 2]
+                Pv = (S3 + C3) / 2.0
+                q, e, ea = ik_mid(S3, z_up, seed)
                 if e > 4 or ea > 4 or bad(world(q)):
                     continue
-                E3 = np.r_[c - d * (rad - TILT_ENTRY_IN_MM), E_h]
-                path, th = [q], [0.0]; ok = True
+                path, th = [q], [0.0]; ok = True; lip_end = None
                 for t in np.arange(TILT_STEP_DEG, TILT_END_DEG + 0.1, TILT_STEP_DEG):
-                    m = m0 + (E3 - m0) * smooth01(t / TILT_ENTRY_DEG) if t <= TILT_ENTRY_DEG else \
-                        E3 + (C3 - E3) * smooth01((t - TILT_ENTRY_DEG) / (TILT_END_DEG - TILT_ENTRY_DEG))
-                    ax = np.cos(np.radians(t)) * z_up + np.sin(np.radians(t)) * np.r_[d, 0]
-                    q, e, ea = ik_cup(M, m, ax, path[-1])
+                    tr = np.radians(t)
+                    R = np.cos(tr) * np.eye(3) + np.sin(tr) * np.array([[0, -n[2], n[1]], [n[2], 0, -n[0]], [-n[1], n[0], 0]]) \
+                        + (1 - np.cos(tr)) * np.outer(n, n)
+                    cen = Pv + R @ (S3 - Pv); ax = R @ z_up
+                    q, e, ea = ik_mid(cen, ax, path[-1])
                     if e > 4 or ea > 4 or np.abs(q - path[-1]).max() > 20 or bad(world(q)):
                         ok = False; break
+                    if t >= TILT_LIP_FROM_DEG:                         # rice flowing: lip inside the rim, above it
+                        T = kin.fk(q); L = T[:3, 3] + (T[:3, :3] @ M["lip_t"].T).T; low = L[np.argmin(L[:, 2])]
+                        if np.linalg.norm(low[:2] - c) > rad - TILT_LIP_IN_MM or low[2] - TZ < A.bowl_h + 3:
+                            ok = False; break
+                        lip_end = low
                     path.append(q); th.append(float(t))
                 if not ok:
                     continue
-                P = np.array(path); tip_r = max(float(np.hypot(*kin.fk(q_)[:2, 3])) for q_ in P)
-                travel = float(np.abs(np.diff(P, axis=0)).sum())
+                P_ = np.array(path); tip_r = max(float(np.hypot(*kin.fk(q_)[:2, 3])) for q_ in P_)
+                travel = float(np.abs(np.diff(P_, axis=0)).sum())
                 score = tip_r + 0.1 * travel
                 if best is None or score < best["score"]:
-                    best = dict(path=P, thetas=np.array(th), start=S, d=d, z_b=z_b, dphi=dphi, Ds=Ds, score=score,
-                                tip_r=tip_r, travel=travel, mouth_end=C3, entry=E3)
+                    best = dict(path=P_, thetas=np.array(th), start=S, d=d, z_b=z_b, dphi=dphi, Ds=Ds, score=score,
+                                tip_r=tip_r, travel=travel, mouth_end=C3 - np.r_[0, 0, H / 2], pivot=Pv, lip_end=lip_end)
         if best is not None:
             break                                                      # first working direction is enough
     if best is not None:
