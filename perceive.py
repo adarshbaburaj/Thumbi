@@ -808,8 +808,14 @@ class G1World:
             for t in self.tracks.values():
                 o = {k: v for k, v in t.items() if k != "contour"}
                 o["contour"] = t["contour"]
-                o["points"] = POINTS.get((t["shape"], t["size"]), 0) if t["shape"] else 0
-                o["id"] = f"t{t['tid']}_{t['colour']}_{(t['shape'] or '?').replace(' ', '_')}_{t['size'][0]}"
+                if DODECA_OUTLINE and t.get("shape") == "pentagonal prism" and dodeca_outline(t["contour"]):
+                    o["shape"] = "dodecahedron"; o["shape_src"] = "outline (VLM said prism)"
+                    if not t.get("outline_said"):
+                        t["outline_said"] = True
+                        print(f"  SHAPE FIX: t{t['tid']} {t['colour']} {t['size']}: VLM said pentagonal prism, outline is a "
+                              f"dodecahedron (round, >= 6 corners) -> dodecahedron", flush=True)
+                o["points"] = POINTS.get((o["shape"], t["size"]), 0) if o["shape"] else 0
+                o["id"] = f"t{t['tid']}_{t['colour']}_{(o['shape'] or '?').replace(' ', '_')}_{t['size'][0]}"
                 objs.append(o)
             return objs, {c: dict(b) for c, b in self.bins.items()}
 
@@ -1009,6 +1015,25 @@ BIN_COMPLETE = os.environ.get("CHAND_BIN_COMPLETE") == "1"
 # them: 24 of 33 table objects were rejected 'in bin', the world tracked 9. Now the TIGHT area: SAM bin mask (filled hull)
 # for every colour SAM found, else the VISIBLE colour outline; predicted outlines only aim the drops (unchanged).
 BIN_REJECT_TIGHT = os.environ.get("CHAND_BIN_REJECT_TIGHT", "1") != "0"
+# 20:50 user (R2 20:12: a 'pentagonal prism' went to the yellow bin - it was a large blue DODECAHEDRON; t1_yellow 'prism' too): seen from
+# above a dodecahedron shows a pentagon face ringed by faces and both VLMs say prism. Outline (14 real dodecas / 4 real standing prisms,
+# 15-20 h photos): dodeca hull roundness 0.95-0.98, 6-8 corners, aspect 1.00-1.11; standing prism 0.89-0.94, 5 corners (one 6 @ 0.91).
+# A 'pentagonal prism' track with roundness >= 0.955, >= 6 corners, aspect <= 1.15 -> dodecahedron (lying prism = rectangle: untouched).
+DODECA_OUTLINE = os.environ.get("CHAND_DODECA_OUTLINE", "1") != "0"
+
+
+def dodeca_outline(contour):
+    """True when a top-view outline looks like a dodecahedron (round decagon), not a standing pentagonal prism."""
+    try:
+        cc = np.asarray(contour, np.float32).reshape(-1, 1, 2)
+        hull = cv2.convexHull(cc); per = cv2.arcLength(hull, True)
+        if per <= 0:
+            return False
+        n = len(cv2.approxPolyDP(hull, 0.04 * per, True)); circ = 4 * np.pi * cv2.contourArea(hull) / per ** 2
+        (w, h) = cv2.minAreaRect(cc)[1]
+        return circ >= 0.955 and n >= 6 and max(w, h) <= 1.15 * max(1.0, min(w, h))
+    except Exception:
+        return False
 BIN_INSIDE_LINE = os.environ.get("CHAND_BIN_INSIDE_LINE", "1") != "0"
 # inner edge of the black tape, measured on the live top frame 28 Nov 13:40 (640x480; the bottom tape is below the image)
 BLACK_LINE_POLY = np.array([[38, 168], [591, 168], [628, 480], [1, 480]], np.float32)
