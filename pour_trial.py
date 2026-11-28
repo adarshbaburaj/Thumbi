@@ -99,8 +99,8 @@ def dark_objects(img, min_px=1200, max_px=60000):
             continue
         if x <= 1 or y <= 1 or x + w >= W - 1 or y + h >= H - 1:      # cut by the frame edge (arms, cables, tape)
             continue
-        if y <= top_line:                                            # above / on the top tape line = arms, cables
-            continue
+        if cen[i][1] <= top_line + 5:                                # centre above / on the top tape = arms, cables
+            continue                                                 # (29 Nov: a bowl TOUCHING the tape is kept)
         cs, _ = cv2.findContours((lab == i).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         c = max(cs, key=cv2.contourArea)
         fill = float(cv2.contourArea(c) / max(cv2.contourArea(cv2.convexHull(c)), 1))
@@ -1207,22 +1207,110 @@ def lip_poses(b_xy, rad, TZ, seed, v=None):
     if e0 > 4:
         return None
     lo_r, hi_r = np.rad2deg(kin.LIMITS["wrist_roll"]); best = None
-    for sgn in (1, -1):                                              # roll about the vertical tool axis: +x -> v
-        q1 = q0.copy()
-        for _ in range(3):
+    # 29 Nov live: +x outward needed a 176 deg wrist roll -> either finger may be the outside one (jaw axis along +-v),
+    # whichever needs the smaller roll from the seed
+    for want in (v, -v):
+        for sgn in (1, -1):                                          # roll about the tool axis: +x -> want
+            q1 = q0.copy()
+            for _ in range(3):
+                x = kin.fk(q1)[:3, 0][:2]; x = x / max(1e-6, np.linalg.norm(x))
+                ang = np.degrees(np.arctan2(x[0] * want[1] - x[1] * want[0], x @ want))
+                q1[4] += sgn * ang
+                q1, _ = kin.ik(np.r_[face, z_h], q1, down=False, axis=axz)   # roll held, position re-solved
             x = kin.fk(q1)[:3, 0][:2]; x = x / max(1e-6, np.linalg.norm(x))
-            ang = np.degrees(np.arctan2(x[0] * v[1] - x[1] * v[0], x @ v))
-            q1[4] += sgn * ang
-            q1, _ = kin.ik(np.r_[face, z_h], q1, down=False, axis=axz)   # roll held, position re-solved
-        x = kin.fk(q1)[:3, 0][:2]; x = x / max(1e-6, np.linalg.norm(x))
-        if x @ v > 0.97 and lo_r + 3 <= q1[4] <= hi_r - 3 and np.linalg.norm(kin.fk_xyz(q1) - np.r_[face, z_h]) < 4:
-            best = q1; break
+            if x @ want > 0.97 and lo_r + 3 <= q1[4] <= hi_r - 3 and np.linalg.norm(kin.fk_xyz(q1) - np.r_[face, z_h]) < 4:
+                dr = abs(q1[4] - float(np.asarray(seed, float)[4]))
+                if best is None or dr < best[1]:
+                    best = (q1, dr, bool(want @ v > 0))
     if best is None:
         return None
+    best, _, fixed_out = best
+    if not fixed_out:                                                # fixed finger inside: its face LIP_OUT_MM inside the wall
+        face = np.asarray(b_xy, float) + v * (rad - LIP_OUT_MM)
+        best, e1 = kin.ik(np.r_[face, z_h], best, down=False, axis=axz)
+        if e1 > 4:
+            return None
     q_g, e = kin.ik(np.r_[face, z_g], best, down=False, axis=axz)
     if e > 4:
         return None
-    return dict(q_hover=best, q_grip=q_g, face=face, v=v, z_g=z_g, z_h=z_h, axis=axz)
+    return dict(q_hover=best, q_grip=q_g, face=face, v=v, z_g=z_g, z_h=z_h, axis=axz, fixed_out=fixed_out)
+
+
+def wrist_wall(img):
+    """Wrist image at the lip: pink fingers (left/right inner edges, tip row) and the bowl's wall position along the
+    jaw axis at the fingertip row. The bowl = biggest grey (darker than the table, not pink) blob that is not a thin
+    line. Returns dict(left_in, right_in, tip_y, wall_x_near, bowl_side, w_px) or None."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV); S_, V = hsv[..., 1].astype(np.float32), hsv[..., 2].astype(np.float32)
+    pink = cv2.inRange(hsv, *perceive.PINK_HSV) > 0
+    n, lab, st, cen = cv2.connectedComponentsWithStats(pink.astype(np.uint8))
+    bl = sorted([i for i in range(1, n) if st[i][4] > 1500], key=lambda i: -st[i][4])[:2]
+    if len(bl) < 2:
+        return None
+    bl = sorted(bl, key=lambda i: cen[i][0])
+    ysL, xsL = np.nonzero(lab == bl[0]); ysR, xsR = np.nonzero(lab == bl[1])
+    left_in, right_in = float(xsL.max()), float(xsR.min()); tip_y = float(min(ysL.min(), ysR.min()))
+    bg = float(np.median(V[(S_ < 40) & ~pink])) if ((S_ < 40) & ~pink).any() else 200.0
+    grey = ((V < bg - 30) & (S_ < 90) & ~pink).astype(np.uint8)
+    grey = cv2.morphologyEx(grey, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n2, lab2, st2, _ = cv2.connectedComponentsWithStats(grey)
+    best = None
+    for i in range(1, n2):
+        x, y, w, h, a = st2[i]
+        if a < 4000:
+            continue
+        cs, _ = cv2.findContours((lab2 == i).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(cs, key=cv2.contourArea); hull = cv2.contourArea(cv2.convexHull(c))
+        if cv2.contourArea(c) / max(hull, 1) < 0.45 or min(w, h) < 40:   # thin tape line
+            continue
+        if best is None or a > best[0]:
+            best = (a, i, x, w)
+    if best is None:
+        return dict(left_in=left_in, right_in=right_in, tip_y=tip_y, wall_x_near=None)
+    m = lab2 == best[1]
+    band = m[int(max(0, tip_y - 40)): int(tip_y + 10)]
+    cols = np.nonzero(band.any(0))[0]
+    if len(cols) == 0:
+        return dict(left_in=left_in, right_in=right_in, tip_y=tip_y, wall_x_near=None)
+    mid = (left_in + right_in) / 2
+    side = "right" if cols.mean() > mid else "left"
+    wall = float(cols.min() if side == "right" else cols.max())      # the wall edge facing the jaws
+    return dict(left_in=left_in, right_in=right_in, tip_y=tip_y, wall_x_near=wall, bowl_side=side, w_px=float(best[3]))
+
+
+LIP_SEARCH = (0.0, 12.0, 12.0, 12.0, -48.0, -12.0)   # relative shifts towards the bowl centre between tries (mm)
+LIP_MM_PER_PX = 0.35            # wrist image scale at the rim (hover): bowl ~104 mm outer ~ 280-300 px
+LIP_TARGET_FRAC = 0.30          # wall at 30 % of the finger gap from the OUTSIDE finger
+
+
+def centre_lip(mo, P, cam, arm, say, gdir, tag, n_it=4):
+    """Nudge along the tool x (jaw) axis until the bowl wall sits in the finger gap near the outside finger."""
+    sgn = None; prev = None; log = []
+    for it in range(n_it):
+        mo.wait_arrival(tol=1.5, max_s=2.0); time.sleep(0.25)
+        im = cam.fresh(f"{arm}_wrist", settle_frames=2); W = wrist_wall(im)
+        cv2.imwrite(str(gdir / f"{tag}{it}_wrist.jpg"), im)
+        if W is None or W.get("wall_x_near") is None:
+            log.append({"it": it, "note": "wall/fingers not seen"}); say(f"lip centring {tag}{it}: wall not seen"); break
+        gap = W["right_in"] - W["left_in"]
+        # the outside finger is the one on the side AWAY from the bowl
+        outside_x = W["left_in"] if W["bowl_side"] == "right" else W["right_in"]
+        tgt = outside_x + (1 if W["bowl_side"] == "right" else -1) * LIP_TARGET_FRAC * gap
+        e_px = W["wall_x_near"] - tgt; e_mm = e_px * LIP_MM_PER_PX
+        log.append({"it": it, "wall": round(W["wall_x_near"]), "target": round(tgt), "e_mm": round(e_mm, 1), "side": W["bowl_side"]})
+        say(f"lip centring {tag}{it}: wall {e_mm:+.1f} mm from the target in the gap ({W['bowl_side']} side)")
+        if abs(e_mm) < 3.0:
+            break
+        if sgn is None:
+            sgn = -1.0                                               # right arm look run: +x moves the image +x
+        elif prev is not None and abs(e_mm) > abs(prev) + 1.0:
+            sgn = -sgn                                               # got worse: the other way
+        prev = e_mm
+        T = kin.fk(mo.q); d = float(np.clip(sgn * 0.8 * e_mm, -20, 20))
+        path, err = execute.line(T[:3, 3], T[:3, 3] + T[:3, 0] * d, mo.q, T[:3, 2], step_mm=3)
+        if err > 4:
+            log.append({"it": it, "note": "nudge not reachable"}); break
+        mo.follow(np.vstack([mo.q, path]), peak_deg_s=10)
+    return log
 
 
 def lip_grip(mo, b_xy, rad, TZ, cam, arm, v, say, gdir):
@@ -1241,19 +1329,42 @@ def lip_grip(mo, b_xy, rad, TZ, cam, arm, v, say, gdir):
         cv2.imwrite(str(gdir / "lip_hover_wrist.jpg"), cam.fresh(f"{arm}_wrist", settle_frames=2))
     except Exception:
         pass
-    path, err = execute.line(np.r_[P["face"], P["z_h"]], np.r_[P["face"], P["z_g"]], P["q_hover"], P["axis"], step_mm=3)
-    path = path if err <= 4 else None
-    if path is None:
-        return dict(ok=False, why=f"no straight descent beside the wall ({err:.0f} mm)")
-    say("lip grip: straight down beside the wall")
-    mo.follow(np.vstack([mo.q, path]), grip=LIP_OPEN_PCT, peak_deg_s=10)
-    try:
-        cv2.imwrite(str(gdir / "lip_down_wrist.jpg"), cam.fresh(f"{arm}_wrist", settle_frames=2))
-    except Exception:
-        pass
-    ff = mo.grasp_ff(execute.GRIP_CLOSED)
-    say(f"lip grip: contact {ff['contact']} pos {ff['pos']} load {ff['load']} -> {'HOLDING the lip' if ff['held'] else 'closed on air'}")
-    out = dict(ok=bool(ff["held"]), poses={k_: (v_.tolist() if hasattr(v_, "tolist") else v_) for k_, v_ in P.items()},
+    # 29 Nov live: the left arm came down 3-4 cm outside the wall (closed on air); wrist-image alignment is unreliable
+    # here (fingertips 20 mm below the rim, far nearer the camera than the wall) -> TOUCH search: close; on air open,
+    # rise above the rim, shift LIP_SEARCH_MM along the jaw axis (inward first: the observed miss), down, close again.
+    clog = []; ff = None
+    T0 = kin.fk(mo.q); x_in = -T0[:3, 0] if P.get("fixed_out", True) else T0[:3, 0]     # towards the bowl centre
+    x_in = np.r_[x_in[:2], 0.0] / max(1e-6, np.linalg.norm(x_in[:2]))
+    for k_, shift in enumerate(LIP_SEARCH):
+        T_ = kin.fk(mo.q); a3 = T_[:3, 3]
+        if shift:                                                    # above the rim: shift, then down again
+            up3 = np.r_[a3[:2], P["z_h"]]
+            path, err = execute.line(a3, up3, mo.q, T_[:3, 2], step_mm=3)
+            if err > 4:
+                break
+            mo.gripper(LIP_OPEN_PCT, wait=0.4); mo.follow(np.vstack([mo.q, path]), peak_deg_s=12)
+            path, err = execute.line(up3, up3 + x_in * shift, mo.q, T_[:3, 2], step_mm=3)
+            if err > 4:
+                clog.append({"try": k_, "note": "shift not reachable"}); continue
+            mo.follow(np.vstack([mo.q, path]), grip=LIP_OPEN_PCT, peak_deg_s=10)
+            T_ = kin.fk(mo.q); a3 = T_[:3, 3]
+        path, err = execute.line(a3, np.r_[a3[:2], P["z_g"]], mo.q, T_[:3, 2], step_mm=3)
+        if err > 4:
+            clog.append({"try": k_, "note": "descent not reachable"}); continue
+        say(f"lip grip try {k_ + 1}: straight down beside the wall" + (f" (shifted {shift:+.0f} mm towards the centre)" if shift else ""))
+        mo.follow(np.vstack([mo.q, path]), grip=LIP_OPEN_PCT, peak_deg_s=10)
+        try:
+            cv2.imwrite(str(gdir / f"try{k_ + 1}_down_wrist.jpg"), cam.fresh(f"{arm}_wrist", settle_frames=2))
+        except Exception:
+            pass
+        ff = mo.grasp_ff(execute.GRIP_CLOSED)
+        clog.append({"try": k_ + 1, "shift": shift, "contact": ff.get("contact"), "pos": ff.get("pos"), "held": bool(ff["held"])})
+        say(f"lip grip try {k_ + 1}: contact {ff['contact']} pos {ff['pos']} load {ff['load']} -> {'HOLDING the lip' if ff['held'] else 'closed on air'}")
+        if ff["held"]:
+            break
+    if ff is None:
+        return dict(ok=False, why="no reachable lip descent", centring=clog)
+    out = dict(ok=bool(ff["held"]), centring=clog, poses={k_: (v_.tolist() if hasattr(v_, "tolist") else v_) for k_, v_ in P.items()},
                close={k_: ff.get(k_) for k_ in ("contact", "held", "pos", "load")})
     if not ff["held"]:                                               # wall not between the jaws: open, back up
         mo.gripper(LIP_OPEN_PCT, wait=0.4)
