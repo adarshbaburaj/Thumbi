@@ -632,6 +632,7 @@ BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the 
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
 ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 2)   # 15:30 user: handovers only after N own binned (0 = off)
+BIN_TIP_TRY = __import__("os").environ.get("CHAND_BIN_TIP_TRY", "1") != "0"   # 16:20: ROS fingertip-on-bin refusal counts as a try
 # 15:55 user: manual drop nudge per arm + bin, mm in that arm's frame: CHAND_DROP_OFFSET="right:green:0,10;left:yellow:-5,0"
 DROP_OFFSETS = {(t_.split(":")[0], t_.split(":")[1]): tuple(float(v_) for v_ in t_.split(":")[2].split(","))
                 for t_ in (__import__("os").environ.get("CHAND_DROP_OFFSET") or "").split(";") if t_.count(":") == 2}
@@ -2575,8 +2576,10 @@ def g1_main():
                     print(f"  [{a}] {o['id']}: {MAX_TRIES} tries failed -> back of the queue", flush=True)
         except ValueError as e:
             rec["result"] = f"cannot plan: {e}"
-            if not ros_round:
+            if not ros_round or (BIN_TIP_TRY and "planned fingertips land on" in str(e)):
                 info["failed"][o["tid"]] = info["failed"].get(o["tid"], 0) + 1   # next grasp may be reachable
+                # 16:20 (live 15:44: left arm re-picked t20 63x in 23 s, each refused in 0.0 s - same plan, same bin hit;
+                # ROS rounds never counted it as a try) -> counts now, MAX_TRIES -> back of the queue (CHAND_BIN_TIP_TRY=0 off)
             if "bin at" in str(e) and "out of reach" in str(e):   # live 7: right arm wasted 37 s on the left's blue bin
                 arms[a]["bad_bins"].add(dest)
         rec["t_job"] = round(time.time() - t_job, 1)
