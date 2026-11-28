@@ -632,6 +632,9 @@ BIN_INSET_PX = 38      # release point: this far inside the bin outline, on the 
 BIN_MOVED_MM = 25.0    # Round 3 only: re-aim over the bin if it moved more than this. (2026-11-22: re-aiming in EVERY round
                        # at 10 mm made the arm slide sideways over the bin - its own hand hides the bin from the top cam)
 ASSIST_AFTER = int(__import__("os").environ.get("CHAND_ASSIST_AFTER") or 2)   # 15:30 user: handovers only after N own binned (0 = off)
+# 15:55 user: manual drop nudge per arm + bin, mm in that arm's frame: CHAND_DROP_OFFSET="right:green:0,10;left:yellow:-5,0"
+DROP_OFFSETS = {(t_.split(":")[0], t_.split(":")[1]): tuple(float(v_) for v_ in t_.split(":")[2].split(","))
+                for t_ in (__import__("os").environ.get("CHAND_DROP_OFFSET") or "").split(";") if t_.count(":") == 2}
 FINE_CENTRE = __import__("os").environ.get("CHAND_FINE_CENTRE", "1") != "0"   # 15:45 user: slow, minute wrist adjustments
 JUST_DROP = __import__("os").environ.get("CHAND_JUST_DROP", "1") != "0"   # 15:25 user: over the bin = drop, no stop
 SKIP_OFF = __import__("os").environ.get("CHAND_SKIP_OFF", "1") != "0"   # 14:50 user: object not under the grasp -> next one
@@ -1112,7 +1115,9 @@ def g1_main():
             rock["drop_h_mm"] = PLACE_H_MM.get(o["size"], 30.0); rock["handoff"] = True
             return hx, hy
         bx, by = to_mm(a, *bp, BIN_PX_Z_MM)
-        return drop_target(a, dest, bx, by, rock)
+        bx, by = drop_target(a, dest, bx, by, rock)
+        off_ = DROP_OFFSETS.get((a, dest))                 # 15:55 user: manual per-arm/bin drop nudge (mm, arm frame)
+        return (bx + off_[0], by + off_[1]) if off_ else (bx, by)
 
     def plan_key(a, o, bp):
         return (a, o["tid"], round(o["u"] / 4), round(o["v"] / 4), _dest(o, rnd), round(bp[0] / 6), round(bp[1] / 6), o["size"],

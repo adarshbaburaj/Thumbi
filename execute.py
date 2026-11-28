@@ -1025,7 +1025,30 @@ def rise_vertical(mv, calib, z_above_table, step_mm=10.0, step=lambda n: None):
     return bool(path) and z_end >= G1_BIN_RIM_MM + 50.0     # clear of every rim
 
 
-def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
+DROP_OBJ_CENTRE = os.environ.get("CHAND_DROP_OBJ_CENTRE", "1") != "0"   # 15:55 user 'green falls outside the bin'
+DROP_JAW_HALF_MM = 20.0     # object centre = fixed-finger tip - tool x * half the object width (large 22.5, small 15)
+
+
+def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0, jaw_half_mm=None):
+    if DROP_OBJ_CENTRE:
+        # kin tip = the FIXED finger's face; the object sits half its width toward the moving finger (tool -x). The
+        # 15:44 green prism was released 22 mm off the bin centre (tip on the centre) and fell past the rim.
+        g0 = _plan_bin_carry(calib, bin_xy, q_lift, drop_h, extra_clear)
+        xh = kin.fk(g0["drop"])[:3, 0][:2]; n_ = np.linalg.norm(xh)
+        if n_ < 0.3:
+            return g0                                      # tool x nearly vertical (tilted drop): no clear offset
+        half = DROP_JAW_HALF_MM if jaw_half_mm is None else float(jaw_half_mm)
+        t_xy = np.asarray(bin_xy, float) + xh / n_ * half
+        try:
+            g1 = _plan_bin_carry(calib, t_xy, q_lift, drop_h, extra_clear)
+            g1["obj_centre_shift_mm"] = [round(float(v), 1) for v in xh / n_ * half]
+            return g1
+        except ValueError:
+            return g0                                      # corrected point out of reach: the old tip-centred drop
+    return _plan_bin_carry(calib, bin_xy, q_lift, drop_h, extra_clear)
+
+
+def _plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
     """Carry for one drop: lift pose -> straight up to transit height -> over the bin at transit height -> down to
     release height (rim + clearance). Tool pointing down, or tilted outward if the bin is too far for vertical.
     Returns dict(carry=Nx5 path, drop=release pose, above_bin=pose to back out to, bin_tip=[x,y,z])."""
