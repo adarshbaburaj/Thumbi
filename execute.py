@@ -1029,26 +1029,58 @@ DROP_OBJ_CENTRE = os.environ.get("CHAND_DROP_OBJ_CENTRE", "1") != "0"   # 15:55 
 DROP_JAW_HALF_MM = 20.0     # object centre = fixed-finger tip - tool x * half the object width (large 22.5, small 15)
 
 
+LEVEL_DROP = os.environ.get("CHAND_LEVEL_DROP", "1") != "0"
+
+
+def level_roll(q, max_tilt_deg=4.0):
+    """18:25 user (blue prism slid off the FIXED finger at the release: jaw line tilted 35 deg, fixed finger lower):
+    the wrist roll (nearest to q's, inside the joint limits) that makes the jaw line LEVEL for q's tool direction.
+    None = already level / tool nearly vertical / no level roll reachable."""
+    q = np.asarray(q, float)
+    if abs(float(kin.fk(q)[2, 0])) < np.sin(np.radians(max_tilt_deg)):
+        return None
+    lo, hi = np.rad2deg(kin.LIMITS["wrist_roll"]) if "wrist_roll" in kin.LIMITS else (-170.0, 170.0)
+    best = None
+    for r in np.arange(np.ceil(lo), np.floor(hi) + 1, 1.0):
+        qq = q.copy(); qq[4] = r
+        if abs(float(kin.fk(qq)[2, 0])) < np.sin(np.radians(max_tilt_deg)) and (best is None or abs(r - q[4]) < abs(best - q[4])):
+            best = float(r)
+    return best
+
+
 def plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0, jaw_half_mm=None):
+    roll = None
+    if LEVEL_DROP:                                         # 18:25: release with LEVEL jaws (object drops straight down)
+        try:
+            g_ = _plan_bin_carry(calib, bin_xy, q_lift, drop_h, extra_clear)
+            roll = level_roll(g_["drop"])
+            if roll is not None:
+                g2_ = _plan_bin_carry(calib, bin_xy, q_lift, drop_h, extra_clear, roll=roll)
+                r2_ = level_roll(g2_["drop"])          # the IK may settle on a slightly different tool direction
+                if r2_ is not None:
+                    roll = r2_
+        except ValueError:
+            roll = None
     if DROP_OBJ_CENTRE:
         # kin tip = the FIXED finger's face; the object sits half its width toward the moving finger (tool -x). The
         # 15:44 green prism was released 22 mm off the bin centre (tip on the centre) and fell past the rim.
-        g0 = _plan_bin_carry(calib, bin_xy, q_lift, drop_h, extra_clear)
+        g0 = _plan_bin_carry(calib, bin_xy, q_lift, drop_h, extra_clear, roll=roll)
         xh = kin.fk(g0["drop"])[:3, 0][:2]; n_ = np.linalg.norm(xh)
         if n_ < 0.3:
             return g0                                      # tool x nearly vertical (tilted drop): no clear offset
         half = DROP_JAW_HALF_MM if jaw_half_mm is None else float(jaw_half_mm)
         t_xy = np.asarray(bin_xy, float) + xh / n_ * half
         try:
-            g1 = _plan_bin_carry(calib, t_xy, q_lift, drop_h, extra_clear)
+            g1 = _plan_bin_carry(calib, t_xy, q_lift, drop_h, extra_clear, roll=roll)
             g1["obj_centre_shift_mm"] = [round(float(v), 1) for v in xh / n_ * half]
+            g1["level_roll"] = roll
             return g1
         except ValueError:
             return g0                                      # corrected point out of reach: the old tip-centred drop
-    return _plan_bin_carry(calib, bin_xy, q_lift, drop_h, extra_clear)
+    return _plan_bin_carry(calib, bin_xy, q_lift, drop_h, extra_clear, roll=roll)
 
 
-def _plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
+def _plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0, roll=None):
     """Carry for one drop: lift pose -> straight up to transit height -> over the bin at transit height -> down to
     release height (rim + clearance). Tool pointing down, or tilted outward if the bin is too far for vertical.
     Returns dict(carry=Nx5 path, drop=release pose, above_bin=pose to back out to, bin_tip=[x,y,z])."""
@@ -1067,6 +1099,8 @@ def _plan_bin_carry(calib, bin_xy, q_lift, drop_h=None, extra_clear=0.0):
         zd = tz + float(drop_h)            # reached straight down from the transit pose over the bin
     q_up, e1 = _ik_any([p_lift[0], p_lift[1], max(zt, p_lift[2])], q_lift, axes)
     seed = q_up.copy(); seed[0] = -np.rad2deg(np.arctan2(by, bx)) + (q_lift[0] + np.rad2deg(np.arctan2(p_lift[1], p_lift[0])))
+    if roll is not None:
+        seed[4] = float(roll)                 # 18:25: wrist roll for LEVEL jaws over the bin (the IK holds the roll)
     q_over, e2 = _ik_any([bx, by, max(zt, zd)], seed, axes)
     q_drop, e3 = _ik_any([bx, by, zd], q_over, axes)
     err = max(e1, e2, e3)

@@ -559,6 +559,8 @@ assert DECLUSTER_ORDER in ("first", "last", "staged"), f"CHAND_DECLUSTER_ORDER m
 # arm's side; 3) everything else, objects next to a bin LAST
 PROX_WATCH = __import__("os").environ.get("CHAND_PROX_WATCH") == "1"   # user 07:35: proximity watch instead of the line
 PROX_PX = 110.0                                                         # ~13 cm in the top image
+CROSS_TICKET = __import__("os").environ.get("CHAND_CROSS_TICKET", "1") != "0"   # 18:35 user: every crossing into the other
+                                # arm's half gets a numbered TICKET (log + ROS event); a crossing without one is logged. INFO ONLY.
 LINE_TOL_PX = 25.0                                                      # fingertips this far past the line = 'crossed'
 ALONG_TARGET = -0.15                                                        # middle of the user's teleop grasps (-0.06..-0.24)
 # 16:50 WRIST SERVO (user: build the one with the highest assurance): 138 live closes 27-28 Nov - inside this DEMO-LIKE window
@@ -1623,6 +1625,24 @@ def g1_main():
                             pass
                         time.sleep(0.3)
                 threading.Thread(target=prox_watch, daemon=True).start()
+            if CROSS_TICKET and not BIN_LINE:
+                def ticket_watch():
+                    """18:35 user: fingertips (FK -> top px) past the split line WITHOUT an open ticket -> logged + ROS event."""
+                    last_ = {x_: 0.0 for x_ in names}
+                    while not st["quit"]:
+                        for x_ in names:
+                            try:
+                                tip_ = kin.fk_xyz(arms[x_]["mv"].q); uu, vv = to_px(x_, tip_[0], tip_[1]); s_ = side(x_, uu, vv)
+                            except Exception:
+                                continue
+                            if s_ < -LINE_TOL_PX and not info.get("tickets", {}).get(x_) and time.time() - last_[x_] > 2.0:
+                                last_[x_] = time.time()
+                                print(f"  [{x_}] CROSSED WITHOUT TICKET: fingertips {-s_:.0f} px into the other arm's half "
+                                      f"(status: {arms[x_].get('status')})", flush=True)
+                                if check_events:
+                                    ros.event("cross_no_ticket", arm=x_, past_px=round(-s_), tip_px=[round(float(uu)), round(float(vv))])
+                        time.sleep(0.3)
+                threading.Thread(target=ticket_watch, daemon=True).start()
             if BIN_LINE:
                 def line_watch():
                     """user 06:30: no shared-zone waiting; instead watch both fingertips (FK -> top px) against the bin
@@ -2878,6 +2898,24 @@ def g1_main():
             info["centre_owner"] = a                    # (single dispatcher thread: no race); ROS event for the log/feedback
             print(f"  [{a}] CENTRE TOKEN claimed for {o['id']} (other arm keeps away from the centre line)", flush=True)
             if check_events: ros.event("centre", arm=a, state="claimed", object=o["id"])
+        ticket_ = None
+        if CROSS_TICKET and len(names) == 2:              # 18:35 user: a TICKET for every job into the other arm's half
+            why_ = []
+            if side(a, o["u"], o["v"]) < -LINE_TOL_PX:
+                why_.append(f"object {o['id']} on its side")
+            if side(a, bp[0], bp[1]) < -LINE_TOL_PX:
+                why_.append("handover spot" if info["handoff"].get((a, o["tid"])) is not None else f"{_dest(o, rnd)} bin")
+            if why_:
+                info["ticket_n"] = info.get("ticket_n", 0) + 1
+                b_arm_ = next(n_ for n_ in names if n_ != a)
+                ticket_ = {"n": info["ticket_n"], "arm": a, "into": b_arm_, "object": o["id"], "why": why_, "t0": time.time(),
+                           "other_status": arms[b_arm_].get("status")}
+                info.setdefault("tickets", {})[a] = ticket_
+                info.setdefault("ticket_log", []).append(dict(ticket_))
+                print(f"  TICKET #{ticket_['n']} OPEN: {a} -> {b_arm_}'s half for {o['id']} ({', '.join(why_)}); "
+                      f"{b_arm_} is: {ticket_['other_status']}", flush=True)
+                if check_events:
+                    ros.event("cross_ticket", state="open", n=ticket_["n"], arm=a, into=b_arm_, object=o["id"], why=why_)
 
         def wrap():
             try:
@@ -2896,6 +2934,13 @@ def g1_main():
                     info["centre_owner"] = None
                     print(f"  [{a}] CENTRE TOKEN released", flush=True)
                     if check_events: ros.event("centre", arm=a, state="released", object=o["id"])
+                if ticket_ is not None and info.get("tickets", {}).get(a) is ticket_:
+                    info["tickets"][a] = None
+                    print(f"  TICKET #{ticket_['n']} CLOSED: {a} back from {ticket_['into']}'s half "
+                          f"({time.time() - ticket_['t0']:.1f} s)", flush=True)
+                    if check_events:
+                        ros.event("cross_ticket", state="closed", n=ticket_["n"], arm=a, into=ticket_["into"],
+                                  object=o["id"], seconds=round(time.time() - ticket_["t0"], 1))
                 arms[a]["claim"] = None; arms[a]["job"] = None
                 arms[a]["status"] = "idle (above the last bin)" if not arms[a]["at_rest"] else "idle (rest)"
         arms[a]["claim"] = {"tid": o["tid"], "u": o["u"], "v": o["v"], "bu": bp[0], "bv": bp[1]}
@@ -3241,7 +3286,7 @@ def g1_main():
                     print(f"  autocal {a_} failed: {e_}", flush=True)
         out = HERE / "logs" / time.strftime(f"g1_round{rnd}_%Y%m%d_%H%M%S{'_dry' if DRY else ''}.json")
         json.dump({"round": rnd, "arms": names, "dry": DRY, "elapsed_s": round(el, 1), "done_t": info["done_t"],
-                   "binned": info["binned"], "points_if_correct": info["points"], "jobs": info["log"], "decluster": info.get("decluster", []),
+                   "binned": info["binned"], "points_if_correct": info["points"], "jobs": info["log"], "decluster": info.get("decluster", []), "tickets": info.get("ticket_log", []),
                    "world_stats": world.stats, "plans": {"ok": sum(v[0] is not None for v in plans.values()),
                    "failed": sum(v[0] is None for v in plans.values())}}, open(out, "w"), indent=1, default=str)
         try:
