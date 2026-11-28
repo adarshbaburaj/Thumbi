@@ -30,6 +30,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--dry", action="store_true")
 ap.add_argument("--inspect", action="store_true", help="no motion: capture + auto-detect + click P1..P5 + save")
 ap.add_argument("--build-library", action="store_true", help="no motion: solve the pour pose library (pour_library.npz)")
+ap.add_argument("--look", action="store_true", help="LOOK ONLY: pouring arm to the stand-off pose in front of the cup, "
+                "wrist photos (centre, +-10 mm sideways, 1/3 in), back out, home. Jaws never close.")
+ap.add_argument("--look-tilt", type=float, default=60.0, help="tool tilt for --look (the live plan chose 60)")
 ap.add_argument("--bowl-h", type=float, default=50.0, help="bowl rim height above the table, mm (29 Nov user: 50; rulebook 80)")
 ap.add_argument("--bowl-d", type=float, default=100.0, help="bowl opening diameter, mm (29 Nov user: 10 cm; camera "
                 "outer ~106-116; the fit measures it and warns when they disagree)")
@@ -832,6 +835,8 @@ def main():
         cup["pose"] = A.pose
     print(f"container: '{cup['prompt']}' score {cup['score']} at px ({cup['u']:.0f},{cup['v']:.0f}), aspect {cup['aspect']} -> {cup['pose'].upper()}", flush=True)
     tz = {a: execute.table_z(cal[a]) for a in cal}
+    if A.look:
+        return look_mode(cup, cal, tz, skill, cam)
     if cup["pose"] == "upright":
         J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
         if J is not None and "need_drag" in J:              # bowl outside the pour zone: other arm pushes it in first
@@ -1138,6 +1143,96 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
         OBSTACLES.clear()
         json.dump(res, open(OUT / f"push_{time.strftime('%H%M%S')}.json", "w"), indent=1, default=str)
         try: fo.disconnect()
+        except Exception: pass
+        try: root.destroy()
+        except Exception: pass
+
+
+# ------------------------------------------------------------------------------------------------ 29 Nov --look
+def look_mode(cup, cal, tz, skill, cam):
+    """LOOK ONLY (user 29 Nov): wrist pictures of the grey cylinder from the side-grasp stand-off pose, to build the
+    wrist-camera centring (Game 1's recipe) for this grasp. Jaws stay open (CENTRE_OPEN %), never close."""
+    import tkinter as tk
+    arm = A.arm or "right"; c_, TZ = cal[arm], tz[arm]
+    cxy = np.array(cup["fit"][arm]["xy"], float); grip_h = min(max(20.0, GRIP_FRAC * A.cup_h), A.cup_h - 20.0)
+    sk = json.loads(json.dumps(skill)); sk["gripper"]["open"] = max(sk["gripper"]["open"], JAW_OPEN_FOR_CUP)
+    plan = grasp_for(A.look_tilt, cxy, c_, sk, A.cup_d, grip_h)
+    p_pre, p_g = kin.fk_xyz(plan["q_pre"]), kin.fk_xyz(plan["q_grasp"])
+    Tg = kin.fk(plan["q_grasp"]); xax = Tg[:3, 0]
+    print(f"LOOK: cup {np.round(cxy).tolist()}, tilt {A.look_tilt:.0f}; stand-off {np.round(p_pre).tolist()} -> grasp "
+          f"{np.round(p_g).tolist()} ({np.linalg.norm(p_g - p_pre):.0f} mm along the approach); jaw axis {np.round(xax, 2).tolist()}", flush=True)
+    if A.dry:
+        print("DRY: look plan only"); return
+    root = tk.Tk(); root.title("POUR LOOK (jaws never close) - SPACE start, Q stop"); lab = tk.Label(root, font=("Sans", 16), width=60, height=3); lab.pack()
+    st = {"go": False, "quit": False}
+    root.protocol("WM_DELETE_WINDOW", lambda: st.update(quit=True))
+    root.bind("<Key>", lambda ev: st.update(go=True) if ev.char == " " else (st.update(quit=True) if ev.char.lower() == "q" else None))
+    while not st["go"] and not st["quit"]:
+        try: lab.configure(text="SPACE = start the LOOK run (right arm, no grasp), Q = quit"); root.update()
+        except tk.TclError: st["quit"] = True
+        time.sleep(0.05)
+    if st["quit"]:
+        return
+    out = OUT / f"look_{time.strftime('%Y%m%d_%H%M%S')}"; out.mkdir(parents=True, exist_ok=True)
+    f = two_arm.connect(arm); execute.boost_gripper(f); execute.smooth_servos(f)
+    mv = execute.Mover(f, lambda: st["quit"], name=arm)
+    rests = json.loads((HERE / "rest_poses.json").read_text()) if (HERE / "rest_poses.json").exists() else {}
+    rest_q = np.array(rests.get(arm, mv.q), float)
+    shots = []
+
+    def ui(t):
+        try: lab.configure(text=t); root.update()
+        except tk.TclError: st["quit"] = True
+
+    def shoot(tag):
+        mv.wait_arrival(tol=1.5, max_s=2.0) if hasattr(mv, "wait_arrival") else time.sleep(0.6)
+        time.sleep(0.3)
+        w = cam.fresh(f"{arm}_wrist", settle_frames=3); t_ = cam.fresh("top", settle_frames=1)
+        cv2.imwrite(str(out / f"{tag}_wrist.jpg"), w); cv2.imwrite(str(out / f"{tag}_top.jpg"), t_)
+        q = mv.read() if hasattr(mv, "read") else mv.q
+        shots.append({"tag": tag, "q": np.round(q, 2).tolist(), "tip": np.round(kin.fk_xyz(q), 1).tolist()})
+        print(f"  photo {tag}: tip {np.round(kin.fk_xyz(q)).tolist()}", flush=True)
+    g_look = execute.CENTRE_OPEN if execute.CENTRE_OPEN > 0 else 45.0
+    hp_ = None
+    try:
+        ui("standing up"); qs = execute.stand_q(rest_q, c_)
+        if qs is not None:
+            mv.move(qs, grip=g_look, settle_s=0.2)
+        ui("approach (high, then down) to the stand-off pose")
+        hp_ = execute.approach_high(mv.q, plan)
+        if hp_ is not None:
+            if hp_["lift"] is not None:
+                mv.follow(hp_["lift"][1:], grip=g_look, peak_deg_s=25)
+            mv.move(hp_["q_hi"], grip=g_look); mv.follow(hp_["down"][1:], grip=g_look, peak_deg_s=25)
+        mv.move(plan["q_pre"], grip=g_look, settle_s=0.5)
+        shoot("pre_centre")
+        for dx in (10.0, -10.0):
+            ui(f"side step {dx:+.0f} mm along the jaw axis")
+            tgt = p_pre + xax * dx
+            path, err = execute.line(p_pre, tgt, plan["q_pre"], Tg[:3, 2], step_mm=4)
+            if err <= 4:
+                mv.follow(path[1:], grip=g_look, peak_deg_s=10); shoot(f"pre_side{dx:+.0f}")
+                back, _ = execute.line(tgt, p_pre, mv.q, Tg[:3, 2], step_mm=4); mv.follow(back[1:], grip=g_look, peak_deg_s=10)
+        ui("1/3 of the way in")
+        third = plan["descend"][: max(2, len(plan["descend"]) // 3)]
+        mv.follow(third[1:], grip=g_look, peak_deg_s=10); shoot("in_third")
+        mv.follow(third[::-1][1:], grip=g_look, peak_deg_s=10); mv.move(plan["q_pre"], grip=g_look, settle_s=0.3)
+    except Exception as ex:
+        print(f"  look stopped: {ex}", flush=True)
+    finally:
+        if not st["quit"]:
+            ui("back out + home")
+            try:
+                if hp_ is not None:
+                    mv.follow(hp_["down"][::-1][1:], grip=g_look, peak_deg_s=25)
+                execute.go_home_safe(mv, rest_q, c_)
+            except Exception as ex:
+                print(f"  home failed: {ex}", flush=True)
+        json.dump({"cup_xy": cxy.tolist(), "tilt": A.look_tilt, "q_pre": np.round(plan["q_pre"], 2).tolist(),
+                   "q_grasp": np.round(plan["q_grasp"], 2).tolist(), "jaw_axis": xax.tolist(), "shots": shots},
+                  open(out / "look.json", "w"), indent=1)
+        print(f"LOOK DONE: {len(shots)} photos in {out}", flush=True)
+        try: f.disconnect()
         except Exception: pass
         try: root.destroy()
         except Exception: pass
