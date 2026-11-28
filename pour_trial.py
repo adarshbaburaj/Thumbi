@@ -1005,12 +1005,12 @@ def main():
         return look_mode(cup, cal, tz, skill, cam)
     if cup["pose"] == "upright":
         J = plan_upright(img, vis, bowl, cup, cal, tz, skill)
-        if J is not None and "need_drag" in J:              # bowl outside the pour zone: other arm pushes it in first
+        if J is not None and A.option == 2:                 # option 2: grip the lip, drag if needed, hold, pour
+            Jd = J if "need_drag" in J else dict(arm=J["arm"], rad=J["log"]["bowl_radius"], bowl_centre=J["log"]["bowl_centre"],
+                                                  need_drag=J["log"]["bowl_centre"])
+            return run_grip_drag_and_pour(Jd, cup, cal, tz, skill, cam, img)
+        if J is not None and "need_drag" in J:              # option 1, bowl out of reach: other arm pushes it in first
             return run_bowl_push_and_pour(J, cup, cal, tz, skill, cam, img)
-        if J is not None and A.option == 2:                 # option 2: other arm grips the lip even if no push is needed
-            Jd = dict(arm=J["arm"], rad=J["log"]["bowl_radius"], zone=J.get("zone") or [J["log"]["bowl_centre"]],
-                      bowl_centre=J["log"]["bowl_centre"], need_drag=J["log"]["bowl_centre"])
-            return run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img)
         if J is None:
             return
         return run_live(J, cam)
@@ -1309,6 +1309,123 @@ def choose_hold_side(b_l, b_r, rad, cal, tz, other, arm):
         if ok:
             return v, off
     return None, None
+
+
+LIP_DRAG_DEG_S = 10.0
+
+
+def choose_drag_side(b_l, t_l, t_r, rad, cal, tz, other, arm):
+    """Option 2 grip-and-drag (29 Nov: the finger push slid the round bowl sideways): a rim point (outward v) whose lip
+    grip is reachable with the bowl at its START (b_l) and at the TARGET (t_l), and that leaves a clear pour at the
+    target. Returns (v, offset) or (None, None)."""
+    C = _LIB_CACHE.get(arm)
+    v0 = -np.asarray(t_l, float) / np.linalg.norm(t_l)
+    for off in HOLD_SIDE_OFFSETS + (140, -140, 160, -160, 180):
+        a = np.radians(off); v = np.array([np.cos(a) * v0[0] - np.sin(a) * v0[1], np.sin(a) * v0[0] + np.cos(a) * v0[1]])
+        if lip_poses(b_l, rad, tz[other], np.zeros(5), v=v) is None or lip_poses(t_l, rad, tz[other], np.zeros(5), v=v) is None:
+            continue
+        if C is not None:
+            set_hold_obstacle(t_l, rad, cal, tz, other, arm, v=v)
+            ok = best_for_bowl(C["cands"], C["models"], np.asarray(t_r, float), rad, tz[arm]) is not None
+            OBSTACLES.clear()
+            if not ok:
+                continue
+        return v, off
+    return None, None
+
+
+def run_grip_drag_and_pour(Jd, cup, cal, tz, skill, cam, img0):
+    """OPTION 2: the other arm grips the bowl lip, drags the bowl into the pour zone (if needed), holds it through the
+    pour, releases after the cup is back."""
+    import tkinter as tk
+    arm = Jd["arm"]; other = "left" if arm == "right" else "right"
+    rad = Jd["rad"]; b_r = np.array(Jd["bowl_centre"]); t_r = np.array(Jd["need_drag"])
+    b_l = xy_to_other(b_r, A.bowl_h, cal, tz, arm, other); t_l = xy_to_other(t_r, A.bowl_h, cal, tz, arm, other)
+    drag = t_l - b_l
+    v, off = choose_drag_side(b_l, t_l, t_r, rad, cal, tz, other, arm)
+    print(f"GRIP + DRAG ({other} arm frame): bowl {np.round(b_l).tolist()} -> {np.round(t_l).tolist()} "
+          f"({np.linalg.norm(drag):.0f} mm); lip side " + (f"{off:+d} deg from facing the {other} base" if v is not None else "NONE"), flush=True)
+    if v is None:
+        print("STOP: no rim point reachable before AND after the drag with a clear pour"); return
+    LP0 = lip_poses(b_l, rad, tz[other], np.zeros(5), v=v)
+    print(f"  lip grip at {np.round(LP0['face']).tolist()} (r {np.hypot(*LP0['face']):.0f}), leaning back {LIP_LEAN_DEG:.0f} deg", flush=True)
+    if A.dry:
+        set_hold_obstacle(t_l, rad, cal, tz, other, arm, v=v)
+        bwl, cp, _ = find_scene_geo(img0, cal, tz)
+        if cp is not None:
+            cp["bowl_fit"] = {arm: {"xy": t_r.tolist(), "d": 2 * rad}, other: {"xy": t_l.tolist(), "d": 2 * rad}}
+            J2 = plan_upright(img0, img0.copy(), bwl, cp, cal, tz, skill)
+            print("DRY: pour plan at the dragged bowl with the gripper as obstacle: " + ("OK: " + J2["what"] if J2 and "log" in J2 else "NONE"), flush=True)
+        OBSTACLES.clear(); print("DRY: no motion"); return
+    root = tk.Tk(); root.title("POUR option 2 (grip + drag + hold) - SPACE start, Q stop")
+    lab = tk.Label(root, font=("Sans", 16), width=64, height=4); lab.pack()
+    st = {"go": False, "quit": False, "end": False}
+    root.protocol("WM_DELETE_WINDOW", lambda: st.update(end=True) if st["quit"] else st.update(quit=True))
+    root.bind("<Key>", lambda ev: st.update(go=True) if ev.char == " " else (st.update(quit=True) if ev.char.lower() == "q" else None))
+    while not st["go"] and not st["quit"]:
+        try: lab.configure(text=f"SPACE = start: {other} grips the bowl lip, drags it {np.linalg.norm(drag):.0f} mm, holds; {arm} pours.  Q = quit"); root.update()
+        except tk.TclError: st["quit"] = True
+        time.sleep(0.05)
+    if st["quit"]:
+        return
+    rests = json.loads((HERE / "rest_poses.json").read_text()) if (HERE / "rest_poses.json").exists() else {}
+    fo = two_arm.connect(other); execute.boost_gripper(fo); execute.smooth_servos(fo)
+    mo = execute.Mover(fo, lambda: st["quit"], name=other)
+    rest_o = np.array(rests.get(other, mo.q), float); TZo = tz[other]
+    res = {"drag_mm": float(np.linalg.norm(drag)), "side": off}
+    gdir = OUT / f"lip_{time.strftime('%H%M%S')}"; gdir.mkdir(parents=True, exist_ok=True)
+
+    def ui(text):
+        try: lab.configure(text=text); root.update()
+        except tk.TclError: st["quit"] = True
+    say = lambda t_: (print(f"  [{other}] {t_}", flush=True), ui(f"{other}: {t_}"))
+    try:
+        qs = execute.stand_q(rest_o, cal[other])
+        if qs is not None:
+            mo.move(qs, grip=LIP_OPEN_PCT, settle_s=0.2)
+        L_ = lip_grip(mo, b_l, rad, TZo, cam, other, v, say, gdir)
+        res["lip"] = L_
+        if not L_["ok"]:
+            raise RuntimeError(f"lip grip failed: {L_.get('why')}")
+        res["lip_held"] = True
+        if np.linalg.norm(drag) > 3:
+            say(f"dragging the bowl {np.linalg.norm(drag):.0f} mm (still gripping)")
+            T_ = kin.fk(mo.q); a3 = T_[:3, 3]
+            path, err = execute.line(a3, a3 + np.r_[drag, 0.0], mo.q, T_[:3, 2], step_mm=4)
+            if err > 4:
+                raise RuntimeError(f"drag line not reachable ({err:.0f} mm)")
+            mo.follow(np.vstack([mo.q, path]), peak_deg_s=LIP_DRAG_DEG_S)
+            still, pos, load, cur = mo.holding()
+            say(f"after the drag: jaw {pos:.0f} % {'still gripping' if still else 'LOST the lip?'}")
+        set_hold_obstacle(t_l, rad, cal, tz, other, arm, v=v)
+        im = cam.fresh("top", settle_frames=3)
+        bwl, cp, why = find_scene_geo(im, cal, tz)
+        if cp is None:
+            raise RuntimeError(f"cup not seen after the drag ({why})")
+        cp["bowl_fit"] = {arm: {"xy": t_r.tolist(), "d": 2 * rad}, other: {"xy": t_l.tolist(), "d": 2 * rad}}   # moved with the grip
+        J = plan_upright(im, im.copy(), bwl, cp, cal, tz, skill)
+        if J is None or "log" not in J:
+            raise RuntimeError("no pour plan with the bowl held at the target")
+        say("holding the bowl -> right arm pours")
+        st["go"] = True
+        run_live(J, cam, ui=(root, lab, st))
+    except Exception as ex:
+        res["error"] = repr(ex); print(f"  [{other}] stopped: {ex}", flush=True)
+    finally:
+        OBSTACLES.clear()
+        if not st["quit"]:
+            ui(f"{other}: releasing the bowl, going home")
+            try:
+                if res.get("lip_held"):
+                    lip_release(mo, TZo)
+                execute.go_home_safe(mo, rest_o, cal[other])
+            except Exception as ex:
+                print(f"  [{other}] home failed: {ex}", flush=True)
+        json.dump(res, open(OUT / f"option2_{time.strftime('%H%M%S')}.json", "w"), indent=1, default=str)
+        try: fo.disconnect()
+        except Exception: pass
+        try: root.destroy()
+        except Exception: pass
 
 
 def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
