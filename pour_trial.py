@@ -1215,14 +1215,23 @@ def push_stroke(b_l, t_l, rad, TZ):
     if dist < 3:
         return None
     u0 = d / dist; outer = rad + BOWL_WALL_MM
-    for off in (0, 15, -15, 30, -30):
+    for off in (0, 15, -15, 30, -30, 45, -45):
         a = np.radians(off); u = np.array([np.cos(a) * u0[0] - np.sin(a) * u0[1], np.sin(a) * u0[0] + np.cos(a) * u0[1]])
         s = np.asarray(b_l) - u * (outer + FINGER_R_MM + PUSH_GAP_MM)
         e = s + u * (PUSH_GAP_MM + min(dist * np.cos(a), PUSH_MAX_STROKE) + 3.0)
         if not all(175 <= np.hypot(*p_) <= 370 for p_ in (s, e)):
             continue
-        return dict(s=s, e=e, u=u, off=off, dist=dist)
+        # 29 Nov live: r 364 passed the distance test but had no straight-down pose 100 mm up -> check the REAL poses
+        hover = next((h for h in (SAFE_Z_MM, 75.0) if vertical_ok(s, TZ + h)), None)
+        if hover is None or not vertical_ok(s, TZ + PUSH_Z_MM) or not vertical_ok(e, TZ + PUSH_Z_MM):
+            continue
+        return dict(s=s, e=e, u=u, off=off, dist=dist, hover=hover)
     return None
+
+
+def vertical_ok(xy, z, seed=None):
+    q, e = kin.ik(np.r_[xy, z], np.zeros(5) if seed is None else seed, down=True)
+    return e <= 4.0
 
 
 def down_line(a3, b3, seed, step_mm=6.0):
@@ -1230,20 +1239,20 @@ def down_line(a3, b3, seed, step_mm=6.0):
     return (path, err) if err <= 4.0 else (None, err)
 
 
-def finger_to(mv, xy, TZ, z_mm, speed=20.0):
-    """Finger (vertical tool) to xy at z_mm over the table: up to SAFE_Z first if low, across at SAFE_Z, straight down."""
+def finger_to(mv, xy, TZ, z_mm, speed=20.0, hover=SAFE_Z_MM):
+    """Finger (vertical tool) to xy at z_mm over the table: up to the hover height first if low, across, straight down."""
     tip = kin.fk_xyz(mv.q)
-    if tip[2] < TZ + SAFE_Z_MM - 5:
-        p_, e_ = down_line(tip, np.r_[tip[:2], TZ + SAFE_Z_MM], mv.q)
+    if tip[2] < TZ + hover - 5:
+        p_, e_ = down_line(tip, np.r_[tip[:2], TZ + hover], mv.q)
         if p_ is None:
             raise RuntimeError(f"no straight lift ({e_:.0f} mm)")
         mv.follow(np.vstack([mv.q, p_]), peak_deg_s=speed)
-    hi = np.r_[xy, TZ + SAFE_Z_MM]
+    hi = np.r_[xy, TZ + hover]
     q_hi, e = kin.ik(hi, mv.q, down=True)
     if e > 4:
         raise RuntimeError(f"no vertical pose above {np.round(xy).tolist()} ({e:.0f} mm)")
     mv.move(q_hi, settle_s=0.2)
-    if z_mm < SAFE_Z_MM:
+    if z_mm < hover:
         p_, e_ = down_line(hi, np.r_[xy, TZ + z_mm], q_hi)
         if p_ is None:
             raise RuntimeError(f"no straight descent ({e_:.0f} mm)")
@@ -1736,7 +1745,7 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
             if sk_ is None:
                 raise RuntimeError("no reachable push stroke")
             ui(f"{other}: push {k + 1}: {min(sk_['dist'], PUSH_MAX_STROKE):.0f} mm")
-            finger_to(mo, sk_["s"], TZo, PUSH_Z_MM)
+            finger_to(mo, sk_["s"], TZo, PUSH_Z_MM, hover=sk_.get("hover", SAFE_Z_MM))
             path, err = down_line(np.r_[sk_["s"], TZo + PUSH_Z_MM], np.r_[sk_["e"], TZo + PUSH_Z_MM], mo.q)
             if path is None:
                 raise RuntimeError(f"push line not reachable ({err:.0f} mm)")
