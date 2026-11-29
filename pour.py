@@ -582,6 +582,23 @@ def safe_abort(mR, trail, G, restR, calR, ev, mL=None, trailL=None, restL=None, 
 POUR_TILT_START, POUR_TILT_END, POUR_TILT_STEP = 10.0, 115.0, 5.0   # cylinder axis from vertical (user 04:55: 135 too much -> 115)
 POUR_FLOW_TILT = 50.0              # ~2/3 full rice starts to run around 55-65 deg; from here the spout must be in place
 LIP_OFFS = (0.0, -12.0, 12.0)      # spout this far from the bowl centre along the pour direction (searched)
+# user 08:15: the rice piles ~1 cm toward the near side (= the user's side = bottom of the top-camera picture) ->
+# aim the drop DROP_SHIFT_PIC mm from the bowl centre, in the picture's directions (x right, y down): 10 mm "up".
+DROP_SHIFT_PIC = (0.0, -10.0)
+_CAL_R = {}                        # right calibration, set by main() (picture directions -> right-arm frame)
+
+
+def drop_shift(B, z):
+    """DROP_SHIFT_PIC (top-camera picture directions, mm on the table) as a right-arm-frame (x, y) offset at B."""
+    if not _CAL_R or not any(DROP_SHIFT_PIC):
+        return np.zeros(2)
+    u, v = perceive.project(_CAL_R["P_mm_to_px"], [np.r_[B, z]])[0]
+    o = np.array(perceive.to_mm_z(u, v, z, _CAL_R))
+    ex = unit(np.array(perceive.to_mm_z(u + 20.0, v, z, _CAL_R)) - o)
+    ey = unit(np.array(perceive.to_mm_z(u, v + 20.0, z, _CAL_R)) - o)
+    return DROP_SHIFT_PIC[0] * ex + DROP_SHIFT_PIC[1] * ey
+
+
 SPOUT_OFF_PENALTY = 10.0           # user 08:10: rice piled on the near side with the spout 12 mm toward the arm (off -12)
                                    # -> the centred spout wins whenever it works; +-12 only as a fallback
 LIP_ABOVE_RIM = 12.0
@@ -659,7 +676,7 @@ def deep_pour(cyl, B, rim, tz, q_seed, psi, off, avoid=None, step=POUR_TILT_STEP
     """Spout fixed over the bowl (B + off along psi), cylinder tipping from POUR_TILT_START to POUR_TILT_END, spout as
     low as the body allows. avoid(pts) -> reason or None (other arm). -> (dict, why)."""
     u = np.r_[np.cos(psi), np.sin(psi)]
-    spout_xy = np.asarray(B, float) + off * u
+    spout_xy = np.asarray(B, float) + off * u + drop_shift(B, rim)
     path, q, worst, info = [], np.asarray(q_seed, float), 0.0, []
     for beta in np.arange(POUR_TILT_START, POUR_TILT_END + 0.1, step):
         h, a_t = lip_height(beta, psi, spout_xy, B, rim)
@@ -911,7 +928,6 @@ SWEEP_SKIP_REACH = 400.0           # no sweep if the right pours into the bowl w
 SWEEP_TABLE_GAP = 5.0              # fingertip at least this far over the table (shoulder lifted just enough if needed)
 SWEEP_CLEAR = 40.0                 # the arm comes down at least this far beside the bowl wall
 V_SWEEP = 10.0
-SWEEP_LOOK_AFTER_S = 2.0           # top photo this long after the left starts home (its arm off the bowl)
 
 
 def sweep_plan(obj, calR, calL, skill, F):
@@ -1288,6 +1304,14 @@ def run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, until):
             cyl = dict(p=P["cyl"]["p"].copy(), a=Tg[:3, :3].T @ np.array([0, 0, 1.0]))
             axis0, az0 = Tg[:3, 2].copy(), float(np.arctan2(c_world[1], c_world[0]))
             log["model_tilt_deg"] = round(float(np.degrees(np.arccos(np.clip((Tg[:3, :3] @ P["cyl"]["a"])[2], -1, 1)))), 1)
+            if P.get("bowl_relook"):                         # after the sweep: where did the bowl really end up?
+                img = cam.fresh("top", settle_frames=3); cv2.imwrite(str(out / "top_after_sweep.jpg"), img)
+                obj2, why = find_objects(img, calR, calL)
+                if obj2 is None:
+                    raise Stop(f"bowl not found after the sweep ({why})")
+                B_meas = bowl_right(obj2, calR)[0]
+                ev(f"after the sweep: bowl r {np.hypot(*B_meas):.0f} mm from the right base (planned "
+                   f"{np.hypot(*P['bowl_R']):.0f})")
             # re-solve the pour on the measured grasp + measured bowl; left arm where it really is
             avoid = None
             if use_left and not place:                    # the left still holds the bowl next to the pour
@@ -1427,22 +1451,10 @@ def run_round(A, P, F, calR, calL, skill, cam, ui, st, out):
             if th is not None:
                 th.join(60.0)
             say(f"sweep: {res}"); return {}, {"result": res if res != "done" else "sweep done", "total_s": 0}
-        time.sleep(SWEEP_LOOK_AFTER_S)                 # the homing left arm clears the camera's view of the bowl
-        img = cam.fresh("top", settle_frames=3); cv2.imwrite(str(out / "top_after_sweep.jpg"), img)
-        obj2, why = find_objects(img, calR, calL)
-        if obj2 is None:                               # still hidden by the left arm: wait until it is home, look again
-            th.join(60.0)
-            img = cam.fresh("top", settle_frames=3); cv2.imwrite(str(out / "top_after_sweep2.jpg"), img)
-            obj2, why = find_objects(img, calR, calL)
-        hint = (P["deep"]["psi"], P["deep"]["off"])         # user 07:35: warm-up pour checked first (~1-2 s, was ~20)
-        P2, why = (None, why) if obj2 is None else plan_o2(obj2, calR, calL, skill, F, place=True, left_ok=False,
-                                                            hint=hint)
-        if P2 is None:
-            th.join(60.0)
-            say(f"after the sweep the right arm can't pour ({why}) - stopping")
-            return {}, {"result": f"STOPPED: no pour after the sweep ({why})", "total_s": 0}
-        say(f"after the sweep: bowl r {np.hypot(*P2['bowl_R']):.0f} mm from the right base -> right grasps and pours")
-        P, out = P2, out / "pour"; out.mkdir(exist_ok=True)
+        # user 08:18: the right starts AT ONCE (the cylinder never moves); the top camera re-measures the bowl after the
+        # grasp (the left is home by then) and the pour is re-planned there with the warm-up pour first
+        say("left: sweep done -> right grasps now, the camera checks the bowl after the grasp")
+        P, out = dict(P, bowl_relook=True), out / "pour"; out.mkdir(exist_ok=True)
         arms, log = run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, A.until)
         th.join(60.0)                                      # left home before the round reports its end
         return arms, log
@@ -1559,6 +1571,7 @@ def main():
     CYL_GRIP_H = O1_GRIP_FRAC * CYL_H
     out = OUT_ROOT / time.strftime("%Y%m%d_%H%M%S"); out.mkdir(parents=True, exist_ok=True)
     calR, calL = two_arm.calib("right"), two_arm.calib("left")
+    _CAL_R.update(calR)                                # drop_shift(): picture directions -> right frame
     skill = json.loads((HERE / "skill.json").read_text())
     F = frame_map(calR, calL)
     print(f"frames: right<->left via the top camera, {F['n']} points, rms {F['rms']:.1f} mm", flush=True)
