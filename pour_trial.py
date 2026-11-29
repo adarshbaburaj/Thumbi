@@ -267,7 +267,7 @@ def px_of(xy, z, c_, TZ):
 
 POUR_TILTS = (60.0, 70.0)        # 29 Nov: tool angle from vertical for grasp + carry (user demos ~60; old fixed 70)
 POUR_ROLLS = (110.0,)           # 29 Nov user: roll to 110 deg (was 100/90/110) ...
-POUR_DUMP_ROLLS = (140.0, 135.0, 130.0)   # ... then SLOWLY on to 130-140 deg to empty the cup completely
+POUR_DUMP_ROLLS = (125.0, 120.0)          # ... then SLOWLY on to 120-125 deg (29 Nov user: 130-140 swung too far out)
 POUR_DUMP_DEG_S = 8.0           # slow part of the roll
 POUR_ROLL_DEG_S = 30.0
 CUP_LOW_Z = (20.0, 35.0, 55.0)  # 29 Nov: cup bottom height BESIDE the bowl while pouring (user demos: low, beside, not over)
@@ -1077,10 +1077,10 @@ def main():
                 return
             OBSTACLES.clear()
             return run_live(J, cam)
-        if J is not None and A.option == 2:                 # option 2: grip the lip, drag if needed, hold, pour
-            Jd = J if "need_drag" in J else dict(arm=J["arm"], rad=J["log"]["bowl_radius"], bowl_centre=J["log"]["bowl_centre"],
-                                                  need_drag=J["log"]["bowl_centre"])
-            return run_grip_drag_and_pour(Jd, cup, cal, tz, skill, cam, img)
+        if J is not None and A.option == 2:                 # option 2 (= the 03:16 run): push if needed, lip try / finger
+            Jd = J if "need_drag" in J else dict(arm=J["arm"], rad=J["log"]["bowl_radius"], zone=J.get("zone") or [J["log"]["bowl_centre"]],
+                                                  bowl_centre=J["log"]["bowl_centre"], need_drag=J["log"]["bowl_centre"])
+            return run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img)
         if J is not None and "need_drag" in J:              # option 1, bowl out of reach: other arm pushes it in first
             return run_bowl_push_and_pour(J, cup, cal, tz, skill, cam, img)
         if J is None:
@@ -1260,7 +1260,7 @@ LIP_OUT_MM = 8.0
 LIP_OPEN_PCT = 50.0
 LIP_HOVER_MM = 30.0             # hover this far above the rim before the straight descent
 LIP_REACH_MM = (185.0, 360.0)   # fixed finger face distance from the holding arm's base
-LIP_LEAN_DEG = 20.0             # 29 Nov user: the holding arm keeps OUT of the pour: gripper leans back (wrist outside the bowl)
+LIP_LEAN_DEG = 0.0              # 29 Nov user: back to the 03:16 behaviour (vertical; the 20 deg lean never gripped)             # 29 Nov user: the holding arm keeps OUT of the pour: gripper leans back (wrist outside the bowl)
 
 
 def lip_poses(b_xy, rad, TZ, seed, v=None):
@@ -1349,7 +1349,7 @@ def wrist_wall(img):
     return dict(left_in=left_in, right_in=right_in, tip_y=tip_y, wall_x_near=wall, bowl_side=side, w_px=float(best[3]))
 
 
-LIP_SEARCH = (0.0, 12.0, 12.0, 12.0, -48.0, -12.0)   # relative shifts towards the bowl centre between tries (mm)
+LIP_SEARCH = (0.0,)             # 29 Nov user: one try as at 03:16, then the finger rest (search never found the wall)
 LIP_MM_PER_PX = 0.35            # wrist image scale at the rim (hover): bowl ~104 mm outer ~ 280-300 px
 LIP_TARGET_FRAC = 0.30          # wall at 30 % of the finger gap from the OUTSIDE finger
 
@@ -1611,6 +1611,32 @@ def run_grip_drag_and_pour(Jd, cup, cal, tz, skill, cam, img0):
         except Exception: pass
 
 
+LEAN_AWAY_DEG = 25.0            # 29 Nov user: after gripping / touching the bowl, the holding arm leans its wrist + arm
+LEAN_AWAY_STEPS = 5             # OUT (away from the bowl centre) while the fingertip stays on the same spot of the wall
+LEAN_LOAD_MAX = 35.0            # stop leaning if any joint load passes this %
+
+
+def lean_away(mo, v_out, say):
+    """Tilt the tool about the fingertip: tip position fixed, tool axis (wrist -> tip) tilted so the WRIST moves along
+    v_out (away from the bowl centre). Small steps, stops on a load rise. Returns the angle reached (deg)."""
+    T0 = kin.fk(mo.q); tip = T0[:3, 3].copy(); a0 = T0[:3, 2] / np.linalg.norm(T0[:3, 2])
+    v3 = np.r_[np.asarray(v_out, float) / np.linalg.norm(v_out), 0.0]
+    reached = 0.0
+    for k in range(1, LEAN_AWAY_STEPS + 1):
+        t = np.radians(LEAN_AWAY_DEG * k / LEAN_AWAY_STEPS)
+        ax = a0 * np.cos(t) - v3 * np.sin(t)                         # tip stays; wrist goes along +v_out
+        ax /= np.linalg.norm(ax)
+        q, e = kin.ik(tip, mo.q, down=False, axis=ax)
+        if e > 3 or np.abs(q - mo.q).max() > 15:
+            say(f"lean away: stop at {np.degrees(t) - LEAN_AWAY_DEG / LEAN_AWAY_STEPS:.0f} deg (IK {e:.1f} mm)"); break
+        mo.move(q, settle_s=0.3)
+        if np.abs(mo.load).max() > LEAN_LOAD_MAX:
+            say(f"lean away: load {np.abs(mo.load).max():.0f} % -> stop at {np.degrees(t):.0f} deg"); reached = float(np.degrees(t)); break
+        reached = float(np.degrees(t))
+    say(f"leaning {reached:.0f} deg away from the bowl centre, still on the bowl")
+    return reached
+
+
 def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
     """Two arms: the other arm pushes the bowl into the pour zone and holds it; the pouring arm pours."""
     import tkinter as tk
@@ -1758,6 +1784,8 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
             if p_ is not None:
                 mo.follow(np.vstack([mo.q, p_]), peak_deg_s=10)
         print(f"  [{other}] {'GRIPPING the bowl lip' if lip_ok else 'finger on the bowl wall'} at {np.round(hold_xy).tolist()} -> {arm} arm pours", flush=True)
+        if A.option == 2:                                    # 29 Nov user: lean away from the bowl centre, still on it
+            res["lean_deg"] = lean_away(mo, v, lambda t_: (print(f"  [{other}] {t_}", flush=True), ui(f"{other}: {t_}")))
         run_live(J, cam, ui=(root, lab, st))
     except Exception as ex:
         res["error"] = repr(ex); print(f"  [{other}] stopped: {ex}", flush=True)
