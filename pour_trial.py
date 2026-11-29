@@ -1646,6 +1646,61 @@ def lean_away(mo, v_out, say):
     return reached
 
 
+HOOK_Z_MM = 22.0                # finger tip inside the bowl, this high over the table (bowl floor ~3 mm, rim 50)
+HOOK_HOVER_MM = 25.0            # hover this far above the rim before going in
+
+
+def inside_stroke(b_l, t_l, rad, TZ):
+    """29 Nov user (no fixed bowl spot, move it wherever it is): closed-jaw finger goes down INSIDE the bowl and drags it
+    from inside - a finger in the concave wall stays seated (the push from behind slid off the convex outside).
+    Finger enters at the bowl centre (shifted towards the target if needed), travels (rad - finger) to the inner wall
+    on the target side, then the drag distance. Every pose checked straight-down. None = not reachable."""
+    d = np.asarray(t_l) - np.asarray(b_l); dist = float(np.linalg.norm(d))
+    if dist < 3:
+        return None
+    u = d / dist; stroke = min(dist, PUSH_MAX_STROKE)
+    rad_dir = np.asarray(b_l, float) / np.linalg.norm(b_l)          # away from this arm's base
+    for tilt in (0.0, 20.0, 40.0):                                  # 29 Nov: straight down reaches only ~320 mm
+        ax = np.r_[rad_dir * np.sin(np.radians(tilt)), -np.cos(np.radians(tilt))]
+        ok_ = lambda xy, z: kin.ik(np.r_[xy, z], np.zeros(5), down=False, axis=ax)[1] <= 4.0
+        for k in (0.0, 15.0, 30.0, -15.0):                        # entry point inside the bowl
+            s_ = np.asarray(b_l) + u * k
+            e_ = np.asarray(b_l) + u * (rad - FINGER_R_MM - 2.0 + stroke)
+            hov = TZ + A.bowl_h + HOOK_HOVER_MM
+            if not (ok_(s_, hov) and ok_(s_, TZ + HOOK_Z_MM)):
+                continue
+            if not all(ok_(s_ + (e_ - s_) * f, TZ + HOOK_Z_MM) for f in (0.33, 0.66, 1.0)):
+                continue
+            return dict(s=s_, e=e_, u=u, dist=dist, stroke=stroke, hover=A.bowl_h + HOOK_HOVER_MM, inside=True,
+                        tilt=tilt, axis=ax)
+    return None
+
+
+def do_inside_stroke(mo, sk, TZ):
+    """Hover over the entry point -> straight down inside the bowl -> drag (finger meets the inner wall) -> straight up.
+    The finger keeps the stroke's tilt (0/20/40 deg, leaning away from this arm's base) the whole time."""
+    ax = sk["axis"]
+    def line_(a3, b3):
+        p_, e_ = execute.line(a3, b3, mo.q, ax, step_mm=4)
+        if e_ > 4:
+            raise RuntimeError(f"inside stroke line not reachable ({e_:.0f} mm)")
+        mo.follow(np.vstack([mo.q, p_]), peak_deg_s=PUSH_DEG_S)
+    tip = kin.fk_xyz(mo.q)
+    hi = np.r_[sk["s"], TZ + sk["hover"]]
+    if tip[2] < hi[2] - 5:                                           # come from above
+        up, _ = down_line(tip, np.r_[tip[:2], hi[2] + 20], mo.q)
+        if up is not None:
+            mo.follow(np.vstack([mo.q, up]), peak_deg_s=15)
+    q_hi, e = kin.ik(hi, mo.q, down=False, axis=ax)
+    if e > 4:
+        raise RuntimeError(f"no pose over the bowl ({e:.0f} mm)")
+    mo.move(q_hi, settle_s=0.3)
+    line_(hi, np.r_[sk["s"], TZ + HOOK_Z_MM])                        # straight down inside the bowl
+    line_(np.r_[sk["s"], TZ + HOOK_Z_MM], np.r_[sk["e"], TZ + HOOK_Z_MM])   # drag
+    tip = kin.fk_xyz(mo.q)
+    line_(tip, np.r_[tip[:2], TZ + sk["hover"]])                     # straight up out of the bowl
+
+
 def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
     """Two arms: the other arm pushes the bowl into the pour zone and holds it; the pouring arm pours."""
     import tkinter as tk
@@ -1653,9 +1708,10 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
     rad = Jd["rad"]; zone = np.array(Jd["zone"])
     b_r = np.array(Jd["bowl_centre"]); t_r = np.array(Jd["need_drag"])
     b_l = xy_to_other(b_r, A.bowl_h, cal, tz, arm, other); t_l = xy_to_other(t_r, A.bowl_h, cal, tz, arm, other)
-    st0 = push_stroke(b_l, t_l, rad, tz[other])
+    st0 = inside_stroke(b_l, t_l, rad, tz[other]) or push_stroke(b_l, t_l, rad, tz[other])
     print(f"PUSH PLAN ({other} arm frame): bowl {np.round(b_l).tolist()} -> {np.round(t_l).tolist()} ({float(np.linalg.norm(t_l - b_l)):.0f} mm); "
-          + (f"stroke 1 from {np.round(st0['s']).tolist()} to {np.round(st0['e']).tolist()} (dir off {st0['off']} deg)" if st0 else "NO reachable stroke"), flush=True)
+          + ((f"stroke 1 {('INSIDE the bowl, finger tilt %.0f deg' % st0['tilt']) if st0.get('inside') else 'behind the bowl'} "
+              f"from {np.round(st0['s']).tolist()} to {np.round(st0['e']).tolist()}") if st0 else "NO reachable stroke"), flush=True)
     vis = cv2.imread(str(OUT / "pour_plan.jpg"))
     if st0 is not None and vis is not None:
         P = np.asarray(cal[other]["P_mm_to_px"], float)
@@ -1741,6 +1797,14 @@ def run_bowl_push_and_pour(Jd, cup, cal, tz, skill, cam, img0):
             if in_zone and k == 0:
                 break
             t_l_ = xy_to_other(t_r, A.bowl_h, cal, tz, arm, other)
+            sk_ = inside_stroke(b_l_, t_l_, rad, TZo)
+            if sk_ is not None:                                  # 29 Nov: drag from INSIDE the bowl (no side slip)
+                ui(f"{other}: drag {k + 1} from inside the bowl: {sk_['stroke']:.0f} mm")
+                do_inside_stroke(mo, sk_, TZo)
+                if qs is not None:
+                    mo.move(qs, settle_s=0.2)                    # stand back so the camera sees the bowl
+                res["strokes"].append({k_: (v.tolist() if hasattr(v, "tolist") else v) for k_, v in sk_.items()})
+                continue
             sk_ = push_stroke(b_l_, t_l_, rad, TZo)
             if sk_ is None:
                 raise RuntimeError("no reachable push stroke")
