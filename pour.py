@@ -343,6 +343,9 @@ O1_FIELDS = ("cylinder_height_mm", "cylinder_outer_diameter_mm", "bowl_diameter_
 WR_CX, WR_TARGET_RATIO, WR_TARGET_W = 320.0, 0.365, 228.0
 WR_CENTRE_TOL_MM, WR_STEP_MAX_MM, WR_ADVANCE_STEP_MM, WR_ADVANCE_EXTRA_MM, WR_TIP_MIN_Z = 2.5, 12.0, 8.0, 25.0, 12.0
 CUP_HELD_MIN_POS = 15.0            # jaw % after the close on the 50 mm cylinder: below = edge pinch / air (held 27-31)
+CARRY_BIAS_LIMIT = 20.0            # deg of sag compensation while the right carries the FULL cylinder in the air (live
+                                   # 07:31, 150 g rice: shoulder 8.3 deg low with execute.MAX_BIAS 12 -> tracking abort);
+                                   # back to MAX_BIAS before it goes down to the table
 JAW_OPEN_FOR_CUP = 40.0
 RELEASE_OPEN = 65.0                # jaw % before sliding off the cylinder (wider than the 48 % grasp opening)
 O1_CLEAR = 20.0                    # cylinder body / jaws above the bowl rim (r ~420 with 150 g: sag margin)
@@ -507,6 +510,7 @@ def safe_abort(mR, trail, G, restR, calR, ev, mL=None, trailL=None, restL=None, 
         ev("ABORT: cylinder back the way it came, down, release, home")
         for pth in reversed(trail):
             mR.follow(np.vstack([mR.q, np.asarray(pth)[::-1]]), peak_abs=20.0)
+        mR.bias_limit = execute.MAX_BIAS                     # going down to the table: normal sag limit again
         mR.follow(np.vstack([mR.q, G["lift"][::-1][1:]]), peak_deg_s=12)
         mR.wait_arrival(tol=2.0, max_s=2.0)
         mR.gripper(RELEASE_OPEN, wait=0.6)
@@ -1216,6 +1220,7 @@ def run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, until):
                     holding["cyl"] = True
                 raise Stop(f"right grasp: {G['why']}")
             holding["cyl"] = True
+            mR.bias_limit = CARRY_BIAS_LIMIT                 # 150 g of rice in the air: more sag compensation
             q_g = G.get("q_meas", G["q_grasp"]); Tg = kin.fk(q_g)
             c_world = Tg[:3, :3] @ P["cyl"]["p"] + Tg[:3, 3]
             # T_tool_cylinder from the MEASURED grasp: grip point as planned, axis VERTICAL at the measured joints (the cylinder
@@ -1270,6 +1275,7 @@ def run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, until):
                     ev("POUR: back upright"); mR.follow(path[::-1][1:], peak_abs=V_UPRIGHT); trail[-2:] = []
                     log["poured"] = True
                 ev("right: away from the bowl"); mR.follow(entry[::-1][1:], peak_deg_s=V_LOADED); trail.clear()
+            mR.bias_limit = execute.MAX_BIAS                 # going down to the table: normal sag limit again
             mR.follow(np.vstack([mR.q, G["lift"][::-1][1:]]), peak_deg_s=12)
             q_actual = mR.require_arrival()
             if cyl_geom(q_actual, cyl)["a"][2] < np.cos(np.radians(8.0)):
