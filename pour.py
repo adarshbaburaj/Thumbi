@@ -346,6 +346,25 @@ CUP_HELD_MIN_POS = 15.0            # jaw % after the close on the 50 mm cylinder
 CARRY_BIAS_LIMIT = 20.0            # deg of sag compensation while the right carries the FULL cylinder in the air (live
                                    # 07:31, 150 g rice: shoulder 8.3 deg low with execute.MAX_BIAS 12 -> tracking abort);
                                    # back to MAX_BIAS before it goes down to the table
+# user 07:45: EXCEPTION only while the right carries + pours the FULL cylinder: use the arm's strength (live 07:40: the
+# sag integral froze at the 30 % anti-windup load -> shoulder 10.4 deg low -> abort). Normal values come back before the
+# cylinder goes down to the table. The servo firmware overload cut-out (80 % for 2.5 s) and the 6 deg arrival check stay.
+CARRY_TORQUE = {"shoulder_lift": 850, "elbow_flex": 800, "wrist_flex": 700}   # RAM Torque_Limit (normal 500/450/400)
+CARRY_BIAS_LOAD_PCT = 60.0         # sag integral may keep growing up to this load (normal execute.BIAS_LOAD_MAX_PCT 30)
+CARRY_GUARD_LOAD = (45.0, 75.0, 70.0, 60.0, 30.0)   # guard trip loads per joint (normal execute.GUARD_LOAD_PCT 35/45/40/35/30)
+_NORMAL = dict(bias_load=execute.BIAS_LOAD_MAX_PCT, guard=execute.GUARD_LOAD_PCT.copy())
+
+
+def carry_strength(mv, on):
+    """Right arm full strength (on=True) while it carries/pours the full cylinder in the air; normal again (False)."""
+    for j, v in CARRY_TORQUE.items():
+        try:
+            mv.f.bus.write('Torque_Limit', j, int(v if on else execute.TORQUE_CAP[j]))
+        except Exception as ex:
+            print(f"  right: Torque_Limit {j} not written ({ex!r})", flush=True)
+    execute.BIAS_LOAD_MAX_PCT = CARRY_BIAS_LOAD_PCT if on else _NORMAL["bias_load"]
+    execute.GUARD_LOAD_PCT = np.array(CARRY_GUARD_LOAD) if on else _NORMAL["guard"].copy()
+    mv.bias_limit = CARRY_BIAS_LIMIT if on else execute.MAX_BIAS
 JAW_OPEN_FOR_CUP = 40.0
 RELEASE_OPEN = 65.0                # jaw % before sliding off the cylinder (wider than the 48 % grasp opening)
 O1_CLEAR = 20.0                    # cylinder body / jaws above the bowl rim (r ~420 with 150 g: sag margin)
@@ -510,7 +529,7 @@ def safe_abort(mR, trail, G, restR, calR, ev, mL=None, trailL=None, restL=None, 
         ev("ABORT: cylinder back the way it came, down, release, home")
         for pth in reversed(trail):
             mR.follow(np.vstack([mR.q, np.asarray(pth)[::-1]]), peak_abs=20.0)
-        mR.bias_limit = execute.MAX_BIAS                     # going down to the table: normal sag limit again
+        carry_strength(mR, False)                            # going down to the table: normal limits again
         mR.follow(np.vstack([mR.q, G["lift"][::-1][1:]]), peak_deg_s=12)
         mR.wait_arrival(tol=2.0, max_s=2.0)
         mR.gripper(RELEASE_OPEN, wait=0.6)
@@ -860,6 +879,7 @@ SWEEP_FROM, SWEEP_TO = 120.0, 50.0     # protractor degrees (user 07:22: 120 -> 
 SWEEP_POSE = (99.9, -72.2, -13.5, -78.9)   # shoulder_lift, elbow_flex, wrist_flex, wrist_roll (deg)
 SWEEP_RAISE = 30.0                 # shoulder_lift this much lower = arm raised, for coming down / leaving
 SWEEP_WRIST_UP = 40.0              # after the sweep the wrist turns the gripper this far UP first (off the table)
+SWEEP_SKIP_REACH = 400.0           # no sweep if the right pours into the bowl where it stands within this reach (mm)
 SWEEP_TABLE_GAP = 5.0              # fingertip at least this far over the table (shoulder lifted just enough if needed)
 SWEEP_CLEAR = 40.0                 # the arm comes down at least this far beside the bowl wall
 V_SWEEP = 10.0
@@ -867,7 +887,12 @@ SWEEP_LOOK_AFTER_S = 2.0           # top photo this long after the left starts h
 
 
 def sweep_plan(obj, calR, calL, skill, F):
-    """-> (P, 'ok') or (None, why). P = right-only pour plan at the predicted bowl end + P['sweep'] (left joint paths)."""
+    """-> (P, 'ok') or (None, why). P = right-only pour plan at the predicted bowl end + P['sweep'] (left joint paths).
+    user 07:45: NO sweep when the right can pour into the bowl where it stands (reach <= SWEEP_SKIP_REACH)."""
+    P0, _ = plan_o2(obj, calR, calL, skill, F, place=True, left_ok=False)
+    if P0 is not None and P0["deep"]["r_max"] <= SWEEP_SKIP_REACH:
+        P0.update(option=5, left=False)
+        return P0, "ok"
     bowl_L = np.asarray(obj["bowl_L"], float); tzL = execute.table_z(calL, bowl_L)
     cyl_R = np.asarray(obj["cyl_R"], float); cyl_L = r2l(F, np.r_[cyl_R, execute.table_z(calR, cyl_R)])[:2]
     baseR = r2l(F, np.r_[0.0, 0.0, F["tzR"]])[:2]
@@ -1226,7 +1251,7 @@ def run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, until):
                     holding["cyl"] = True
                 raise Stop(f"right grasp: {G['why']}")
             holding["cyl"] = True
-            mR.bias_limit = CARRY_BIAS_LIMIT                 # 150 g of rice in the air: more sag compensation
+            carry_strength(mR, True)                         # 150 g of rice in the air: full strength (exception)
             q_g = G.get("q_meas", G["q_grasp"]); Tg = kin.fk(q_g)
             c_world = Tg[:3, :3] @ P["cyl"]["p"] + Tg[:3, 3]
             # T_tool_cylinder from the MEASURED grasp: grip point as planned, axis VERTICAL at the measured joints (the cylinder
@@ -1281,7 +1306,7 @@ def run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, until):
                     ev("POUR: back upright"); mR.follow(path[::-1][1:], peak_abs=V_UPRIGHT); trail[-2:] = []
                     log["poured"] = True
                 ev("right: away from the bowl"); mR.follow(entry[::-1][1:], peak_deg_s=V_LOADED); trail.clear()
-            mR.bias_limit = execute.MAX_BIAS                 # going down to the table: normal sag limit again
+            carry_strength(mR, False)                        # going down to the table: normal limits again
             mR.follow(np.vstack([mR.q, G["lift"][::-1][1:]]), peak_deg_s=12)
             q_actual = mR.require_arrival()
             if cyl_geom(q_actual, cyl)["a"][2] < np.cos(np.radians(8.0)):
@@ -1367,7 +1392,7 @@ def emit(kind, **k):
 def run_round(A, P, F, calR, calL, skill, cam, ui, st, out):
     """Everything after GO (window SPACE or ROS /thumbi/start): option 1 left-helper loop, then the live run."""
     say = ui["say"]
-    if A.option == 5:                                  # left sweeps, camera looks again, right grasps + pours
+    if A.option == 5 and "sweep" in P:                 # left sweeps, camera looks again, right grasps + pours
         res, th = run_sweep(P["sweep"], calL, cam, ui, st, out)
         if res != "done" or A.until == "bowl" or st["end"]:
             if th is not None:
@@ -1545,7 +1570,7 @@ def main():
     print("PLAN:", json.dumps(S), flush=True)
     json.dump(S, open(out / "plan.json", "w"), indent=1)
     cv2.imwrite(str(out / "plan.jpg"), draw_deep(
-        img, P, calR, obj, [f"RICE POUR: " + (f"left sweeps the bowl {P['sweep']['deg']:.0f} deg" if A.option == 5 else (f"left sets the bowl down {P['bowl_move']:.0f} mm closer" if P.get("left") else "bowl stays where it is") if A.option == 1 else f"left lifts the bowl {BOWL_LIFT2:.0f} mm, moves it {P['bowl_move']:.0f} mm") + "; right tips "
+        img, P, calR, obj, [f"RICE POUR: " + ((f"left sweeps the bowl {P['sweep']['deg']:.0f} deg" if "sweep" in P else "no sweep (right reaches the bowl)") if A.option == 5 else (f"left sets the bowl down {P['bowl_move']:.0f} mm closer" if P.get("left") else "bowl stays where it is") if A.option == 1 else f"left lifts the bowl {BOWL_LIFT2:.0f} mm, moves it {P['bowl_move']:.0f} mm") + "; right tips "
                             f"to {P['deep']['tilt_end']:.0f} deg", f"right reach {P['deep']['r_max']:.0f} mm, rice falls "
                             f"{P['deep']['fall_flow']:.0f}->{P['deep']['fall_end']:.0f} mm, plan {P['plan_s']:.0f} s"]))
     print(f"picture: {out / 'plan.jpg'}", flush=True)
