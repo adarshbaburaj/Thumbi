@@ -859,6 +859,7 @@ SWEEP_FROM, SWEEP_TO = 120.0, 50.0     # protractor degrees (user 07:22: 120 -> 
 # (shoulder 99.9 > 74.5, elbow -72.2 < -59.3) but inside the URDF range -> checked against the URDF limits here.
 SWEEP_POSE = (99.9, -72.2, -13.5, -78.9)   # shoulder_lift, elbow_flex, wrist_flex, wrist_roll (deg)
 SWEEP_RAISE = 30.0                 # shoulder_lift this much lower = arm raised, for coming down / leaving
+SWEEP_WRIST_UP = 40.0              # after the sweep the wrist turns the gripper this far UP first (off the table)
 SWEEP_TABLE_GAP = 5.0              # fingertip at least this far over the table (shoulder lifted just enough if needed)
 SWEEP_CLEAR = 40.0                 # the arm comes down at least this far beside the bowl wall
 V_SWEEP = 10.0
@@ -914,11 +915,16 @@ def sweep_plan(obj, calR, calL, skill, F):
     P, w = plan_o2(dict(obj, bowl_L=B_end), calR, calL, skill, F, place=True, left_ok=False)
     if P is None:
         return None, f"right can't pour where the sweep leaves the bowl ({end_deg:.0f} deg): {w[:120]}"
-    q0u, q1u = q0.copy(), q1.copy(); q0u[1] -= SWEEP_RAISE; q1u[1] -= SWEEP_RAISE
+    q0u = q0.copy(); q0u[1] -= SWEEP_RAISE
+    # user 07:35: after the sweep the gripper dragged on the table while folding -> WRIST UP first, then shoulder up
+    q1w = max((q1 + np.r_[0, 0, 0, sg * SWEEP_WRIST_UP, 0] for sg in (1.0, -1.0)
+               if lo[3] <= q1[3] + sg * SWEEP_WRIST_UP <= hi[3]), key=lambda qq: kin.fk_xyz(qq)[2])
+    q1u = q1w.copy(); q1u[1] -= SWEEP_RAISE
     deg = SWEEP_FROM - SWEEP_TO
     P.update(option=5, bowl0_R=l2r(F, np.r_[bowl_L, tzL])[:2], left=False,
              sweep=dict(deg=deg, q_hover=q0u, down=np.linspace(q0u, q0, 13)[1:], path=np.linspace(q0, q1, int(deg / 2) + 2),
-                        up=np.linspace(q1, q1u, 13)[1:], bowl_deg=round(prot(tb), 1), lift_off=lift_off,
+                        up=np.vstack([np.linspace(q1, q1w, 9)[1:], np.linspace(q1w, q1u, 13)[1:]]),
+                        bowl_deg=round(prot(tb), 1), lift_off=lift_off,
                         r_tip=round(r_tip), pan=(round(q0[0], 1), round(q1[0], 1))))
     return P, "ok"
 
@@ -970,7 +976,7 @@ def run_sweep(S, calL, cam, ui, st, out):
     return "done", th
 
 
-def plan_o2(obj, calR, calL, skill, F, place=False, left_ok=True):
+def plan_o2(obj, calR, calL, skill, F, place=False, left_ok=True, hint=None):
     """place=False: OPTION 2, the left lifts the bowl BOWL_LIFT2 and holds it during the pour.
     place=True: OPTION 1, the left (only if needed) carries the bowl to a spot where the right pours easily, sets it
     down, lets go and goes home; the right then pours into the bowl on the table."""
@@ -996,7 +1002,7 @@ def plan_o2(obj, calR, calL, skill, F, place=False, left_ok=True):
         rim_R = tzR + BOWL_H + (0.0 if place else lift)        # rim during the pour
         rim_L = tzL + BOWL_H + lift                             # rim while the left carries it
         if place and mv_mm == 0.0:                              # bowl where it stands: maybe the left isn't needed
-            D, entry, w = deep_plan(cyl, B_R, rim_R, tzR, g["lift"][-1], axis0, az0)
+            D, entry, w = deep_plan(cyl, B_R, rim_R, tzR, g["lift"][-1], axis0, az0, hint=hint)
             if D is None:
                 whys.append(f"bowl where it stands: {w}"); continue
             # user 29 Nov 04:10: Game 1 (right arm alone) worked well -> no left-arm help whenever the right can pour
@@ -1374,7 +1380,9 @@ def run_round(A, P, F, calR, calL, skill, cam, ui, st, out):
             th.join(60.0)
             img = cam.fresh("top", settle_frames=3); cv2.imwrite(str(out / "top_after_sweep2.jpg"), img)
             obj2, why = find_objects(img, calR, calL)
-        P2, why = (None, why) if obj2 is None else plan_o2(obj2, calR, calL, skill, F, place=True, left_ok=False)
+        hint = (P["deep"]["psi"], P["deep"]["off"])         # user 07:35: warm-up pour checked first (~1-2 s, was ~20)
+        P2, why = (None, why) if obj2 is None else plan_o2(obj2, calR, calL, skill, F, place=True, left_ok=False,
+                                                            hint=hint)
         if P2 is None:
             th.join(60.0)
             say(f"after the sweep the right arm can't pour ({why}) - stopping")
