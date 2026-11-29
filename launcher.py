@@ -37,7 +37,8 @@ GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 420, True),       # colour r
          ("g2pour", "GAME 2 · Round 1\nRice pour", 120, False),   # pour.py: left sweeps the bowl, right grasps + pours (Python runtime)
          ("g2fold", "GAME 2 · Round 2\nFolding (4 cloths, both arms)", 300, False),   # 29 Nov: fold_trial.py (ROS 2 or Python)
          ("final", "FINAL\nTower stacking (from the top)", 900, False)]
-POUR_KEYS = {}   # 29 Nov 07:00 user: one rice pour flow (left sweep + right pour), Python runtime, no options
+POUR_KEYS = {"g2pour": 1}   # 29 Nov 07:05: the one rice pour flow (left sweep + right pour); Runtime ROS 2 = warm-up,
+                            # READY, GO (round_server game:=pour1 -> pour.py --ros-worker; the option number is ignored)
 ROS_G2 = set(POUR_KEYS) | {"g2fold"}                    # Game 2 buttons with a ROS 2 runtime (fold: fold.launch.py)
 G1_MAX_S = 420                  # 17:55 user: 7 min rounds (the stop button ends it earlier)
 # 28 Nov competition profile = the switch set of today's live runs (/tmp/ros_fj_env.sh). Offline: no cloud, no wifi.

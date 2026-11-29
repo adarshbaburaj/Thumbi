@@ -854,6 +854,7 @@ SWEEP_Z = 30.0                     # gripper tip over the table
 SWEEP_CLEAR = 40.0                 # comes down this far beside the bowl wall (left aim error 18-34 mm)
 SWEEP_PITCHES = (0.0, 20.0, 35.0)  # tool axis below horizontal (0 = the L), the first that reaches
 V_SWEEP = 10.0
+SWEEP_LOOK_AFTER_S = 2.0           # top photo this long after the left starts home (its arm off the bowl)
 
 
 def sweep_plan(obj, calR, calL, skill, F):
@@ -912,13 +913,17 @@ def sweep_plan(obj, calR, calL, skill, F):
 
 
 def run_sweep(S, calL, cam, ui, st, out):
-    """Left only: stand up, above the start, straight down into the L, sweep (pan only), straight up, home.
-    -> 'done' or 'STOPPED: ...' (a stopped arm stays frozen and powered)."""
+    """Left only: stand up, above the start, straight down into the L, sweep (pan only), straight up; then it goes
+    home in a BACKGROUND thread (user 07:05: the right starts right after the sweep). -> (result, thread or None);
+    a stopped arm stays frozen and powered."""
+    import threading
     from pour_checks import make_mover
     restL = np.array(json.loads((HERE / "rest_poses.json").read_text())["left"], float)
     say, g = ui["say"], execute.GRIP_CLOSED
+    main_th = threading.main_thread()
+    hold = lambda: (ui["pump"]() if threading.current_thread() is main_th else False) or st["pause"]   # no Tk off-main
     f = two_arm.connect("left"); f.config.disable_torque_on_disconnect = False
-    mL = make_mover(execute.Mover, out / "joints_sweep.jsonl")(f, lambda: ui["pump"]() or st["pause"], name="left")
+    mL = make_mover(execute.Mover, out / "joints_sweep.jsonl")(f, hold, name="left")
     try:
         execute.smooth_servos(f, cap=False)
         for joint, maximum in execute.TORQUE_CAP.items():
@@ -930,16 +935,28 @@ def run_sweep(S, calL, cam, ui, st, out):
         mL.follow(S["down"], grip=g, peak_deg_s=V_LINE)
         say(f"left: sweeping {S['deg']:.0f} deg toward the right arm"); mL.follow(S["path"][1:], grip=g, peak_deg_s=V_SWEEP)
         mL.follow(S["up"], grip=g, peak_deg_s=V_LINE)
-        say("left: home"); execute.go_home_safe(mL, restL, calL)
-        f.config.disable_torque_on_disconnect = True
-        return "done"
     except (Exception, KeyboardInterrupt) as ex:
         try: mL.freeze()
         except Exception: pass
-        return f"STOPPED: {ex!r} (left frozen, powered)"
-    finally:
         try: f.disconnect()
         except Exception: pass
+        return f"STOPPED: {ex!r} (left frozen, powered)", None
+
+    def home():                                        # background: print only (no Tk calls off the main thread)
+        try:
+            execute.go_home_safe(mL, restL, calL)
+            f.config.disable_torque_on_disconnect = True
+            print("  left: home", flush=True)
+        except Exception as ex:
+            print(f"  left home STOPPED: {ex!r} (left frozen, powered)", flush=True)
+            try: mL.freeze()
+            except Exception: pass
+        finally:
+            try: f.disconnect()
+            except Exception: pass
+    th = threading.Thread(target=home, name="left_home"); th.start()
+    say("left: sweep done -> going home while the right starts")
+    return "done", th
 
 
 def plan_o2(obj, calR, calL, skill, F, place=False, left_ok=True):
@@ -1332,17 +1349,28 @@ def run_round(A, P, F, calR, calL, skill, cam, ui, st, out):
     """Everything after GO (window SPACE or ROS /thumbi/start): option 1 left-helper loop, then the live run."""
     say = ui["say"]
     if A.option == 5:                                  # left sweeps, camera looks again, right grasps + pours
-        res = run_sweep(P["sweep"], calL, cam, ui, st, out)
+        res, th = run_sweep(P["sweep"], calL, cam, ui, st, out)
         if res != "done" or A.until == "bowl" or st["end"]:
+            if th is not None:
+                th.join(60.0)
             say(f"sweep: {res}"); return {}, {"result": res if res != "done" else "sweep done", "total_s": 0}
+        time.sleep(SWEEP_LOOK_AFTER_S)                 # the homing left arm clears the camera's view of the bowl
         img = cam.fresh("top", settle_frames=3); cv2.imwrite(str(out / "top_after_sweep.jpg"), img)
         obj2, why = find_objects(img, calR, calL)
+        if obj2 is None:                               # still hidden by the left arm: wait until it is home, look again
+            th.join(60.0)
+            img = cam.fresh("top", settle_frames=3); cv2.imwrite(str(out / "top_after_sweep2.jpg"), img)
+            obj2, why = find_objects(img, calR, calL)
         P2, why = (None, why) if obj2 is None else plan_o2(obj2, calR, calL, skill, F, place=True, left_ok=False)
         if P2 is None:
+            th.join(60.0)
             say(f"after the sweep the right arm can't pour ({why}) - stopping")
             return {}, {"result": f"STOPPED: no pour after the sweep ({why})", "total_s": 0}
         say(f"after the sweep: bowl r {np.hypot(*P2['bowl_R']):.0f} mm from the right base -> right grasps and pours")
         P, out = P2, out / "pour"; out.mkdir(exist_ok=True)
+        arms, log = run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, A.until)
+        th.join(60.0)                                      # left home before the round reports its end
+        return arms, log
     if A.option == 1 and P.get("left") and A.until in ("meet", "pour"):
         # user 04:20: left moves the bowl to the pour spot (no grip check), the camera looks again: bowl reachable ->
         # right pours; not moved -> the left tries once more; still not -> stop
@@ -1433,6 +1461,8 @@ def main():
                     "THUMBI_EVENT lines on stdout, waits for 'go' / 'pause' on stdin; warm-up (camera, SAM, plan) before GO")
     ap.add_argument("--go", action="store_true", help="live: start without SPACE and exit when the run ends "
                     "(a stopped arm keeps its torque)")
+    ap.add_argument("--option", help=argparse.SUPPRESS)                 # ROS round_server (game:=pour1) passes these;
+    ap.add_argument("--right-only", action="store_true", help=argparse.SUPPRESS)   # ignored: one flow only
     ap.add_argument("--until", choices=("look", "bowl", "meet", "pour"), default="pour",
                     help="look = left aim only, bowl = left part only, meet = + cylinder over the bowl (no tip), pour = all")
     A = ap.parse_args()
