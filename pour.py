@@ -354,9 +354,21 @@ CARRY_TORQUE = {j: 1000 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex",
 CARRY_BIAS_LOAD_PCT = 100.0        # sag integral never frozen by load while carrying (normal execute.BIAS_LOAD_MAX_PCT 30)
 CARRY_GUARD_LOAD = (95.0, 95.0, 95.0, 95.0, 95.0)   # guard trip loads per joint (normal execute.GUARD_LOAD_PCT 35/45/40/35/30)
 _NORMAL = dict(bias_load=execute.BIAS_LOAD_MAX_PCT, guard=execute.GUARD_LOAD_PCT.copy())
-CARRY_GRIP_PCT = 50.0              # user 07:57: stronger squeeze while carrying the full cylinder (normal grip_force_pct ~20)
+CARRY_CLIP_DEG = 45.0              # live 07:59: with max_relative_target 5 deg every command was clamped to 5 deg from the
+                                   # present pose (LeRobot 'clamped to be safe') -> bias -25 but load stuck at 24 %, 11.8 low
+CARRY_GRIP_PCT = 50.0             # user 07:57: stronger squeeze while carrying the full cylinder (normal grip_force_pct ~20)
+LAND_SETTLE_S = 2.5               # bias 25 -> 3 deg bleeds at 0.2 deg/tick (50 Hz) = 2.2 s
 CARRY_SETTLE_S = 3.0               # live 07:56: follow() integrates the sag only at the path end and wait_arrival not at
                                    # all -> 11 deg low at 25 % load; hold the target this long WITH the integrator
+
+
+def land(mv):
+    """Soft landing (user 08:00: the full cylinder was dropped from ~40 mm - the carry exception was switched off BEFORE
+    going down, the wound-up sag bias kept the arm ~9 deg high and it released there): at the put-down pose switch the
+    exception off, sag bias to the near-table limit, hold the pose until the bias has bled off, then the caller opens."""
+    carry_strength(mv, False)
+    mv.bias_limit = execute.MAX_BIAS_NEAR_TABLE
+    mv.move(mv.q.copy(), settle_s=LAND_SETTLE_S, tol=0.0)   # tol 0: hold the full time, the bias bleeds to the limit
 
 
 def settle_loaded(mv):
@@ -374,6 +386,7 @@ def carry_strength(mv, on):
     execute.BIAS_LOAD_MAX_PCT = CARRY_BIAS_LOAD_PCT if on else _NORMAL["bias_load"]
     execute.GUARD_LOAD_PCT = np.array(CARRY_GUARD_LOAD) if on else _NORMAL["guard"].copy()
     mv.bias_limit = CARRY_BIAS_LIMIT if on else execute.MAX_BIAS
+    mv.set_clip(CARRY_CLIP_DEG if on else None)        # LeRobot max_relative_target: 5 deg -> servo error cap -> ~25 % load
     try:
         execute.set_grip_force(mv.f, CARRY_GRIP_PCT if on else execute.grip_force_pct())
     except Exception as ex:
@@ -542,8 +555,8 @@ def safe_abort(mR, trail, G, restR, calR, ev, mL=None, trailL=None, restL=None, 
         ev("ABORT: cylinder back the way it came, down, release, home")
         for pth in reversed(trail):
             mR.follow(np.vstack([mR.q, np.asarray(pth)[::-1]]), peak_abs=20.0)
-        carry_strength(mR, False)                            # going down to the table: normal limits again
-        mR.follow(np.vstack([mR.q, G["lift"][::-1][1:]]), peak_deg_s=12)
+        mR.follow(np.vstack([mR.q, G["lift"][::-1][1:]]), peak_deg_s=12)   # down, still carry-strong (tracks the path)
+        land(mR)                                             # exception off at the table, bias bleeds off: soft landing
         mR.wait_arrival(tol=2.0, max_s=2.0)
         mR.gripper(RELEASE_OPEN, wait=0.6)
         back_out(mR, G["back_mm"], RELEASE_OPEN)
@@ -1320,8 +1333,8 @@ def run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, until):
                     ev("POUR: back upright"); mR.follow(path[::-1][1:], peak_abs=V_UPRIGHT); trail[-2:] = []
                     log["poured"] = True
                 ev("right: away from the bowl"); mR.follow(entry[::-1][1:], peak_deg_s=V_LOADED); trail.clear()
-            carry_strength(mR, False)                        # going down to the table: normal limits again
-            mR.follow(np.vstack([mR.q, G["lift"][::-1][1:]]), peak_deg_s=12)
+            mR.follow(np.vstack([mR.q, G["lift"][::-1][1:]]), peak_deg_s=12)   # down, still carry-strong (tracks the path)
+            land(mR)                                         # exception off at the table, bias bleeds off: soft landing
             q_actual = mR.require_arrival()
             if cyl_geom(q_actual, cyl)["a"][2] < np.cos(np.radians(8.0)):
                 raise Stop("cylinder not upright at placement; keeping the grip")
