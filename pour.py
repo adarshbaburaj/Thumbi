@@ -343,15 +343,16 @@ O1_FIELDS = ("cylinder_height_mm", "cylinder_outer_diameter_mm", "bowl_diameter_
 WR_CX, WR_TARGET_RATIO, WR_TARGET_W = 320.0, 0.365, 228.0
 WR_CENTRE_TOL_MM, WR_STEP_MAX_MM, WR_ADVANCE_STEP_MM, WR_ADVANCE_EXTRA_MM, WR_TIP_MIN_Z = 2.5, 12.0, 8.0, 25.0, 12.0
 CUP_HELD_MIN_POS = 15.0            # jaw % after the close on the 50 mm cylinder: below = edge pinch / air (held 27-31)
-CARRY_BIAS_LIMIT = 20.0            # deg of sag compensation while the right carries the FULL cylinder in the air (live
+CARRY_BIAS_LIMIT = 25.0            # deg of sag compensation while the right carries the FULL cylinder in the air (live
                                    # 07:31, 150 g rice: shoulder 8.3 deg low with execute.MAX_BIAS 12 -> tracking abort);
                                    # back to MAX_BIAS before it goes down to the table
 # user 07:45: EXCEPTION only while the right carries + pours the FULL cylinder: use the arm's strength (live 07:40: the
 # sag integral froze at the 30 % anti-windup load -> shoulder 10.4 deg low -> abort). Normal values come back before the
 # cylinder goes down to the table. The servo firmware overload cut-out (80 % for 2.5 s) and the 6 deg arrival check stay.
-CARRY_TORQUE = {"shoulder_lift": 850, "elbow_flex": 800, "wrist_flex": 700}   # RAM Torque_Limit (normal 500/450/400)
-CARRY_BIAS_LOAD_PCT = 60.0         # sag integral may keep growing up to this load (normal execute.BIAS_LOAD_MAX_PCT 30)
-CARRY_GUARD_LOAD = (45.0, 75.0, 70.0, 60.0, 30.0)   # guard trip loads per joint (normal execute.GUARD_LOAD_PCT 35/45/40/35/30)
+# user 07:50: MAX power for the 150 g payload -> every arm joint at Torque_Limit 1000 (100 %) while carrying/pouring.
+CARRY_TORQUE = {j: 1000 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")}
+CARRY_BIAS_LOAD_PCT = 100.0        # sag integral never frozen by load while carrying (normal execute.BIAS_LOAD_MAX_PCT 30)
+CARRY_GUARD_LOAD = (95.0, 95.0, 95.0, 95.0, 95.0)   # guard trip loads per joint (normal execute.GUARD_LOAD_PCT 35/45/40/35/30)
 _NORMAL = dict(bias_load=execute.BIAS_LOAD_MAX_PCT, guard=execute.GUARD_LOAD_PCT.copy())
 
 
