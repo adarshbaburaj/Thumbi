@@ -1,0 +1,14 @@
+{
+  "measured_on_rig": false,
+  "cylinder_height_mm": null,
+  "cylinder_outer_diameter_mm": null,
+  "cylinder_body_diameter_mm": null,
+  "cylinder_mouth_diameter_mm": null,
+  "cylinder_empty_g": null,
+  "cylinder_filled_g": null,
+  "bowl_diameter_mm": null,
+  "bowl_height_mm": null,
+  "bowl_lip_mm": null,
+  "bowl_empty_g": null,
+  "jaw_max_mm": null
+}

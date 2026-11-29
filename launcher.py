@@ -34,8 +34,11 @@ ARM_PORTS = {"right": "/dev/ttyFollowerRight", "left": "/dev/ttyFollowerLeft"}
 GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 420, True),       # colour routing; VLM shapes pick the grasp style
          ("g1r2", "GAME 1 · Round 2\nShape sort", 420, True),
          ("g1r3", "GAME 1 · Round 3\nDynamic sort (moving bins)", 420, True),
+         ("g2pour", "GAME 2 · Round 1\nRice pour OPTION 1 (right arm)", 120, False),   # 29 Nov: pour.py --option 1
+         ("g2pour2", "GAME 2 · Round 1\nRice pour OPTION 2 (left lifts bowl)", 120, False),   # pour.py --option 2
          ("g2fold", "GAME 2 · Round 2\nFolding (scoop, both arms)", 300, False),
          ("final", "FINAL\nTower stacking (from the top)", 900, False)]
+POUR_KEYS = {"g2pour": 1, "g2pour2": 2}   # 29 Nov: Game 2 pour buttons -> pour.py option (ROS 2 or Python runtime)
 G1_MAX_S = 420                  # 17:55 user: 7 min rounds (the stop button ends it earlier)
 # 28 Nov competition profile = the switch set of today's live runs (/tmp/ros_fj_env.sh). Offline: no cloud, no wifi.
 PROFILE = dict(CHAND_MAX_ROUND_S="420",      # 17:55 user: round_server accepts 7 min goals
@@ -134,8 +137,9 @@ def ros_launch_args(rnd, arms):
             "view:=true", f"round:={rnd}", f"repo:={HERE}"]
 
 
-def ros_goal_args(dry):
-    goal = f"{{dry_run: {'true' if dry else 'false'}, timeout_seconds: {G1_MAX_S}, max_attempts: 0, wait_for_start: true}}"
+def ros_goal_args(dry, timeout_s=None):
+    goal = (f"{{dry_run: {'true' if dry else 'false'}, timeout_seconds: {timeout_s or G1_MAX_S}, max_attempts: 0, "
+            f"wait_for_start: true}}")
     return ["ros2", "action", "send_goal", ROS_ACTION, "thumbi_r1/action/RunRound", goal, "--feedback"]
 
 
@@ -186,7 +190,7 @@ def _is_py(argv):
     return "python" in Path(argv[0]).name
 
 
-def robot_pids(scripts=("mission.py", "fold_trial.py", "stack_trial.py")):
+def robot_pids(scripts=("mission.py", "fold_trial.py", "stack_trial.py", "pour.py")):
     """Robot scripts running anywhere on the machine (python <flags> script.py ...)."""
     return [(pid, argv) for pid, argv in procs()
             if _is_py(argv) and any(Path(a).name in scripts for a in argv[1:4])]
@@ -203,6 +207,26 @@ def round_server_up():
 def ros_launch_pids():
     return [pid for pid, a in procs() if _is_py(a) and len(a) > 2 and Path(a[1]).name == "ros2" and a[2] == "launch"
             and "thumbi_r1" in a]
+
+
+def stale_round_servers():
+    """thumbi_r1 round_server / plan_view processes left without their `ros2 launch` (29 Nov 04:53: an orphaned
+    round_server from a dry test answered the next goal -> 'more than one action server', lease Errno 11)."""
+    return [pid for pid, a in procs() if _is_py(a) and len(a) > 1 and Path(a[1]).name in ("round_server", "plan_view")
+            and "thumbi_r1" in a[1]]
+
+
+def kill_stale_round_servers():
+    pids = stale_round_servers()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            try: os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError): pass
+        time.sleep(1.5)
+        pids = stale_round_servers()
+        if not pids:
+            break
+    return pids
 
 
 def status():
@@ -236,7 +260,7 @@ class App:
         top = tk.Frame(self.root); top.pack(fill="x", padx=8)
         tk.Button(top, text="Start VLM servers", command=self.start_vlm).pack(side="left")
         self.mode = tk.StringVar(value="ros")
-        tk.Label(top, text="   Game 1 runtime:", font=("Sans", 12, "bold")).pack(side="left")
+        tk.Label(top, text="   Runtime (G1 + pour):", font=("Sans", 12, "bold")).pack(side="left")
         for v, t in (("ros", "ROS 2"), ("python", "Python")):
             tk.Radiobutton(top, text=t, variable=self.mode, value=v, font=("Sans", 12, "bold")).pack(side="left")
         self.profile = tk.BooleanVar(value=True)
@@ -272,7 +296,7 @@ class App:
             b.grid(row=i // 3, column=i % 3, padx=6, pady=6); self.btns[key] = b
         self.home_btn = tk.Button(grid, text="HOME ARMS\n(selected arms -> rest)", width=26, height=4,
                                   font=("Sans", 13, "bold"), command=self.home)
-        self.home_btn.grid(row=1, column=2, padx=6, pady=6)
+        self.home_btn.grid(row=len(GAMES) // 3, column=len(GAMES) % 3, padx=6, pady=6)
         bar = tk.Frame(self.root); bar.pack(fill="x", padx=8)
         self.timer = tk.Label(bar, text="idle", font=("Sans", 20, "bold")); self.timer.pack(side="left")
         tk.Button(bar, text="STOP", bg="#c62828", fg="white", activebackground="#b71c1c", font=("Sans", 24, "bold"),
@@ -330,6 +354,16 @@ class App:
 
     def legacy_command(self, key):
         arms, dry = self.arms.get(), self.dry.get()
+        if key == "g2pour2":                             # option 2: left lifts the bowl 45 mm, right pours (deep pour)
+            if arms != "both":
+                raise ValueError("Pour option 2 needs both arms (left holds the bowl, right pours)")
+            return [PY, "-u", "pour.py", "--option", "2"] + ([] if dry else
+                    ["--prepare-live", "--objects", "pour_objects.json", "--go"])
+        if key == "g2pour":                              # option 1: right arm only, bowl stays on the table
+            if arms == "left":
+                raise ValueError("Pour option 1 uses the RIGHT arm (select right or both)")
+            return [PY, "-u", "pour.py", "--option", "1"] + ([] if dry else
+                    ["--prepare-live", "--objects", "pour_objects.json", "--go"])
         if key == "g2fold":
             if arms != "both":
                 raise ValueError("Folding needs both arms (rulebook 5.8.1.124-126)")
@@ -354,21 +388,28 @@ class App:
                      f"{' '.join(others[0][1][1:6])} ...) -> stop it first"); return
         g = next(x for x in GAMES if x[0] == key)
         arms, dry = self.arms.get(), self.dry.get()
-        mode = self.mode.get() if key.startswith("g1") else "python"
+        mode = self.mode.get() if (key.startswith("g1") or key in POUR_KEYS) else "python"
         self.run = dict(key=key, mode=mode, rnd=int(key[-1]) if key.startswith("g1") else None, arms=arms, dry=dry,
-                        legacy=not key.startswith("g1"))
+                        legacy=not key.startswith("g1") and not (key in POUR_KEYS and mode == "ros"))
         try:                                         # validate arms etc. before anything starts
             if self.run["legacy"]:
                 self.legacy_command(key)
+            elif key in POUR_KEYS:                   # 29 Nov: Game 2 pour on ROS 2 (warm-up, READY, GO)
+                self.legacy_command(key)             # same arm rules as the Python pour
             elif mode == "ros":
                 ros_launch_args(self.run["rnd"], arms)
             else:
                 g1_python_cmd(self.run["rnd"], arms, dry)
         except ValueError as e:
             self.say(f"NOT STARTED: {e}"); return
-        if mode == "ros" and self.run["rnd"] != 1 and not ros_install_has_rounds():
+        if mode == "ros" and self.run["rnd"] not in (None, 1) and not ros_install_has_rounds():
             self.say("NOT STARTED: the installed ROS package is older than the source (its round_server always runs Round 1)."
                      f"\n      rebuild once (no robot process needed):  {ROS_REBUILD}\n      or use the Python runtime"); return
+        if mode == "ros" and not ros_launch_pids() and stale_round_servers():
+            left = kill_stale_round_servers()
+            self.say("cleared a leftover ROS round_server from an earlier run" + (f" - STILL RUNNING {left}, not started" if left else ""))
+            if left:
+                return
         if mode == "ros" and ros_launch_pids():
             self.say(f"NOT STARTED: a `ros2 launch thumbi_r1` started outside this launcher is running (pid "
                      f"{ros_launch_pids()[0]}); its round/arms can't be changed -> stop it first"); return
@@ -391,7 +432,8 @@ class App:
             env["CHAND_AUTOSTART"] = "1"
         env["CHAND_COMPETITION"] = "1" if self.comp.get() else "0"
         self.say(f"\n===== {g[1].replace(chr(10), ' — ')}   {' '.join(cmd[2:])}   ({'COMPETITION freeze' if self.comp.get() else 'learning ON'})"
-                 "\n      -> press SPACE in the game window to start, Q there = safe stop")
+                 + ("\n      -> starts by itself (plan ~30 s, then the right arm moves); Q in its window = pause, STOP = freeze"
+                    if key in ("g2pour", "g2pour2") else "\n      -> press SPACE in the game window to start, Q there = safe stop"))
         self.proc = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1, start_new_session=True)
         self.t0 = time.time()
@@ -446,8 +488,13 @@ class App:
 
     def run_g1_ros(self):
         r = self.run
-        env = g1_env(r["rnd"], self.top.get(), self.profile.get(), ros=True)
-        largs = ros_launch_args(r["rnd"], r["arms"])
+        if r["key"] in POUR_KEYS:                    # Game 2 pour: clean env (as tested), pour.launch.py
+            env = dict(clean_env(), PYTHONUNBUFFERED="1", **OFFLINE)
+            largs = ["ros2", "launch", "thumbi_r1", "pour.launch.py", f"option:={POUR_KEYS[r['key']]}",
+                     f"arms:={r['arms']}", "allow_live:=true", "view:=true", f"repo:={HERE}"]
+        else:
+            env = g1_env(r["rnd"], self.top.get(), self.profile.get(), ros=True)
+            largs = ros_launch_args(r["rnd"], r["arms"])
         ROS_LOGS.mkdir(parents=True, exist_ok=True)
         self.say("$ " + shlex.join(largs))
         self.launch_proc = subprocess.Popen(ros_shell(largs), cwd=str(HERE), env=env, stdout=subprocess.PIPE,
@@ -466,7 +513,7 @@ class App:
         self.say(f"action server up ({time.time() - t:.0f} s)")
         if self.abort.is_set():
             return
-        gargs = ros_goal_args(r["dry"])
+        gargs = ros_goal_args(r["dry"], 120 if r["key"] in POUR_KEYS else None)
         self.say("$ " + shlex.join(gargs) + "\n      -> worker warms up (~30 s), wait for READY, then GO")
         t_goal = time.time()
         self.goal_proc = subprocess.Popen(ros_shell(gargs), cwd=str(HERE), env=env, stdout=subprocess.PIPE,
@@ -579,7 +626,7 @@ class App:
     def go(self):
         r = self.run
         if r.get("legacy") or not r:
-            self.say("GO is for Game 1 (Game 2 / Final: SPACE in the game window)"); return
+            self.say("GO is for Game 1 and the ROS pour (Python pour / Game 2 fold / Final: SPACE in the game window)"); return
         if not self.ready:
             self.say("not warm yet: wait for READY"); return
         if r["mode"] == "python":

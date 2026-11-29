@@ -1,0 +1,72 @@
+{
+  "status": "preparation prototype; no live validation",
+  "motion_executed": false,
+  "camera_attempt": "Live top, right wrist and left wrist capture successful after session device access changed",
+  "changes": [
+    "pour.py",
+    "pour_checks.py",
+    "pour_camera.py",
+    "pour_objects.json",
+    "pour_objects.example.json",
+    "test_pour_checks.py"
+  ],
+  "tests": {
+    "regression_tests": "3 passed",
+    "mouth_base_transform": "passed offline",
+    "synthetic_complete_plan": "rejected: left bowl carry IK residual 8.6 mm",
+    "empty_cycles": 0,
+    "loaded_cycles": 0,
+    "rice_transfer_g": null,
+    "two_arm_results": null
+  },
+  "known_objects": {
+    "cylinder_height_mm": 150,
+    "cylinder_outer_diameter_mm": 50,
+    "filled_total_mass_g_range": [
+      140,
+      150
+    ],
+    "bowl_diameter_mm": 100,
+    "bowl_height_mm": 50
+  },
+  "history": [
+    "so101_daily/checks_log.md notes earlier wrist-centred body grasp held around 31 percent; edge pinch held 6.1 percent",
+    "SO101_handoff.md approximate jaw max 55 mm; actual measurement unresolved"
+  ],
+  "limits": [
+    "Wrist camera provides local VLM confirmation, not automatic metric recentering",
+    "Attachment remains an estimate using measured FK and detected upright pose, not direct contact tracking",
+    "Geometry uses sampled cylinder and approximate supporting-arm capsules, not full robot collision meshes",
+    "No rice-transfer completeness measurement or validated loaded trajectory",
+    "Remaining physical measurements in pour_objects.json are unknown; live command refuses",
+    "Cross-arm frame RMS approximately 17 mm"
+  ],
+  "commands": {
+    "camera": "/home/thumbi/workspaces/lerobot_v061_env/bin/python -B /home/thumbi/chand-tests/pour_camera.py --show",
+    "offline_tests": "cd /home/thumbi/chand-tests && /home/thumbi/workspaces/lerobot_v061_env/bin/python -B -m unittest test_pour_checks",
+    "dry": "cd /home/thumbi/chand-tests && /home/thumbi/workspaces/lerobot_v061_env/bin/python -B pour.py --dry",
+    "preparation_after_measurements_and_authorization": "cd /home/thumbi/chand-tests && /home/thumbi/workspaces/lerobot_v061_env/bin/python -B pour.py --prepare-live --objects pour_objects.json --until bowl",
+    "rollback": "cp /home/thumbi/chand-tests/backups/pour_reference_20261129/pour.py /home/thumbi/chand-tests/pour.py"
+  },
+  "rollback_note": "Stop any pouring process first. Backup is the original prototype; restoring it restores its original live-by-default behaviour.",
+  "latest_preparation": {
+    "motion_executed": false,
+    "camera_directory": "logs/pour/cameras_20261129T014830.913048Z",
+    "servo_audit": "logs/gripper_audit_20261129_024920.json",
+    "original_plan_rejected": "Meeting bowl outside permitted workspace; added full bowl footprint rejection",
+    "workspace_checked_plan": "logs/pour/20261129_025029/plan.json",
+    "geometry_plan_found": true,
+    "bowl_lift_mm": 25,
+    "tilt_roll_deg": 140,
+    "regression_tests_passed": 4,
+    "physical_measurements_still_missing": [
+      "cylinder_body_diameter_mm",
+      "cylinder_mouth_diameter_mm",
+      "cylinder_empty_g",
+      "bowl_lip_mm",
+      "bowl_empty_g",
+      "jaw_max_mm"
+    ],
+    "live_status": "Not started: measurements incomplete and 17 mm cross-arm frame uncertainty remains"
+  }
+}

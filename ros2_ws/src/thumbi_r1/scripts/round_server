@@ -3,6 +3,7 @@
 
   action  /thumbi/run_round            RunRound (one goal at a time; Game 1 round = env CHAND_ROUND 1|2|3, default 1)
   service /thumbi/start                std_srvs/Trigger: GO after a wait_for_start warm-up (round clock starts)
+  parameter game: g1 (default, mission.py Game 1) | pour1 | pour2 (Game 2 rice pour, pour.py --ros-worker)
   service /thumbi/pause                std_srvs/SetBool: true = hold motion, false = resume
   topic   /thumbi/scene                std_msgs/String JSON (sensor-data QoS)
   topic   /thumbi/attempt_events       std_msgs/String JSON: phases, holds, attempts, summary
@@ -38,6 +39,7 @@ class RoundServer(Node):
         self.declare_parameter("allow_live", False)
         self.declare_parameter("arms", "right")              # test matrix 28 Nov: "both" = two-arm Round 1
         self.declare_parameter("ready_timeout_s", 600.0)     # warm worker waiting for GO longer than this -> stop
+        self.declare_parameter("game", "g1")                 # 29 Nov: g1 | pour1 | pour2 (Game 2 rice pour, pour.py)
         self.scene = self.create_publisher(String, "scene", qos_profile_sensor_data)
         self.events = self.create_publisher(String, "attempt_events", 50)
         self.plan = self.create_publisher(CompressedImage, "grasp_plan/compressed", qos_profile_sensor_data)
@@ -129,16 +131,26 @@ class RoundServer(Node):
                 raise ValueError(f"CHAND_ROUND must be 1, 2 or 3 (got {rnd!r})")
             if rnd != "1":
                 env["CHAND_ROS_SHAPE_VLM"] = "1"
-            args = [str(python), "-B", "-u", "mission.py", "--g1", "--round", rnd,
-                    "--no-viz", "--offline", "--max-s", str(req.timeout_seconds)]
-            if self.get_parameter("arms").value != "both":       # test matrix 28 Nov: arms:=both drives both followers
-                args.append("--one-arm")
-            if not req.wait_for_start:
-                args.append("--autostart")
-            if req.max_attempts:
-                args += ["--max-jobs", str(req.max_attempts)]
-            if req.dry_run:
-                args.append("--dry")
+            game = str(self.get_parameter("game").value)
+            if game in ("pour1", "pour2"):
+                # Game 2 rice pour: pour.py warms up (camera, SAM 3, full plan, arms off), emits 'ready', waits for 'go'
+                args = [str(python), "-B", "-u", "pour.py", "--ros-worker", "--option", game[-1],
+                        "--objects", "pour_objects.json"]
+                if game == "pour1" and self.get_parameter("arms").value != "both":
+                    args.append("--right-only")
+                if not req.dry_run:
+                    args.append("--prepare-live")
+            else:
+                args = [str(python), "-B", "-u", "mission.py", "--g1", "--round", rnd,
+                        "--no-viz", "--offline", "--max-s", str(req.timeout_seconds)]
+                if self.get_parameter("arms").value != "both":       # test matrix 28 Nov: arms:=both drives both followers
+                    args.append("--one-arm")
+                if not req.wait_for_start:
+                    args.append("--autostart")
+                if req.max_attempts:
+                    args += ["--max-jobs", str(req.max_attempts)]
+                if req.dry_run:
+                    args.append("--dry")
             result.report_path = str(log_dir / f"worker_{time.time_ns()}.log")
             with open(result.report_path, "w") as log:
                 proc = subprocess.Popen(args, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -159,7 +171,8 @@ class RoundServer(Node):
                 reader.start()
                 stopping = False
                 ready_t = None
-                goal.publish_feedback(RunRound.Feedback(phase="warming", detail=f"round {rnd}: loading models, cameras, arm"))
+                goal.publish_feedback(RunRound.Feedback(phase="warming", detail=(f"{game}: camera, SAM 3, planning" if game.startswith("pour")
+                                                                                 else f"round {rnd}: loading models, cameras, arm")))
                 while True:
                     timed_out = (ready_t is not None and not self.started and req.wait_for_start
                                  and time.time() - ready_t > self.get_parameter("ready_timeout_s").value)

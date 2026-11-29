@@ -1,0 +1,16 @@
+{
+  "measured_on_rig": false,
+  "cylinder_height_mm": 150,
+  "cylinder_outer_diameter_mm": 50,
+  "cylinder_body_diameter_mm": null,
+  "cylinder_mouth_diameter_mm": null,
+  "cylinder_empty_g": null,
+  "cylinder_filled_g": 150,
+  "cylinder_filled_g_range": [140, 150],
+  "bowl_diameter_mm": 100,
+  "bowl_height_mm": 50,
+  "bowl_lip_mm": null,
+  "bowl_empty_g": null,
+  "jaw_max_mm": null,
+  "source": "User confirmed outer dimensions and total filled mass range; remaining actual dimensions unverified. Handoff notes say jaws approximately 55 mm, not a measurement."
+}
