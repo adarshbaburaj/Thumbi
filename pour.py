@@ -354,6 +354,14 @@ CARRY_TORQUE = {j: 1000 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex",
 CARRY_BIAS_LOAD_PCT = 100.0        # sag integral never frozen by load while carrying (normal execute.BIAS_LOAD_MAX_PCT 30)
 CARRY_GUARD_LOAD = (95.0, 95.0, 95.0, 95.0, 95.0)   # guard trip loads per joint (normal execute.GUARD_LOAD_PCT 35/45/40/35/30)
 _NORMAL = dict(bias_load=execute.BIAS_LOAD_MAX_PCT, guard=execute.GUARD_LOAD_PCT.copy())
+CARRY_GRIP_PCT = 50.0              # user 07:57: stronger squeeze while carrying the full cylinder (normal grip_force_pct ~20)
+CARRY_SETTLE_S = 3.0               # live 07:56: follow() integrates the sag only at the path end and wait_arrival not at
+                                   # all -> 11 deg low at 25 % load; hold the target this long WITH the integrator
+
+
+def settle_loaded(mv):
+    """Hold the last target and let the sag integral catch up, so the loaded arm really arrives."""
+    mv.move(mv.q.copy(), settle_s=CARRY_SETTLE_S, tol=1.0)
 
 
 def carry_strength(mv, on):
@@ -366,6 +374,10 @@ def carry_strength(mv, on):
     execute.BIAS_LOAD_MAX_PCT = CARRY_BIAS_LOAD_PCT if on else _NORMAL["bias_load"]
     execute.GUARD_LOAD_PCT = np.array(CARRY_GUARD_LOAD) if on else _NORMAL["guard"].copy()
     mv.bias_limit = CARRY_BIAS_LIMIT if on else execute.MAX_BIAS
+    try:
+        execute.set_grip_force(mv.f, CARRY_GRIP_PCT if on else execute.grip_force_pct())
+    except Exception as ex:
+        print(f"  right: grip force not written ({ex!r})", flush=True)
 JAW_OPEN_FOR_CUP = 40.0
 RELEASE_OPEN = 65.0                # jaw % before sliding off the cylinder (wider than the 48 % grasp opening)
 O1_CLEAR = 20.0                    # cylinder body / jaws above the bowl rim (r ~420 with 150 g: sag margin)
@@ -1275,6 +1287,7 @@ def run_live_o2(P, F, calR, calL, skill, cam, ui, st, out, until):
                 ev("pour re-planned", bowl_shift_mm=corr["dxy"], dir_deg=round(np.degrees(D2["psi"])), off=D2["off"],
                    reach=round(D2["r_max"]), fall=[round(D2["fall_flow"]), round(D2["fall_end"])])
                 ev("right: carry upright above the bowl"); mR.follow(entry[1:], peak_deg_s=V_LOADED); trail.append(entry[1:])
+                settle_loaded(mR)                            # let the sag integral catch up before the 6 deg check
                 mR.require_arrival()
                 held, pos, _, _ = mR.holding()
                 if not held or pos < CUP_HELD_MIN_POS:
