@@ -849,7 +849,7 @@ def left_aim(img, q, calL, out=None):
 # grasps the cylinder and pours (option-1 right part).
 # user 06:55: ONE common start point, like a protractor around the LEFT base: 0 deg = pointing at the right arm's base,
 # 90 = straight into the table, 180 = away from it. Sweep from SWEEP_FROM (outside the black line) to SWEEP_TO.
-SWEEP_FROM, SWEEP_TO = 120.0, 60.0     # protractor degrees (user tunes these)
+SWEEP_FROM, SWEEP_TO = 120.0, 30.0     # protractor degrees (user tunes these)
 SWEEP_Z = 30.0                     # gripper tip over the table
 SWEEP_CLEAR = 40.0                 # comes down this far beside the bowl wall (left aim error 18-34 mm)
 SWEEP_PITCHES = (0.0, 20.0, 35.0)  # tool axis below horizontal (0 = the L), the first that reaches
