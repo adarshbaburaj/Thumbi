@@ -34,7 +34,7 @@ ARM_PORTS = {"right": "/dev/ttyFollowerRight", "left": "/dev/ttyFollowerLeft"}
 GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 420, True),       # colour routing; VLM shapes pick the grasp style
          ("g1r2", "GAME 1 · Round 2\nShape sort", 420, True),
          ("g1r3", "GAME 1 · Round 3\nDynamic sort (moving bins)", 420, True),
-         ("g2pour", "GAME 2 · Round 1\nRice pour", 120, False),   # pour.py: left sweeps the bowl, right grasps + pours (Python runtime)
+         ("g2pour", "GAME 2 · Round 1\nRice pour (sweep 120->50)", 120, False),   # pour.py: left sweeps the bowl, right grasps + pours (Python runtime)
          ("g2fold", "GAME 2 · Round 2\nFolding (4 cloths, both arms)", 300, False),   # 29 Nov: fold_trial.py (ROS 2 or Python)
          ("final", "FINAL\nTower stacking (from the top)", 900, False)]
 POUR_KEYS = {"g2pour": 1}   # 29 Nov 07:05: the one rice pour flow (left sweep + right pour); Runtime ROS 2 = warm-up,

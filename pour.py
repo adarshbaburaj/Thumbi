@@ -849,10 +849,14 @@ def left_aim(img, q, calL, out=None):
 # grasps the cylinder and pours (option-1 right part).
 # user 06:55: ONE common start point, like a protractor around the LEFT base: 0 deg = pointing at the right arm's base,
 # 90 = straight into the table, 180 = away from it. Sweep from SWEEP_FROM (outside the black line) to SWEEP_TO.
-SWEEP_FROM, SWEEP_TO = 120.0, 30.0     # protractor degrees (user tunes these)
-SWEEP_Z = 30.0                     # gripper tip over the table
-SWEEP_CLEAR = 40.0                 # comes down this far beside the bowl wall (left aim error 18-34 mm)
-SWEEP_PITCHES = (0.0, 20.0, 35.0)  # tool axis below horizontal (0 = the L), the first that reaches
+SWEEP_FROM, SWEEP_TO = 120.0, 50.0     # protractor degrees (user 07:22: 120 -> 50; user tunes these)
+# user 07:20: the left keeps the posture the user set by hand (read-only 07:20: arm stretched almost flat, gripper
+# closed, fingertip ~450 mm out at table height) and ONLY the base turns. Beyond the stretch-test soft limits
+# (shoulder 99.9 > 74.5, elbow -72.2 < -59.3) but inside the URDF range -> checked against the URDF limits here.
+SWEEP_POSE = (99.9, -72.2, -13.5, -78.9)   # shoulder_lift, elbow_flex, wrist_flex, wrist_roll (deg)
+SWEEP_RAISE = 30.0                 # shoulder_lift this much lower = arm raised, for coming down / leaving
+SWEEP_TABLE_GAP = 5.0              # fingertip at least this far over the table (shoulder lifted just enough if needed)
+SWEEP_CLEAR = 40.0                 # the arm comes down at least this far beside the bowl wall
 V_SWEEP = 10.0
 SWEEP_LOOK_AFTER_S = 2.0           # top photo this long after the left starts home (its arm off the bowl)
 
@@ -867,48 +871,51 @@ def sweep_plan(obj, calR, calL, skill, F):
     t_rb = float(np.arctan2(baseR[1], baseR[0]))                         # protractor 0 = toward the right base
     s = 1.0 if np.cross(unit(baseR), unit(bowl_L)) > 0 else -1.0         # +s turns from the right base into the table
     prot = lambda t: float(np.degrees(s * ((t - t_rb + np.pi) % (2 * np.pi) - np.pi)))   # azimuth -> protractor deg
+    az = lambda q: float(np.arctan2(*kin.fk_xyz(q)[1::-1]))
+    lo = np.rad2deg([kin.URDF_LIMITS[j][0] for j in kin.JOINTS]) + 1.0
+    hi = np.rad2deg([kin.URDF_LIMITS[j][1] for j in kin.JOINTS]) - 1.0
+
+    def at(t):                                         # user posture, base turned so the arm points at azimuth t
+        q = np.r_[0.0, SWEEP_POSE]
+        for _ in range(3):
+            q[0] -= np.degrees((az(q) - t + np.pi) % (2 * np.pi) - np.pi) * k
+        return q
+    q = np.r_[0.0, SWEEP_POSE]; qa = q.copy(); qa[0] += 5.0
+    k = np.sign((az(qa) - az(q) + np.pi) % (2 * np.pi) - np.pi)        # +pan -> which way does the arm turn?
     t0 = t_rb + s * np.radians(SWEEP_FROM); t1 = t_rb + s * np.radians(SWEEP_TO)
+    q0, q1 = at(t0), at(t1)
+    lift_off = 0.0
+    while True:                                        # fingertip above the table along the whole sweep
+        low = min(kin.fk_xyz(qq)[2] - execute.table_z(calL, kin.fk_xyz(qq)[:2]) for qq in (q0, q1))
+        if low >= SWEEP_TABLE_GAP or lift_off >= 15.0:
+            break
+        lift_off += 0.5; q0[1] -= 0.5; q1[1] -= 0.5
+    if low < SWEEP_TABLE_GAP:
+        return None, f"user sweep pose stays {low:.0f} mm over the table even with the shoulder lifted 15 deg"
+    if not (np.all(q0 >= lo) and np.all(q0 <= hi) and np.all(q1 >= lo) and np.all(q1 <= hi)):
+        return None, f"sweep {SWEEP_FROM:.0f}->{SWEEP_TO:.0f} deg leaves the joint range (pan {q0[0]:.0f} -> {q1[0]:.0f})"
+    r_tip = float(np.hypot(*kin.fk_xyz(q0)[:2]))
     a_cl = np.degrees(np.arcsin(min(0.95, (BOWL_R + SWEEP_CLEAR) / rb)))
     if prot(tb) > SWEEP_FROM - a_cl:
         return None, f"bowl at {prot(tb):.0f} deg is at/behind the sweep start {SWEEP_FROM:.0f} deg (arm would land on it)"
-    r_tip = rb + BOWL_R + 15.0                                            # tip just past the bowl's far edge
-    tip = np.r_[pol(r_tip, t0), tzL + SWEEP_Z]
-    seed = np.array(skill["grasp"]["q_deg"], float)
-    seed[0] -= np.degrees(t0 - np.arctan2(skill["picked"]["y_mm"], skill["picked"]["x_mm"]))
-    q = None
-    for p in np.radians(SWEEP_PITCHES):
-        ax = np.r_[np.cos(t0) * np.cos(p), np.sin(t0) * np.cos(p), -np.sin(p)]
-        qq, e = kin.ik(tip, seed, down=False, axis=ax)
-        if e < 3.0 and in_limits(qq) and kin.fk(qq)[:3, 2] @ ax > np.cos(np.radians(12.0)):
-            q = qq; break
-    if q is None:
-        return None, f"left can't reach the low L pose beside the bowl (tip r {r_tip:.0f} mm)"
-    ax = kin.fk(q)[:3, 2]
-    q_hov, _ = kin.ik(tip + [0, 0, 80.0], q, down=False, axis=ax)
-    down, e1 = execute.line(tip + [0, 0, 80.0], tip, q_hov, ax, step_mm=6.0)
-    if e1 > 4.0:
-        return None, f"no straight line down to the sweep start (err {e1:.1f})"
-    qa = q.copy(); qa[0] += 5.0                                          # +pan -> which way does the tip turn?
-    k = np.sign(np.arctan2(*kin.fk_xyz(qa)[1::-1]) - np.arctan2(*kin.fk_xyz(q)[1::-1]))
+    if rb > r_tip - 20.0:
+        return None, f"bowl {rb:.0f} mm out, the arm only reaches {r_tip:.0f} mm"
     rc, tc = float(np.hypot(*cyl_L)), float(np.arctan2(cyl_L[1], cyl_L[0]))
     a_bw = np.degrees(np.arcsin(min(0.95, BOWL_R / rb)))
     end_deg = min(prot(tb), SWEEP_TO - a_bw)                             # bowl ends just ahead of the arm (or stays)
     a_cy = np.degrees((BOWL_R + CYL_R + 20.0) / max(rc, 1.0))
-    if 100.0 < rc < r_tip + CYL_R + 10.0 and end_deg - a_cy < prot(tc) < SWEEP_FROM + 3.0:
+    if rc < r_tip + CYL_R + 10.0 and end_deg - a_cy < prot(tc) < SWEEP_FROM + 3.0:
         return None, f"the cylinder ({prot(tc):.0f} deg) stands in the sweep {SWEEP_FROM:.0f}->{SWEEP_TO:.0f} deg"
-    deg = SWEEP_FROM - SWEEP_TO
-    q_end = q.copy(); q_end[0] += k * np.degrees(t1 - t0)
-    if not in_limits(q_end):
-        return None, f"shoulder pan limit at {SWEEP_TO:.0f} deg"
     B_end = pol(rb, t_rb + s * np.radians(end_deg))
     P, w = plan_o2(dict(obj, bowl_L=B_end), calR, calL, skill, F, place=True, left_ok=False)
     if P is None:
         return None, f"right can't pour where the sweep leaves the bowl ({end_deg:.0f} deg): {w[:120]}"
-    T = kin.fk(q_end)
-    up, _ = execute.line(T[:3, 3], T[:3, 3] + [0, 0, 80.0], q_end, T[:3, 2], step_mm=6.0)
+    q0u, q1u = q0.copy(), q1.copy(); q0u[1] -= SWEEP_RAISE; q1u[1] -= SWEEP_RAISE
+    deg = SWEEP_FROM - SWEEP_TO
     P.update(option=5, bowl0_R=l2r(F, np.r_[bowl_L, tzL])[:2], left=False,
-             sweep=dict(deg=deg, q_hover=q_hov, down=down, path=np.linspace(q, q_end, int(deg / 2) + 2), up=up,
-                        bowl_deg=round(prot(tb), 1)))
+             sweep=dict(deg=deg, q_hover=q0u, down=np.linspace(q0u, q0, 13)[1:], path=np.linspace(q0, q1, int(deg / 2) + 2),
+                        up=np.linspace(q1, q1u, 13)[1:], bowl_deg=round(prot(tb), 1), lift_off=lift_off,
+                        r_tip=round(r_tip), pan=(round(q0[0], 1), round(q1[0], 1))))
     return P, "ok"
 
 
