@@ -2,7 +2,6 @@
 then extract the skill and ask Muse Spark for the rule.
 
   python teach.py              record (window: SPACE teleop on/off, R start/stop recording, Q quit)
-  python teach.py --task pour  Game 2 rice pour op1 demos (right leader; R record/save, X throw away, Q quit)
   python teach.py --process    re-process the last recording (no robot)
   add --dry to print the Spark prompt instead of sending it
 
@@ -27,56 +26,24 @@ def _cam(path):
     return c
 
 
-# Recording tasks. 'rock' = the original teach-once demo (processed into skill.json afterwards).
-# 'pour' = Game 2 Round 1 rice pour, OPTION 1 (29 Nov user): the RIGHT leader drives the right follower through the whole
-# pour (grasp the cylinder with the rice -> to the bowl -> pour -> cup back upright -> arm to rest). Several demos per
-# session, each in recordings/pour_op1/demo_HHMMSS; nothing is processed (raw demos for a taught pour skill / ACT later).
-TASKS = {
-    "rock": dict(dir="", target=1, title="chand teach",
-                 rec_msg="RECORDING: pick ONE red rock, drop it in the bin, back to rest, then R"),
-    "pour": dict(dir="pour_op1", target=5, title="chand teach: GAME 2 rice pour op1 (right leader)",
-                 rec_msg="RECORDING: grasp cup -> over bowl -> pour -> cup back upright -> rest, then R (X = throw away)"),
-}
-
-
-def record(task="rock"):
-    """Keys: SPACE teleop on/off, R start/stop (= save) a demo, X throw away (the running demo, or the last saved one),
-    Q quit. Video is written while recording (no RAM build-up, no pause when saving)."""
-    import shutil
+def record():
     import tkinter as tk
     from PIL import Image, ImageTk
     from lerobot.teleoperators.so_leader import SOLeader, SOLeaderTeleopConfig
     import two_arm
-    T = TASKS[task]
     follower = two_arm.connect("right")              # refuses a port <-> calibration mismatch
-    if task == "pour":                               # Q / STOP with the cup in the jaws: the arm keeps holding (HOME after)
-        follower.config.disable_torque_on_disconnect = False
     leader = SOLeader(SOLeaderTeleopConfig(port=LEADER_PORT, id=ARM_ID))
     leader.connect(calibrate=False)
     top, wrist = _cam(perceive.TOP_CAM), _cam(WRIST_CAM)
-    root = tk.Tk(); root.title(T["title"]); panel = tk.Label(root); panel.pack()
+    root = tk.Tk(); root.title("chand teach"); panel = tk.Label(root); panel.pack()
     keys = []
     root.bind("<Key>", lambda e: keys.append(e.char.lower() if e.char else ""))
     root.protocol("WM_DELETE_WINDOW", lambda: keys.append("q"))
-    teleop, rec, rows = False, False, []
-    vw_top = vw_wrist = None
-    first = last = None
+    teleop, rec, rows, frames, wframes = False, False, [], [], []
     msg = "PAUSED: match leader to follower, SPACE. Arm at rest, then R to start recording"
-    base = REC / T["dir"] if T["dir"] else REC
-    base.mkdir(parents=True, exist_ok=True)
-    saved = []                                       # demos saved in this session (X removes the last one)
-    out = None
+    REC.mkdir(exist_ok=True)
+    out = REC / time.strftime("demo_%H%M%S")
     t0 = None
-
-    def writer(path):
-        return cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 30, (640, 480))
-
-    def close_writers():
-        nonlocal vw_top, vw_wrist
-        for v in (vw_top, vw_wrist):
-            if v is not None: v.release()
-        vw_top = vw_wrist = None
-
     try:
         while True:
             act = leader.get_action()
@@ -86,22 +53,12 @@ def record(task="rock"):
             ok2, w = wrist.read()
             obs = follower.get_observation()
             if rec:
-                # t, 5 follower joints, gripper measured, gripper commanded, then the 5 leader joint commands
-                rows.append([time.time() - t0] + [obs[k] for k in J] + [obs["gripper.pos"], act["gripper.pos"]]
-                            + [act[k] for k in J])
-                if ok:
-                    vw_top.write(f); last = f
-                    if first is None: first = f
-                if ok2: vw_wrist.write(w)
-            view = f.copy() if ok else np.zeros((480, 640, 3), np.uint8)
-            wview = cv2.resize(w, (640, 480)) if ok2 else np.zeros((480, 640, 3), np.uint8)
-            cv2.putText(wview, "RIGHT WRIST", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-            head = f"{'REC %.1fs' % (time.time() - t0) if rec else 'not recording'} | {'teleop' if teleop else 'PAUSED'}"
-            if task != "rock":
-                head += f" | saved {len(saved)}/{T['target']}"
-            cv2.putText(view, head, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255) if rec else (0, 128, 0), 2)
+                rows.append([time.time() - t0] + [obs[k] for k in J] + [obs["gripper.pos"], act["gripper.pos"]])
+                frames.append(f); wframes.append(w if ok2 else None)
+            view = f.copy()
+            cv2.putText(view, f"{'REC %.1fs' % (time.time() - t0) if rec else 'not recording'} | {'teleop' if teleop else 'PAUSED'}",
+                        (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255) if rec else (0, 128, 0), 2)
             cv2.putText(view, msg, (8, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 0, 0), 2)
-            view = np.hstack([view, wview])               # top camera | right wrist camera
             img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB)))
             panel.configure(image=img); panel.image = img; root.update()
             c = keys.pop(0) if keys else ""
@@ -109,51 +66,28 @@ def record(task="rock"):
                 teleop = not teleop; msg = "teleop ON" if teleop else "PAUSED (follower holds)"
             elif c == "r":
                 if not rec:
-                    out = base / time.strftime("demo_%H%M%S")
-                    out.mkdir(parents=True, exist_ok=True)
-                    vw_top, vw_wrist = writer(out / "top.avi"), writer(out / "wrist.avi")
-                    rec, t0, rows, first, last = True, time.time(), [], None, None
-                    msg = T["rec_msg"]
-                    print(f"recording {out.name} ...", flush=True)
+                    rec, t0, rows, frames, wframes = True, time.time(), [], [], []
+                    msg = "RECORDING: pick ONE red rock, drop it in the bin, back to rest, then R"
                 else:
                     rec = False
-                    close_writers()
+                    out.mkdir(parents=True, exist_ok=True)
                     np.save(out / "joints.npy", np.array(rows))
-                    if first is not None:
-                        cv2.imwrite(str(out / "top_first.jpg"), first); cv2.imwrite(str(out / "top_last.jpg"), last)
-                    json.dump({"task": task, "arm": "right", "steps": len(rows), "duration_s": round(rows[-1][0], 2) if rows else 0,
-                               "columns": ["t"] + [f"follower.{k}" for k in J] + ["follower.gripper.pos", "leader.gripper.pos"]
-                               + [f"leader.{k}" for k in J], "time": time.strftime("%Y-%m-%d %H:%M:%S")},
-                              open(out / "meta.json", "w"), indent=1)
-                    saved.append(out)
-                    msg = (f"saved {out.name} ({rows[-1][0]:.1f}s)" if rows else f"saved {out.name} (empty)") + \
-                          (f" = {len(saved)}/{T['target']}. R = next demo, X = throw it away, Q = quit" if task != "rock"
-                           else ". Q to quit, R to redo")
+                    cv2.imwrite(str(out / "top_first.jpg"), frames[0]); cv2.imwrite(str(out / "top_last.jpg"), frames[-1])
+                    vw = cv2.VideoWriter(str(out / "top.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 30, (640, 480))
+                    for fr in frames: vw.write(fr)
+                    vw.release()
+                    vw = cv2.VideoWriter(str(out / "wrist.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 30, (640, 480))
+                    for fr in wframes:
+                        if fr is not None: vw.write(fr)
+                    vw.release()
+                    msg = f"saved {len(rows)} steps ({rows[-1][0]:.1f}s) to {out.name}. Q to quit, R to redo"
                     print(msg, flush=True)
-            elif c == "x" and task != "rock":
-                if rec:                                  # throw away the running demo
-                    rec = False; close_writers()
-                    shutil.rmtree(out, ignore_errors=True)
-                    msg = f"THROWN AWAY (running demo {out.name}). R = record again"
-                elif saved:                              # throw away the last saved demo
-                    gone = saved.pop()
-                    shutil.rmtree(gone, ignore_errors=True)
-                    msg = f"THROWN AWAY {gone.name}. saved {len(saved)}/{T['target']}. R = record again"
-                else:
-                    msg = "nothing to throw away"
-                print(msg, flush=True)
             elif c == "q":
                 break
     finally:
-        if rec and out is not None:                       # quit / STOP mid-demo = not a demo
-            close_writers(); shutil.rmtree(out, ignore_errors=True)
-            print(f"stopped mid-demo -> {out.name} thrown away", flush=True)
-        close_writers()
         top.release(); wrist.release()
         try: root.destroy()
         except Exception: pass
-        if task != "rock":
-            print(f"session end: {len(saved)} demo(s) kept in {base}: {[p.name for p in saved]}", flush=True)
         follower.disconnect(); leader.disconnect()
     return out
 
@@ -261,15 +195,9 @@ def ask_rule(skill, before, after, dry):
 
 if __name__ == "__main__":
     dry = "--dry" in sys.argv
-    if "--task" in sys.argv:                         # python teach.py --task pour  (raw demos only, no processing)
-        task = sys.argv[sys.argv.index("--task") + 1]
-        if task not in TASKS:
-            raise SystemExit(f"unknown --task {task} (choose {list(TASKS)})")
-        if task != "rock":
-            record(task); sys.exit(0)
     if "--process" in sys.argv:
         out = sorted(REC.glob("demo_*"))[-1]
     else:
         out = record()
-    if out is not None and (out / "joints.npy").exists():
+    if (out / "joints.npy").exists():
         process(out, dry)
