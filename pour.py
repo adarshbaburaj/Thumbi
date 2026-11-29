@@ -1,34 +1,17 @@
 #!/usr/bin/env python3
-"""GAME 2 Round 1 - POURING, rebuilt from scratch (29 Nov 2026, user: "as simple as possible").
+"""GAME 2 Round 1 - RICE POUR (29 Nov 2026; user 07:00: this is the only Game 2 Round 1 flow, no options).
 
-  right arm : low SIDE grasp on the rice cylinder (Game 1 plan_pick, round shapes from the side), lift it upright,
-              bring it beside the lifted bowl, pour by WRIST ROLL (the cylinder turns across the jaw axis, so the line
-              contacts hold it), back upright, put it back where it stood.
-  left arm  : pinches the bowl RIM (fixed finger outside), raises it 25 mm and carries it to
-              the meeting spot and holds it level during the whole pour (rulebook 5.8.1.104-105), puts it back down.
-  eyes      : ONE top photo; SAM 3 masks; each mask is fitted with an upright-cylinder model through the 3D camera
-              model (P_mm_to_px), the better fit decides cylinder vs bowl -> real base positions (not the tops).
-              With the bowl at the meeting spot a second top photo checks it and nudges the left arm (<= 35 mm).
-  planner   : searches the cylinder's grip point at the meeting spot so that from FLOW_DEG (rice starts to run) to the
-              end tilt the LOWEST LIP POINT stays over the bowl interior, no part of the cylinder or the right jaws goes
-              below the rim over the bowl, the cylinder keeps away from the left arm, and the left arm reaches the rim
-              with the tool straight down. Bowl as high as possible around BOWL_LIFT_MM (user: lift it, looks cool).
+  eyes      : ONE top photo; SAM 3 masks fitted with an upright-cylinder model -> cylinder + bowl base positions.
+  left arm  : SWEEP - stands up, comes down into a low L (gripper closed, pointing outward, 30 mm over the table) at
+              protractor SWEEP_FROM around its base (0 = toward the right base, 90 = straight into the table), turns ONLY
+              its base to SWEEP_TO (the bowl is pushed along the arc toward the right arm), straight up, home.
+  then      : a new top photo, the right arm plans on the real bowl position.
+  right arm : wrist-camera centred side grasp on the cylinder (Game 1), carries it upright above the bowl, spout fixed
+              over the bowl, tips to 115 deg, hold, back upright, puts it back, home.
 
-  OPTION 1 (default, right arm only, bowl stays on the table, left arm never moves):
-  python pour.py [--img top.jpg]                                  dry plan -> logs/pour/<time>/plan.jpg
-  python pour.py --right-only --prepare-live --objects pour_objects.json --until grasp   LIVE: grasp, lift, put back
-  python pour.py --prepare-live --objects pour_objects.json --until meet    LIVE: + carry beside the bowl, no roll
-  python pour.py --prepare-live --objects pour_objects.json                 LIVE: full pour (roll ~125 deg)
-  OPTION 2 (--option 2): left lifts the bowl 45 mm (moves it toward the right arm if needed), right deep-pours
-  python pour.py --option 2 [--img top.jpg]                                   dry plan
-  python pour.py --option 2 --prepare-live --objects pour_objects.json --until bowl   LIVE: left lifts + puts back
-  python pour.py --option 2 --prepare-live --objects pour_objects.json --until meet   LIVE: + right brings the cylinder, no tip
-  python pour.py --option 2 --prepare-live --objects pour_objects.json                LIVE: full pour
- -> logs/pour/<time>/plan.jpg + plan.json
-  python pour.py --until bowl              LIVE: left lifts the bowl to the meeting spot, top check, puts it back
-  python pour.py --until meet              LIVE: + right brings the cylinder (no tilt), everything back
-  python pour.py                           dry planning by default
-  python pour.py --prepare-live --objects pour_objects.json  supervised LIVE preparation only
+  python pour.py [--img top.jpg]                                          dry plan -> logs/pour/<time>/plan.jpg
+  python pour.py --prepare-live --objects pour_objects.json --until bowl  LIVE: left sweep only
+  python pour.py --prepare-live --objects pour_objects.json [--go]        LIVE: sweep + grasp + pour
   window: SPACE = start / resume, Q = pause (arms hold), close = end. After a failure the arms FREEZE and stay
   powered (nothing is dropped); end with the window, then HOME from the launcher.
 """
@@ -1415,7 +1398,7 @@ def ros_live(A, P, S, F, calR, calL, skill, cam, out):
         print(f"  {t}", flush=True)
         emit("event", detail=str(t)[:300])
     ui = dict(say=say, pump=lambda: False)
-    emit("ready", waiting=True, detail=f"option {A.option} planned: {json.dumps(S)[:200]}")
+    emit("ready", waiting=True, detail=f"rice pour planned: {json.dumps(S)[:200]}")
     print("READY (warm) - waiting for GO (/thumbi/start)", flush=True)
     arms, log = {}, {"result": "not started", "total_s": 0}
     try:
@@ -1450,15 +1433,10 @@ def main():
                     "THUMBI_EVENT lines on stdout, waits for 'go' / 'pause' on stdin; warm-up (camera, SAM, plan) before GO")
     ap.add_argument("--go", action="store_true", help="live: start without SPACE and exit when the run ends "
                     "(a stopped arm keeps its torque)")
-    ap.add_argument("--right-only", action="store_true", help="option 1 without any left-arm help (bowl where it stands)")
-    ap.add_argument("--option", type=int, choices=(5,), default=5,     # user 29 Nov 06:55: keep only option 5
-                    help="5 = left SWEEPS the bowl (protractor SWEEP_FROM -> SWEEP_TO, low L, pan only), then the right "
-                    "grasps the cylinder and pours")
     ap.add_argument("--until", choices=("look", "bowl", "meet", "pour"), default="pour",
                     help="look = left aim only, bowl = left part only, meet = + cylinder over the bowl (no tip), pour = all")
     A = ap.parse_args()
-    if A.option == 5 and A.right_only:
-        ap.error("option 5 needs the left arm (it sweeps the bowl)")
+    A.option = 5                                       # user 29 Nov 07:00: the only Game 2 Round 1 flow (left sweep)
     if A.prepare_live and (A.dry or A.img):
         ap.error("live preparation cannot use --dry or a saved image")
     A.dry = not A.prepare_live
@@ -1502,10 +1480,7 @@ def main():
           f"(IoU {obj['bowl_iou']:.2f})", flush=True)
     # option 1: the right pours into the bowl on the table (the left moves the bowl closer only if needed and allowed);
     # option 2: the left lifts the bowl and holds it during the pour
-    if A.option == 5:
-        P, why = sweep_plan(obj, calR, calL, skill, F)
-    else:
-        P, why = plan_o2(obj, calR, calL, skill, F, place=(A.option == 1), left_ok=not A.right_only)
+    P, why = sweep_plan(obj, calR, calL, skill, F)
     if P is None:
         print(f"PLAN FAILED: {why}", flush=True)
         cv2.imwrite(str(out / "plan.jpg"), img)
@@ -1519,7 +1494,7 @@ def main():
     print("PLAN:", json.dumps(S), flush=True)
     json.dump(S, open(out / "plan.json", "w"), indent=1)
     cv2.imwrite(str(out / "plan.jpg"), draw_deep(
-        img, P, calR, obj, [f"OPTION {A.option}: " + (f"left sweeps the bowl {P['sweep']['deg']:.0f} deg" if A.option == 5 else (f"left sets the bowl down {P['bowl_move']:.0f} mm closer" if P.get("left") else "bowl stays where it is") if A.option == 1 else f"left lifts the bowl {BOWL_LIFT2:.0f} mm, moves it {P['bowl_move']:.0f} mm") + "; right tips "
+        img, P, calR, obj, [f"RICE POUR: " + (f"left sweeps the bowl {P['sweep']['deg']:.0f} deg" if A.option == 5 else (f"left sets the bowl down {P['bowl_move']:.0f} mm closer" if P.get("left") else "bowl stays where it is") if A.option == 1 else f"left lifts the bowl {BOWL_LIFT2:.0f} mm, moves it {P['bowl_move']:.0f} mm") + "; right tips "
                             f"to {P['deep']['tilt_end']:.0f} deg", f"right reach {P['deep']['r_max']:.0f} mm, rice falls "
                             f"{P['deep']['fall_flow']:.0f}->{P['deep']['fall_end']:.0f} mm, plan {P['plan_s']:.0f} s"]))
     print(f"picture: {out / 'plan.jpg'}", flush=True)
@@ -1537,7 +1512,7 @@ def main():
     if A.ros_worker:
         return ros_live(A, P, S, F, calR, calL, skill, cam, out)
     import tkinter as tk
-    root = tk.Tk(); root.title(f"POUR option {A.option} ({A.until}) - SPACE start/resume, Q pause, close = end")
+    root = tk.Tk(); root.title(f"RICE POUR ({A.until}) - SPACE start/resume, Q pause, close = end")
     lab = tk.Label(root, font=("Sans", 15), width=70, height=4, wraplength=900); lab.pack()
     st = {"go": bool(A.go), "pause": False, "end": False}
     root.protocol("WM_DELETE_WINDOW", lambda: st.update(end=True))
@@ -1560,7 +1535,7 @@ def main():
         print(f"  {t}", flush=True)
         try: lab.configure(text=t + ("   [PAUSED - SPACE resumes]" if st["pause"] else "")); root.update()
         except tk.TclError: pass
-    say(f"SPACE = start option {A.option} ({A.until}): right tips the cylinder to {S['tilt_end_deg']:.0f} deg"
+    say(f"SPACE = start the rice pour ({A.until}): right tips the cylinder to {S['tilt_end_deg']:.0f} deg"
         f".  Q = pause.  Plan picture: {out.name}/plan.jpg")
     while not st["go"] and not st["end"]:
         pump(); time.sleep(0.05)
