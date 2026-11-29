@@ -862,9 +862,11 @@ def left_aim(img, q, calL, out=None):
 
 # ------------------------------------------------------------------------------------------------ OPTION 5: left SWEEP
 # user 29 Nov 06:40: the left comes down from above into an L (gripper closed, pointing outward, ~30 mm over the table)
-# just past the bowl on the side away from the right arm, then turns ONLY its base (shoulder pan) up to 60 deg: the arm
-# sweeps the bowl along an arc toward the right arm. Then the right grasps the cylinder and pours (option-1 right part).
-SWEEP_DEGS = (60.0, 50.0, 40.0, 30.0)   # 60 first; less only if the cylinder is in the way or the right can't pour there
+# then turns ONLY its base (shoulder pan): the arm sweeps the bowl along an arc toward the right arm. Then the right
+# grasps the cylinder and pours (option-1 right part).
+# user 06:55: ONE common start point, like a protractor around the LEFT base: 0 deg = pointing at the right arm's base,
+# 90 = straight into the table, 180 = away from it. Sweep from SWEEP_FROM (outside the black line) to SWEEP_TO.
+SWEEP_FROM, SWEEP_TO = 120.0, 60.0     # protractor degrees (user tunes these)
 SWEEP_Z = 30.0                     # gripper tip over the table
 SWEEP_CLEAR = 40.0                 # comes down this far beside the bowl wall (left aim error 18-34 mm)
 SWEEP_PITCHES = (0.0, 20.0, 35.0)  # tool axis below horizontal (0 = the L), the first that reaches
@@ -878,8 +880,13 @@ def sweep_plan(obj, calR, calL, skill, F):
     baseR = r2l(F, np.r_[0.0, 0.0, F["tzR"]])[:2]
     pol = lambda r, t: r * np.array([np.cos(t), np.sin(t)])
     rb, tb = float(np.hypot(*bowl_L)), float(np.arctan2(bowl_L[1], bowl_L[0]))
-    s = 1.0 if np.linalg.norm(pol(rb, tb + 0.2) - baseR) < np.linalg.norm(pol(rb, tb - 0.2) - baseR) else -1.0
-    t0 = tb - s * np.arcsin(min(0.95, (BOWL_R + SWEEP_CLEAR) / rb))      # start beside the bowl, away from the right
+    t_rb = float(np.arctan2(baseR[1], baseR[0]))                         # protractor 0 = toward the right base
+    s = 1.0 if np.cross(unit(baseR), unit(bowl_L)) > 0 else -1.0         # +s turns from the right base into the table
+    prot = lambda t: float(np.degrees(s * ((t - t_rb + np.pi) % (2 * np.pi) - np.pi)))   # azimuth -> protractor deg
+    t0 = t_rb + s * np.radians(SWEEP_FROM); t1 = t_rb + s * np.radians(SWEEP_TO)
+    a_cl = np.degrees(np.arcsin(min(0.95, (BOWL_R + SWEEP_CLEAR) / rb)))
+    if prot(tb) > SWEEP_FROM - a_cl:
+        return None, f"bowl at {prot(tb):.0f} deg is at/behind the sweep start {SWEEP_FROM:.0f} deg (arm would land on it)"
     r_tip = rb + BOWL_R + 15.0                                            # tip just past the bowl's far edge
     tip = np.r_[pol(r_tip, t0), tzL + SWEEP_Z]
     seed = np.array(skill["grasp"]["q_deg"], float)
@@ -900,24 +907,25 @@ def sweep_plan(obj, calR, calL, skill, F):
     qa = q.copy(); qa[0] += 5.0                                          # +pan -> which way does the tip turn?
     k = np.sign(np.arctan2(*kin.fk_xyz(qa)[1::-1]) - np.arctan2(*kin.fk_xyz(q)[1::-1]))
     rc, tc = float(np.hypot(*cyl_L)), float(np.arctan2(cyl_L[1], cyl_L[0]))
-    whys = []
-    for deg in SWEEP_DEGS:
-        te = t0 + s * np.radians(deg) + s * np.arcsin(min(0.95, BOWL_R / rb))   # bowl ends just ahead of the arm
-        rel = s * ((tc - t0 + np.pi) % (2 * np.pi) - np.pi)
-        if 100.0 < rc < r_tip + CYL_R + 10.0 and -0.05 < rel < s * (te - t0) + (BOWL_R + CYL_R + 20.0) / rc:
-            whys.append(f"{deg:.0f} deg: the cylinder stands in the sweep"); continue
-        q_end = q.copy(); q_end[0] += k * s * deg
-        if not in_limits(q_end):
-            whys.append(f"{deg:.0f} deg: shoulder pan limit"); continue
-        P, w = plan_o2(dict(obj, bowl_L=pol(rb, te)), calR, calL, skill, F, place=True, left_ok=False)
-        if P is None:
-            whys.append(f"{deg:.0f} deg: right can't pour there ({w[:90]})"); continue
-        T = kin.fk(q_end)
-        up, _ = execute.line(T[:3, 3], T[:3, 3] + [0, 0, 80.0], q_end, T[:3, 2], step_mm=6.0)
-        P.update(option=5, bowl0_R=l2r(F, np.r_[bowl_L, tzL])[:2], left=False,
-                 sweep=dict(deg=deg, q_hover=q_hov, down=down, path=np.linspace(q, q_end, int(deg / 2) + 2), up=up))
-        return P, "ok"
-    return None, "; ".join(whys)
+    a_bw = np.degrees(np.arcsin(min(0.95, BOWL_R / rb)))
+    end_deg = min(prot(tb), SWEEP_TO - a_bw)                             # bowl ends just ahead of the arm (or stays)
+    a_cy = np.degrees((BOWL_R + CYL_R + 20.0) / max(rc, 1.0))
+    if 100.0 < rc < r_tip + CYL_R + 10.0 and end_deg - a_cy < prot(tc) < SWEEP_FROM + 3.0:
+        return None, f"the cylinder ({prot(tc):.0f} deg) stands in the sweep {SWEEP_FROM:.0f}->{SWEEP_TO:.0f} deg"
+    deg = SWEEP_FROM - SWEEP_TO
+    q_end = q.copy(); q_end[0] += k * np.degrees(t1 - t0)
+    if not in_limits(q_end):
+        return None, f"shoulder pan limit at {SWEEP_TO:.0f} deg"
+    B_end = pol(rb, t_rb + s * np.radians(end_deg))
+    P, w = plan_o2(dict(obj, bowl_L=B_end), calR, calL, skill, F, place=True, left_ok=False)
+    if P is None:
+        return None, f"right can't pour where the sweep leaves the bowl ({end_deg:.0f} deg): {w[:120]}"
+    T = kin.fk(q_end)
+    up, _ = execute.line(T[:3, 3], T[:3, 3] + [0, 0, 80.0], q_end, T[:3, 2], step_mm=6.0)
+    P.update(option=5, bowl0_R=l2r(F, np.r_[bowl_L, tzL])[:2], left=False,
+             sweep=dict(deg=deg, q_hover=q_hov, down=down, path=np.linspace(q, q_end, int(deg / 2) + 2), up=up,
+                        bowl_deg=round(prot(tb), 1)))
+    return P, "ok"
 
 
 def run_sweep(S, calL, cam, ui, st, out):
@@ -1443,9 +1451,9 @@ def main():
     ap.add_argument("--go", action="store_true", help="live: start without SPACE and exit when the run ends "
                     "(a stopped arm keeps its torque)")
     ap.add_argument("--right-only", action="store_true", help="option 1 without any left-arm help (bowl where it stands)")
-    ap.add_argument("--option", type=int, choices=(1, 2, 5), default=1,
-                    help="1 = right arm only, bowl on the table (default); 2 = left lifts the bowl 45 mm, right pours (deep pour); "
-                    "5 = left SWEEPS the bowl up to 60 deg toward the right arm (low L, pan only), then the right pours")
+    ap.add_argument("--option", type=int, choices=(5,), default=5,     # user 29 Nov 06:55: keep only option 5
+                    help="5 = left SWEEPS the bowl (protractor SWEEP_FROM -> SWEEP_TO, low L, pan only), then the right "
+                    "grasps the cylinder and pours")
     ap.add_argument("--until", choices=("look", "bowl", "meet", "pour"), default="pour",
                     help="look = left aim only, bowl = left part only, meet = + cylinder over the bowl (no tip), pour = all")
     A = ap.parse_args()

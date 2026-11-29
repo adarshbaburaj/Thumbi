@@ -34,12 +34,10 @@ ARM_PORTS = {"right": "/dev/ttyFollowerRight", "left": "/dev/ttyFollowerLeft"}
 GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 420, True),       # colour routing; VLM shapes pick the grasp style
          ("g1r2", "GAME 1 · Round 2\nShape sort", 420, True),
          ("g1r3", "GAME 1 · Round 3\nDynamic sort (moving bins)", 420, True),
-         ("g2pour", "GAME 2 · Round 1\nRice pour OPTION 1 (right arm)", 120, False),   # 29 Nov: pour.py --option 1
-         ("g2pour2", "GAME 2 · Round 1\nRice pour OPTION 2 (left lifts bowl)", 120, False),   # pour.py --option 2
          ("g2pour5", "GAME 2 · Round 1\nRice pour OPTION 5 (left sweeps bowl)", 120, False),   # pour.py --option 5 (Python runtime)
          ("g2fold", "GAME 2 · Round 2\nFolding (4 cloths, both arms)", 300, False),   # 29 Nov: fold_trial.py (ROS 2 or Python)
          ("final", "FINAL\nTower stacking (from the top)", 900, False)]
-POUR_KEYS = {"g2pour": 1, "g2pour2": 2}   # 29 Nov: Game 2 pour buttons -> pour.py option (ROS 2 or Python runtime)
+POUR_KEYS = {}   # 29 Nov 06:55 user: only pour OPTION 5 (left sweep) is kept; it runs in the Python runtime
 ROS_G2 = set(POUR_KEYS) | {"g2fold"}                    # Game 2 buttons with a ROS 2 runtime (fold: fold.launch.py)
 G1_MAX_S = 420                  # 17:55 user: 7 min rounds (the stop button ends it earlier)
 # 28 Nov competition profile = the switch set of today's live runs (/tmp/ros_fj_env.sh). Offline: no cloud, no wifi.
@@ -356,15 +354,10 @@ class App:
 
     def legacy_command(self, key):
         arms, dry = self.arms.get(), self.dry.get()
-        if key in ("g2pour2", "g2pour5"):                # 2: left lifts the bowl 45 mm; 5: left sweeps it (then right pours)
+        if key == "g2pour5":                             # rice pour: left sweeps the bowl, right grasps + pours
             if arms != "both":
-                raise ValueError("Pour options 2 and 5 need both arms (left moves the bowl, right pours)")
-            return [PY, "-u", "pour.py", "--option", key[-1]] + ([] if dry else
-                    ["--prepare-live", "--objects", "pour_objects.json", "--go"])
-        if key == "g2pour":                              # option 1: right arm only, bowl stays on the table
-            if arms == "left":
-                raise ValueError("Pour option 1 uses the RIGHT arm (select right or both)")
-            return [PY, "-u", "pour.py", "--option", "1"] + ([] if dry else
+                raise ValueError("Pour option 5 needs both arms (left sweeps the bowl, right pours)")
+            return [PY, "-u", "pour.py", "--option", "5"] + ([] if dry else
                     ["--prepare-live", "--objects", "pour_objects.json", "--go"])
         if key == "g2fold":
             if arms != "both":
@@ -435,7 +428,7 @@ class App:
         env["CHAND_COMPETITION"] = "1" if self.comp.get() else "0"
         self.say(f"\n===== {g[1].replace(chr(10), ' — ')}   {' '.join(cmd[2:])}   ({'COMPETITION freeze' if self.comp.get() else 'learning ON'})"
                  + ("\n      -> starts by itself (plan ~30 s, then the right arm moves); Q in its window = pause, STOP = freeze"
-                    if key in ("g2pour", "g2pour2") else "\n      -> press SPACE in the game window to start, Q there = safe stop"))
+                    if key == "g2pour5" else "\n      -> press SPACE in the game window to start, Q there = safe stop"))
         self.proc = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1, start_new_session=True)
         self.t0 = time.time()
