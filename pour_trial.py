@@ -324,9 +324,6 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
     TP0 = B0 = None
     if TILT_POUR:                                            # 29 Nov user: try the cup-tilt pour on the bowl AS IT IS first
         try:
-            plan_t = grasp_for(TILT_GRASP_DEG, cxy, c_, sk, D, TILT_GRIP_H_MM); M_t = cup_model(plan_t, cxy, TZ)
-            def world_t(q, pts=M_t["pts_t"]):
-                T = kin.fk(q); return T[:3, 3] + (T[:3, :3] @ pts.T).T
             keep_t = rad + BOWL_WALL_MM + SWEEP_CLEAR_MM
             def bad_t(Pw, allow_table=False):
                 dh = np.linalg.norm(Pw[:, :2] - centre, axis=1); zz = Pw[:, 2] - TZ
@@ -335,8 +332,18 @@ def plan_upright(img, vis, bowl, cup, cal, tz, skill):
                 if hits_obstacle(Pw):
                     return "obstacle"
                 return None if allow_table or not (zz < TABLE_CLEAR_MM).any() else "table"
-            t_t = time.time()
-            TP0 = plan_tilt_pour(M_t, centre, rad, TZ, plan_t["q_lift"], lambda P_: bad_t(P_) is not None, world_t)
+            t_t = time.time(); TP0 = None
+            for g_tilt in TILT_GRASP_TRY:                       # 29 Nov: 80 is not reachable for every cup spot
+                try:
+                    plan_t = grasp_for(g_tilt, cxy, c_, sk, D, TILT_GRIP_H_MM)
+                except ValueError:
+                    continue
+                M_t = cup_model(plan_t, cxy, TZ)
+                def world_t(q, pts=M_t["pts_t"]):
+                    T = kin.fk(q); return T[:3, 3] + (T[:3, :3] @ pts.T).T
+                TP0 = plan_tilt_pour(M_t, centre, rad, TZ, plan_t["q_lift"], lambda P_: bad_t(P_) is not None, world_t)
+                if TP0 is not None:
+                    print(f"tilt pour: grasp {g_tilt:.0f} deg at {TILT_GRIP_H_MM:.0f} mm", flush=True); break
             print(f"tilt pour (bowl as it is): {'OK' if TP0 else 'none'} ({time.time() - t_t:.1f} s)", flush=True)
             if TP0 is not None:
                 B0 = dict(tilt=TILT_GRASP_DEG, plan=plan_t, q_o=TP0["path"][0], world=world_t, bad=bad_t,
@@ -746,6 +753,7 @@ def draw_zones(vis, zone, cal, arm, TZ, step=10.0, cup_zone=True):
 # bowl centre, TILT_END_Z_MM above the rim, at 180 deg. Whole cylinder checked against bowl / table / holding gripper.
 TILT_POUR = True                # 29 Nov user: cup tilt pour (100 deg into the bowl, 180 deg inverted over the centre)
 TILT_GRASP_DEG = 80.0           # needs a near-horizontal side grasp ...
+TILT_GRASP_TRY = (80.0, 75.0, 70.0)   # 29 Nov: cup at r 270 -> 80 not reachable, 75/70 are
 TILT_GRIP_H_MM = 75.0           # ... higher on the cup (offline IK: only this reaches 180 deg; 60-70 deg grasps stop at 66-90)
 TILT_ENTRY_DEG = 70.0           # 29 Nov user: fast to here (rice starts to flow ~65-70 deg with the cup 1/3 full) ...
 TILT_END_DEG = 125.0            # ... then slowly to 120-130 deg (user: NOT 180; 180 only defines the arc, see below)
