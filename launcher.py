@@ -36,9 +36,11 @@ GAMES = [("g1r1", "GAME 1 · Round 1\nColour sort", 420, True),       # colour r
          ("g1r3", "GAME 1 · Round 3\nDynamic sort (moving bins)", 420, True),
          ("g2pour", "GAME 2 · Round 1\nRice pour OPTION 1 (right arm)", 120, False),   # 29 Nov: pour.py --option 1
          ("g2pour2", "GAME 2 · Round 1\nRice pour OPTION 2 (left lifts bowl)", 120, False),   # pour.py --option 2
-         ("g2fold", "GAME 2 · Round 2\nFolding (scoop, both arms)", 300, False),
+         ("g2pour5", "GAME 2 · Round 1\nRice pour OPTION 5 (left sweeps bowl)", 120, False),   # pour.py --option 5 (Python runtime)
+         ("g2fold", "GAME 2 · Round 2\nFolding (4 cloths, both arms)", 300, False),   # 29 Nov: fold_trial.py (ROS 2 or Python)
          ("final", "FINAL\nTower stacking (from the top)", 900, False)]
 POUR_KEYS = {"g2pour": 1, "g2pour2": 2}   # 29 Nov: Game 2 pour buttons -> pour.py option (ROS 2 or Python runtime)
+ROS_G2 = set(POUR_KEYS) | {"g2fold"}                    # Game 2 buttons with a ROS 2 runtime (fold: fold.launch.py)
 G1_MAX_S = 420                  # 17:55 user: 7 min rounds (the stop button ends it earlier)
 # 28 Nov competition profile = the switch set of today's live runs (/tmp/ros_fj_env.sh). Offline: no cloud, no wifi.
 PROFILE = dict(CHAND_MAX_ROUND_S="420",      # 17:55 user: round_server accepts 7 min goals
@@ -354,10 +356,10 @@ class App:
 
     def legacy_command(self, key):
         arms, dry = self.arms.get(), self.dry.get()
-        if key == "g2pour2":                             # option 2: left lifts the bowl 45 mm, right pours (deep pour)
+        if key in ("g2pour2", "g2pour5"):                # 2: left lifts the bowl 45 mm; 5: left sweeps it (then right pours)
             if arms != "both":
-                raise ValueError("Pour option 2 needs both arms (left holds the bowl, right pours)")
-            return [PY, "-u", "pour.py", "--option", "2"] + ([] if dry else
+                raise ValueError("Pour options 2 and 5 need both arms (left moves the bowl, right pours)")
+            return [PY, "-u", "pour.py", "--option", key[-1]] + ([] if dry else
                     ["--prepare-live", "--objects", "pour_objects.json", "--go"])
         if key == "g2pour":                              # option 1: right arm only, bowl stays on the table
             if arms == "left":
@@ -388,14 +390,14 @@ class App:
                      f"{' '.join(others[0][1][1:6])} ...) -> stop it first"); return
         g = next(x for x in GAMES if x[0] == key)
         arms, dry = self.arms.get(), self.dry.get()
-        mode = self.mode.get() if (key.startswith("g1") or key in POUR_KEYS) else "python"
+        mode = self.mode.get() if (key.startswith("g1") or key in ROS_G2) else "python"
         self.run = dict(key=key, mode=mode, rnd=int(key[-1]) if key.startswith("g1") else None, arms=arms, dry=dry,
-                        legacy=not key.startswith("g1") and not (key in POUR_KEYS and mode == "ros"))
+                        legacy=not key.startswith("g1") and not (key in ROS_G2 and mode == "ros"))
         try:                                         # validate arms etc. before anything starts
             if self.run["legacy"]:
                 self.legacy_command(key)
-            elif key in POUR_KEYS:                   # 29 Nov: Game 2 pour on ROS 2 (warm-up, READY, GO)
-                self.legacy_command(key)             # same arm rules as the Python pour
+            elif key in ROS_G2:                      # 29 Nov: Game 2 pour / fold on ROS 2 (warm-up, READY, GO)
+                self.legacy_command(key)             # same arm rules as the Python runtime
             elif mode == "ros":
                 ros_launch_args(self.run["rnd"], arms)
             else:
@@ -488,10 +490,12 @@ class App:
 
     def run_g1_ros(self):
         r = self.run
-        if r["key"] in POUR_KEYS:                    # Game 2 pour: clean env (as tested), pour.launch.py
+        if r["key"] in ROS_G2:                       # Game 2 pour / fold: clean env (as tested), pour/fold.launch.py
             env = dict(clean_env(), PYTHONUNBUFFERED="1", **OFFLINE)
-            largs = ["ros2", "launch", "thumbi_r1", "pour.launch.py", f"option:={POUR_KEYS[r['key']]}",
-                     f"arms:={r['arms']}", "allow_live:=true", "view:=true", f"repo:={HERE}"]
+            largs = (["ros2", "launch", "thumbi_r1", "fold.launch.py", "allow_live:=true", "view:=true", f"repo:={HERE}"]
+                     if r["key"] == "g2fold" else
+                     ["ros2", "launch", "thumbi_r1", "pour.launch.py", f"option:={POUR_KEYS[r['key']]}",
+                      f"arms:={r['arms']}", "allow_live:=true", "view:=true", f"repo:={HERE}"])
         else:
             env = g1_env(r["rnd"], self.top.get(), self.profile.get(), ros=True)
             largs = ros_launch_args(r["rnd"], r["arms"])
@@ -513,7 +517,7 @@ class App:
         self.say(f"action server up ({time.time() - t:.0f} s)")
         if self.abort.is_set():
             return
-        gargs = ros_goal_args(r["dry"], 120 if r["key"] in POUR_KEYS else None)
+        gargs = ros_goal_args(r["dry"], 120 if r["key"] in POUR_KEYS else 300 if r["key"] == "g2fold" else None)
         self.say("$ " + shlex.join(gargs) + "\n      -> worker warms up (~30 s), wait for READY, then GO")
         t_goal = time.time()
         self.goal_proc = subprocess.Popen(ros_shell(gargs), cwd=str(HERE), env=env, stdout=subprocess.PIPE,
@@ -626,7 +630,7 @@ class App:
     def go(self):
         r = self.run
         if r.get("legacy") or not r:
-            self.say("GO is for Game 1 and the ROS pour (Python pour / Game 2 fold / Final: SPACE in the game window)"); return
+            self.say("GO is for Game 1 and the ROS pour / fold (Python pour / fold / Final: SPACE in the game window)"); return
         if not self.ready:
             self.say("not warm yet: wait for READY"); return
         if r["mode"] == "python":

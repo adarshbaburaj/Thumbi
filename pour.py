@@ -860,6 +860,97 @@ def left_aim(img, q, calL, out=None):
                 obs_px=np.round(c_obs).tolist(), n_px=int(near.sum()))
 
 
+# ------------------------------------------------------------------------------------------------ OPTION 5: left SWEEP
+# user 29 Nov 06:40: the left comes down from above into an L (gripper closed, pointing outward, ~30 mm over the table)
+# just past the bowl on the side away from the right arm, then turns ONLY its base (shoulder pan) up to 60 deg: the arm
+# sweeps the bowl along an arc toward the right arm. Then the right grasps the cylinder and pours (option-1 right part).
+SWEEP_DEGS = (60.0, 50.0, 40.0, 30.0)   # 60 first; less only if the cylinder is in the way or the right can't pour there
+SWEEP_Z = 30.0                     # gripper tip over the table
+SWEEP_CLEAR = 40.0                 # comes down this far beside the bowl wall (left aim error 18-34 mm)
+SWEEP_PITCHES = (0.0, 20.0, 35.0)  # tool axis below horizontal (0 = the L), the first that reaches
+V_SWEEP = 10.0
+
+
+def sweep_plan(obj, calR, calL, skill, F):
+    """-> (P, 'ok') or (None, why). P = right-only pour plan at the predicted bowl end + P['sweep'] (left joint paths)."""
+    bowl_L = np.asarray(obj["bowl_L"], float); tzL = execute.table_z(calL, bowl_L)
+    cyl_R = np.asarray(obj["cyl_R"], float); cyl_L = r2l(F, np.r_[cyl_R, execute.table_z(calR, cyl_R)])[:2]
+    baseR = r2l(F, np.r_[0.0, 0.0, F["tzR"]])[:2]
+    pol = lambda r, t: r * np.array([np.cos(t), np.sin(t)])
+    rb, tb = float(np.hypot(*bowl_L)), float(np.arctan2(bowl_L[1], bowl_L[0]))
+    s = 1.0 if np.linalg.norm(pol(rb, tb + 0.2) - baseR) < np.linalg.norm(pol(rb, tb - 0.2) - baseR) else -1.0
+    t0 = tb - s * np.arcsin(min(0.95, (BOWL_R + SWEEP_CLEAR) / rb))      # start beside the bowl, away from the right
+    r_tip = rb + BOWL_R + 15.0                                            # tip just past the bowl's far edge
+    tip = np.r_[pol(r_tip, t0), tzL + SWEEP_Z]
+    seed = np.array(skill["grasp"]["q_deg"], float)
+    seed[0] -= np.degrees(t0 - np.arctan2(skill["picked"]["y_mm"], skill["picked"]["x_mm"]))
+    q = None
+    for p in np.radians(SWEEP_PITCHES):
+        ax = np.r_[np.cos(t0) * np.cos(p), np.sin(t0) * np.cos(p), -np.sin(p)]
+        qq, e = kin.ik(tip, seed, down=False, axis=ax)
+        if e < 3.0 and in_limits(qq) and kin.fk(qq)[:3, 2] @ ax > np.cos(np.radians(12.0)):
+            q = qq; break
+    if q is None:
+        return None, f"left can't reach the low L pose beside the bowl (tip r {r_tip:.0f} mm)"
+    ax = kin.fk(q)[:3, 2]
+    q_hov, _ = kin.ik(tip + [0, 0, 80.0], q, down=False, axis=ax)
+    down, e1 = execute.line(tip + [0, 0, 80.0], tip, q_hov, ax, step_mm=6.0)
+    if e1 > 4.0:
+        return None, f"no straight line down to the sweep start (err {e1:.1f})"
+    qa = q.copy(); qa[0] += 5.0                                          # +pan -> which way does the tip turn?
+    k = np.sign(np.arctan2(*kin.fk_xyz(qa)[1::-1]) - np.arctan2(*kin.fk_xyz(q)[1::-1]))
+    rc, tc = float(np.hypot(*cyl_L)), float(np.arctan2(cyl_L[1], cyl_L[0]))
+    whys = []
+    for deg in SWEEP_DEGS:
+        te = t0 + s * np.radians(deg) + s * np.arcsin(min(0.95, BOWL_R / rb))   # bowl ends just ahead of the arm
+        rel = s * ((tc - t0 + np.pi) % (2 * np.pi) - np.pi)
+        if 100.0 < rc < r_tip + CYL_R + 10.0 and -0.05 < rel < s * (te - t0) + (BOWL_R + CYL_R + 20.0) / rc:
+            whys.append(f"{deg:.0f} deg: the cylinder stands in the sweep"); continue
+        q_end = q.copy(); q_end[0] += k * s * deg
+        if not in_limits(q_end):
+            whys.append(f"{deg:.0f} deg: shoulder pan limit"); continue
+        P, w = plan_o2(dict(obj, bowl_L=pol(rb, te)), calR, calL, skill, F, place=True, left_ok=False)
+        if P is None:
+            whys.append(f"{deg:.0f} deg: right can't pour there ({w[:90]})"); continue
+        T = kin.fk(q_end)
+        up, _ = execute.line(T[:3, 3], T[:3, 3] + [0, 0, 80.0], q_end, T[:3, 2], step_mm=6.0)
+        P.update(option=5, bowl0_R=l2r(F, np.r_[bowl_L, tzL])[:2], left=False,
+                 sweep=dict(deg=deg, q_hover=q_hov, down=down, path=np.linspace(q, q_end, int(deg / 2) + 2), up=up))
+        return P, "ok"
+    return None, "; ".join(whys)
+
+
+def run_sweep(S, calL, cam, ui, st, out):
+    """Left only: stand up, above the start, straight down into the L, sweep (pan only), straight up, home.
+    -> 'done' or 'STOPPED: ...' (a stopped arm stays frozen and powered)."""
+    from pour_checks import make_mover
+    restL = np.array(json.loads((HERE / "rest_poses.json").read_text())["left"], float)
+    say, g = ui["say"], execute.GRIP_CLOSED
+    f = two_arm.connect("left"); f.config.disable_torque_on_disconnect = False
+    mL = make_mover(execute.Mover, out / "joints_sweep.jsonl")(f, lambda: ui["pump"]() or st["pause"], name="left")
+    try:
+        execute.smooth_servos(f, cap=False)
+        for joint, maximum in execute.TORQUE_CAP.items():
+            f.bus.write('Torque_Limit', joint, min(f.bus.read('Torque_Limit', joint, normalize=False), maximum))
+        qs = execute.stand_q(restL, calL)
+        if qs is not None:
+            say("left: stand up"); mL.move(qs, settle_s=0.2)
+        say("left: above the sweep start"); mL.move(S["q_hover"], grip=g, settle_s=0.3)
+        mL.follow(S["down"], grip=g, peak_deg_s=V_LINE)
+        say(f"left: sweeping {S['deg']:.0f} deg toward the right arm"); mL.follow(S["path"][1:], grip=g, peak_deg_s=V_SWEEP)
+        mL.follow(S["up"], grip=g, peak_deg_s=V_LINE)
+        say("left: home"); execute.go_home_safe(mL, restL, calL)
+        f.config.disable_torque_on_disconnect = True
+        return "done"
+    except (Exception, KeyboardInterrupt) as ex:
+        try: mL.freeze()
+        except Exception: pass
+        return f"STOPPED: {ex!r} (left frozen, powered)"
+    finally:
+        try: f.disconnect()
+        except Exception: pass
+
+
 def plan_o2(obj, calR, calL, skill, F, place=False, left_ok=True):
     """place=False: OPTION 2, the left lifts the bowl BOWL_LIFT2 and holds it during the pour.
     place=True: OPTION 1, the left (only if needed) carries the bowl to a spot where the right pours easily, sets it
@@ -939,7 +1030,8 @@ def summary_o2(P):
             "bowl_moved_toward_right_mm": P["bowl_move"], "left_tilt_deg": P.get("alpha"),
             "left_r_mm": round(float(np.hypot(*P["tipLm"][:2])), 0) if two else None, "grasp_tilt_deg": P["grasp"]["tilt_deg"],
             "pour_dir_deg": round(np.degrees(D["psi"]), 0), "spout_off_mm": D["off"], "tilt_end_deg": D["tilt_end"],
-            "right_r_max_mm": round(D["r_max"], 0), "rice_fall_mm_flow_end": [round(D["fall_flow"], 0), round(D["fall_end"], 0)]}
+            "right_r_max_mm": round(D["r_max"], 0), "rice_fall_mm_flow_end": [round(D["fall_flow"], 0), round(D["fall_end"], 0)],
+            "left_sweep_deg": P["sweep"]["deg"] if "sweep" in P else None}
 
 
 def draw_deep(img, P, calR, obj, title):
@@ -954,6 +1046,10 @@ def draw_deep(img, P, calR, obj, title):
         cs, _ = cv2.findContours(obj[k].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(v, cs, -1, col, 1)
     circ(P["bowl_R"], BOWL_R, D["rim"], (0, 255, 0), 2)
+    if "bowl0_R" in P:                                   # option 5: bowl where it stands -> where the sweep leaves it
+        circ(P["bowl0_R"], BOWL_R, D["rim"], (0, 140, 255), 1)
+        a, b = pj([np.r_[P["bowl0_R"], D["rim"]], np.r_[P["bowl_R"], D["rim"]]])
+        cv2.arrowedLine(v, tuple(a), tuple(b), (0, 140, 255), 2, tipLength=0.25)
     for q in D["path"][::4]:
         g = cyl_geom(q, P["cyl"]); a, b = pj([g["bottom"], g["mouth"]]); cv2.line(v, tuple(a), tuple(b), (255, 0, 255), 1)
     g = cyl_geom(D["path"][-1], P["cyl"]); a, b = pj([g["bottom"], g["mouth"]]); cv2.line(v, tuple(a), tuple(b), (255, 0, 255), 3)
@@ -1244,6 +1340,18 @@ def emit(kind, **k):
 def run_round(A, P, F, calR, calL, skill, cam, ui, st, out):
     """Everything after GO (window SPACE or ROS /thumbi/start): option 1 left-helper loop, then the live run."""
     say = ui["say"]
+    if A.option == 5:                                  # left sweeps, camera looks again, right grasps + pours
+        res = run_sweep(P["sweep"], calL, cam, ui, st, out)
+        if res != "done" or A.until == "bowl" or st["end"]:
+            say(f"sweep: {res}"); return {}, {"result": res if res != "done" else "sweep done", "total_s": 0}
+        img = cam.fresh("top", settle_frames=3); cv2.imwrite(str(out / "top_after_sweep.jpg"), img)
+        obj2, why = find_objects(img, calR, calL)
+        P2, why = (None, why) if obj2 is None else plan_o2(obj2, calR, calL, skill, F, place=True, left_ok=False)
+        if P2 is None:
+            say(f"after the sweep the right arm can't pour ({why}) - stopping")
+            return {}, {"result": f"STOPPED: no pour after the sweep ({why})", "total_s": 0}
+        say(f"after the sweep: bowl r {np.hypot(*P2['bowl_R']):.0f} mm from the right base -> right grasps and pours")
+        P, out = P2, out / "pour"; out.mkdir(exist_ok=True)
     if A.option == 1 and P.get("left") and A.until in ("meet", "pour"):
         # user 04:20: left moves the bowl to the pour spot (no grip check), the camera looks again: bowl reachable ->
         # right pours; not moved -> the left tries once more; still not -> stop
@@ -1335,11 +1443,14 @@ def main():
     ap.add_argument("--go", action="store_true", help="live: start without SPACE and exit when the run ends "
                     "(a stopped arm keeps its torque)")
     ap.add_argument("--right-only", action="store_true", help="option 1 without any left-arm help (bowl where it stands)")
-    ap.add_argument("--option", type=int, choices=(1, 2), default=1,
-                    help="1 = right arm only, bowl on the table (default); 2 = left lifts the bowl 45 mm, right pours (deep pour)")
+    ap.add_argument("--option", type=int, choices=(1, 2, 5), default=1,
+                    help="1 = right arm only, bowl on the table (default); 2 = left lifts the bowl 45 mm, right pours (deep pour); "
+                    "5 = left SWEEPS the bowl up to 60 deg toward the right arm (low L, pan only), then the right pours")
     ap.add_argument("--until", choices=("look", "bowl", "meet", "pour"), default="pour",
                     help="look = left aim only, bowl = left part only, meet = + cylinder over the bowl (no tip), pour = all")
     A = ap.parse_args()
+    if A.option == 5 and A.right_only:
+        ap.error("option 5 needs the left arm (it sweeps the bowl)")
     if A.prepare_live and (A.dry or A.img):
         ap.error("live preparation cannot use --dry or a saved image")
     A.dry = not A.prepare_live
@@ -1383,7 +1494,10 @@ def main():
           f"(IoU {obj['bowl_iou']:.2f})", flush=True)
     # option 1: the right pours into the bowl on the table (the left moves the bowl closer only if needed and allowed);
     # option 2: the left lifts the bowl and holds it during the pour
-    P, why = plan_o2(obj, calR, calL, skill, F, place=(A.option == 1), left_ok=not A.right_only)
+    if A.option == 5:
+        P, why = sweep_plan(obj, calR, calL, skill, F)
+    else:
+        P, why = plan_o2(obj, calR, calL, skill, F, place=(A.option == 1), left_ok=not A.right_only)
     if P is None:
         print(f"PLAN FAILED: {why}", flush=True)
         cv2.imwrite(str(out / "plan.jpg"), img)
@@ -1397,7 +1511,7 @@ def main():
     print("PLAN:", json.dumps(S), flush=True)
     json.dump(S, open(out / "plan.json", "w"), indent=1)
     cv2.imwrite(str(out / "plan.jpg"), draw_deep(
-        img, P, calR, obj, [f"OPTION {A.option}: " + ((f"left sets the bowl down {P['bowl_move']:.0f} mm closer" if P.get("left") else "bowl stays where it is") if A.option == 1 else f"left lifts the bowl {BOWL_LIFT2:.0f} mm, moves it {P['bowl_move']:.0f} mm") + "; right tips "
+        img, P, calR, obj, [f"OPTION {A.option}: " + (f"left sweeps the bowl {P['sweep']['deg']:.0f} deg" if A.option == 5 else (f"left sets the bowl down {P['bowl_move']:.0f} mm closer" if P.get("left") else "bowl stays where it is") if A.option == 1 else f"left lifts the bowl {BOWL_LIFT2:.0f} mm, moves it {P['bowl_move']:.0f} mm") + "; right tips "
                             f"to {P['deep']['tilt_end']:.0f} deg", f"right reach {P['deep']['r_max']:.0f} mm, rice falls "
                             f"{P['deep']['fall_flow']:.0f}->{P['deep']['fall_end']:.0f} mm, plan {P['plan_s']:.0f} s"]))
     print(f"picture: {out / 'plan.jpg'}", flush=True)
