@@ -582,6 +582,8 @@ def safe_abort(mR, trail, G, restR, calR, ev, mL=None, trailL=None, restL=None, 
 POUR_TILT_START, POUR_TILT_END, POUR_TILT_STEP = 10.0, 115.0, 5.0   # cylinder axis from vertical (user 04:55: 135 too much -> 115)
 POUR_FLOW_TILT = 50.0              # ~2/3 full rice starts to run around 55-65 deg; from here the spout must be in place
 LIP_OFFS = (0.0, -12.0, 12.0)      # spout this far from the bowl centre along the pour direction (searched)
+SPOUT_OFF_PENALTY = 10.0           # user 08:10: rice piled on the near side with the spout 12 mm toward the arm (off -12)
+                                   # -> the centred spout wins whenever it works; +-12 only as a fallback
 LIP_ABOVE_RIM = 12.0
 W_AXIS = 120.0                     # mm per radian of cylinder-axis error in the solver
 JAW_PAD = 15.0                     # extra radius around the grip for the right jaws in the clearance profile
@@ -704,7 +706,7 @@ def deep_search(cyl, B, rim, tz, q_seed, avoid=None, hint=None, want_all=False):
         D, why = deep_pour(cyl, B, rim, tz, q_seed, psi, off, avoid)                  # then every 5 deg
         if D is None:
             k = why.split(" at tilt")[0]; whys[k] = whys.get(k, 0) + 1; continue
-        D["score"] = D["r_max"] + 0.5 * D["fall_flow"]
+        D["score"] = D["r_max"] + 0.5 * D["fall_flow"] + SPOUT_OFF_PENALTY * abs(off)
         found.append(D)
         if best is None or D["score"] < best["score"]:
             best = D
