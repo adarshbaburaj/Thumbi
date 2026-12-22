@@ -64,4 +64,4 @@ Rig wiring, USB layout and the daily hardware check are in [`docs/RIG_SETUP.md`]
 - Cubes work best. Cylinders, dodecahedra and prisms are much harder. `grasp_lessons.md` keeps the misses as well as the hits.
 - I tried SmolVLA too. It didn't go well on this robot, so I went with the stack above.
 
-Built by [Adarsh Baburaj](https://adarshbaburaj.com/).
+Built by Adarsh Baburaj.
