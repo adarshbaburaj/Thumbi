@@ -1,53 +1,67 @@
-# Thumbi — SO101 bimanual rig on Jetson AGX Orin
+# Thumbi
 
-Four SO101 arms (2 leaders, 2 followers) and three USB cameras (left wrist, right wrist, top)
-on an NVIDIA Jetson AGX Orin (JetPack 6.2.3, L4T 36.5.2, CUDA 12.6), using LeRobot 0.4.0.
+**A two-arm robot that knows when it missed, and tries again.**
 
-**Status:** the USB layout with all 7 devices is verified (4 arms at 60 Hz plus 3 cameras at ~29.3 FPS,
-640x480 MJPG, 60 s, no USB drops). Calibration, motion, teleoperation and training have **not** been started.
-Full details: [`docs/SO101_HANDOVER.txt`](docs/SO101_HANDOVER.txt).
+2nd place, Robot Arm AI Challenge, IEEE Global Robot Championships 2026 (Malta), with 94/100 in rice pouring.
 
-## Daily check (run after every restart)
+[Watch the pour](https://www.youtube.com/live/Wa0GDQY246I?t=5780) · [Watch the award](https://www.youtube.com/live/Wa0GDQY246I?t=33019) · [Go to the robot code](https://github.com/adarshbaburaj/Thumbi/tree/pour-sweep-20261129)
 
-```bash
-bash ~/so101_daily_check.sh             # full check: 4 arms + 3 cameras + GPU (~30 s)
-bash ~/so101_daily_check.sh --no-cameras  # arms only
-bash ~/so101_daily_check.sh --seconds 30  # longer live test
-```
+I built Thumbi from two low-cost SO-101 arms, three USB cameras and one NVIDIA Jetson AGX Orin. In a scored run it all happens on that one Jetson. No cloud calls.
 
-The check is read-only: it needs no sudo and doesn't write to the motors or change torque. It checks the ch341 driver, that the installed
-udev rules match, that the hubs are present, that every arm alias is on its expected USB socket, that the camera by-path
-links exist, USB power management and kernel USB errors. It then runs a short concurrent test: 60 Hz reads on each arm,
-3 cameras at 640x480@30 MJPG, port reopen and GPU, and finally prints PASS/FAIL per device.
-Reports go to `~/so101_daily/` and camera snapshots to `~/so101_daily/latest_frames/`.
-Exit code 0 means everything passed.
+I have one rule: models decide *what* to do and *whether* it worked. Plain code decides *how* the arm moves. No AI model sits inside the 50 Hz motor loop.
 
-## Layout
+## How it works
 
-| Directory | Contents |
+1. **See.** SAM 3 finds the objects in the top camera. Qwen3-VL, running locally through llama.cpp, names their shapes.
+2. **Decide.** The planner picks the next object, the arm and how to grab it.
+3. **Move.** Inverse kinematics and smooth 50 Hz motion, with torque caps. If an arm pushes on something, it freezes.
+4. **Feel.** The gripper closes slowly. Servo load and position tell a held object from air.
+5. **Check.** The wrist camera checks the grasp too. One picture isn't enough: early on, a vision model was up to 94% sure about grasps that had closed on nothing.
+6. **Learn.** Every try is scored and saved. The next grasp style is picked from that memory with Thompson sampling, so a style that keeps missing gets used less.
+
+## Best measured results
+
+| Test | Result |
 |---|---|
-| `scripts/` | Read-only preflight/probe scripts, udev installer, CUDA launcher (`with_jetson_cuda.sh`) |
-| `udev/` | `99-so101-arms.rules` (installed, current layout), plus older direct/baseline variants |
-| `config/` | `so101_cameras.json`: LeRobot OpenCV camera config using `/dev/v4l/by-path` |
-| `reports/` | JSON evidence from each hardware test |
-| `docs/` | Detailed handover / audit log |
-| `images/` | Camera snapshots from the 7-device test (with lens caps on, then with caps removed) |
+| Malta 2026, rice pouring round, official score | 94 of 100, with full marks for rice transferred, spillage and two-arm coordination |
+| Live grasps, 27 and 28 November, when the wrist camera saw the object lined up in the jaws | 29 of 33 held (88%) |
+| Same tests, object not lined up | 18 of 52 held |
+| Right arm self-calibration: place a cube, step away, find it and pick it up again | 10 of 10 |
+| First two-arm run, 5 November | 4 objects binned in 271 s, every grasp first try |
 
-## Device names
+The gap between the two live-grasp rows is why Thumbi checks before it closes.
 
-| Alias | USB path | Physical |
-|---|---|---|
-| `/dev/ttyFollowerLeft` | 1-4.4 | Orin USB-A (top, beside GPIO) — cable 1 |
-| `/dev/ttyFollowerRight` | 1-4.3 | Orin USB-A below it — cable 2 |
-| `/dev/ttyLeaderLeft` | 1-1.2 | WCH USB-C dock — cable 3 |
-| `/dev/ttyLeaderRight` | 1-1.3 | WCH USB-C dock — cable 4 |
+## What's next
 
-Cameras: wrist cameras are in UGREEN hub sockets 1 (left) and 2 (right); the top camera goes straight into the Orin (1-4.2).
-Udev names follow the USB socket, so moving a cable means updating the rules and the camera config.
+Tactile sensors on the grippers, so Thumbi can feel whether it has the object and not only see it.
 
-## Notes
+## Where the code is
 
-- The scripts reference absolute paths under `/home/thumbi/`; they are copies of the working files on the Orin.
-- Run GPU work through `scripts/with_jetson_cuda.sh` (works around the pip cuBLAS 12.9 vs JetPack 12.6 conflict).
-- Open items: per-arm calibration, a bimanual SO101 wrapper (LeRobot 0.4.0 only has bimanual SO100),
-  Torch 2.11 / torchvision 0.26 are newer than the versions LeRobot declares, and reboot persistence is untested.
+`main` holds the rig setup. The robot code is on these branches:
+
+| Branch | What is in it |
+|---|---|
+| [`pour-sweep-20261129`](https://github.com/adarshbaburaj/Thumbi/tree/pour-sweep-20261129) | **Start here.** The latest competition code: sorting, rice pouring, cloth folding, tower stacking, ROS 2 and the one-window launcher |
+| [`ieee-malta-2026`](https://github.com/adarshbaburaj/Thumbi/tree/ieee-malta-2026/IEEE_Malta_2026) | The technical submission sent before the event, with a [full write-up](https://github.com/adarshbaburaj/Thumbi/blob/ieee-malta-2026/IEEE_Malta_2026/docs/Thumbi_Technical_Document.md) |
+
+The main files on `pour-sweep-20261129`:
+
+| File | Job |
+|---|---|
+| `launcher.py` | One button per game and round |
+| `mission.py`, `two_arm.py` | Sorting with one or both arms |
+| `perceive.py`, `sam3_detect.py` | Object, bin and shape detection |
+| `kin.py`, `execute.py` | Kinematics, motion and force-checked gripping |
+| `grasp_brain.py`, [`grasp_lessons.md`](https://github.com/adarshbaburaj/Thumbi/blob/pour-sweep-20261129/grasp_lessons.md) | Grasp memory and what it learned |
+| `pour.py` | One arm brings the bowl into reach, the other grasps the cylinder and pours |
+| `fold_trial.py`, `stack_trial.py` | Cloth folding and tower building |
+| `ros2_ws/` | ROS 2 action server around the sorting worker |
+
+Rig wiring, USB layout and the daily hardware check are in [`docs/RIG_SETUP.md`](docs/RIG_SETUP.md).
+
+## What I learned
+
+- Cubes work best. Cylinders, dodecahedra and prisms are much harder. `grasp_lessons.md` keeps the misses as well as the hits.
+- I tried SmolVLA too. It didn't go well on this robot, so I went with the stack above.
+
+Built by [Adarsh Baburaj](https://adarshbaburaj.com/).
